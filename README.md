@@ -373,6 +373,7 @@ All error messages are written to standard error (`stderr`).
 
 - [Tool Specification](docs/git-dirstat-spec.md): Detailed specification and functional requirements.
 - [Software Design Document](docs/software-design.md): Architectural design, package structure, and data flow.
+- [Known Issues](docs/known-issues.md): Known limitations and workarounds related to `go-git v5` (e.g. `loose-*.pack` handling, symlinked CWD, `relativeworktrees`).
 - [Changelog](CHANGELOG.md): History of notable changes.
 
 ---
