@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added on-demand colored unified diff preview in the interactive TUI right pane (`pkg/gitutil/filediff.go`, `pkg/tui`, `cmd/tui.go`):
+  - Automatically loads single-file unified diffs asynchronously via `go-git` when selecting a file, with caching and sequence-based stale-response protection.
+  - Added binary detection, per-file size limit (2 MiB), max diff line truncation (2,000 lines), and working-tree path traversal guard.
+  - Added `Tab` focus toggle switching pane ratios between `60:40` (Tree focused) and `30:70` (Diff focused).
+  - Added `bubbles/viewport` scrolling in the Diff pane (`j`/`k`/`↑`/`↓`, `u`/`d`, `PgUp`/`PgDn`, `g`/`G`, `Esc`/`Tab`) with display-width-aware line wrapping before styling.
+  - Wired `--no-color` support throughout the TUI to suppress ANSI escape codes when requested.
+  - Preserved fallback display (`File diff: +X / -Y`) when `DiffLoader` is not provided.
+
 ## [0.5.0] - 2026-09-29
 
 ### Added

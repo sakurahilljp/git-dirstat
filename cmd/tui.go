@@ -105,11 +105,17 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	diffProvider, err := gitutil.NewFileDiffProvider(resolved, repoCtx.RepoRoot, gitutil.FileDiffOptions{})
+	if err != nil {
+		return err
+	}
+
 	return tui.Run(report, tui.Options{
 		ShowPercent: cfg.ShowPercent,
 		ShowGraph:   cfg.ShowGraph,
 		NoColor:     cfg.NoColor,
 		SortField:   cfg.Sort,
 		Reverse:     cfg.Reverse,
+		DiffLoader:  diffProvider.Load,
 	})
 }

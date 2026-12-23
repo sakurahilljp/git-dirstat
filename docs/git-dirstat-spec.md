@@ -400,10 +400,24 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 
 | Key | Action |
 | --- | --- |
-| `↑` / `k` | Move cursor up |
-| `↓` / `j` | Move cursor down |
-| `Enter` / `Space` | Expand or collapse selected directory branch |
-| `←` / `h` | Collapse current directory / jump to parent |
-| `→` / `l` | Expand selected directory |
-| `s` | Cycle sort order (Added, Deleted, Net, Files, Path) |
-| `q` / `Esc` / `Ctrl+C` | Exit interactive TUI |
+| `↑` / `k` | Move cursor up (Tree) / Scroll diff up (Diff) |
+| `↓` / `j` | Move cursor down (Tree) / Scroll diff down (Diff) |
+| `Tab` / `Shift+Tab` | Toggle focus between Tree (`60:40`) and Diff (`30:70`) panes |
+| `Enter` / `Space` | Expand or collapse selected directory branch (Tree) |
+| `←` / `h` | Collapse current directory / jump to parent (Tree) |
+| `→` / `l` | Expand selected directory (Tree) |
+| `u` / `d` / `PgUp` / `PgDn` | Scroll diff half page / full page (Diff) |
+| `g` / `G` | Toggle graph (Tree) / Jump to top or bottom of diff (Diff) |
+| `o` / `O` | Expand all / collapse all directories except root (Tree) |
+| `s` | Cycle sort order (Added, Deleted, Net, Percent, Files, Path) |
+| `p` | Toggle percentage column (Tree) |
+| `/` | Filter tree by path |
+| `Esc` | Return to Tree pane (Diff) / Clear filter / Close help modal |
+| `?` | Toggle help modal overlay |
+| `q` / `Ctrl+C` | Exit interactive TUI |
+
+#### On-Demand Diff Preview
+
+- When a file node is selected and `DiffLoader` is provided (default for `git-dirstat tui` / `-i`), the right pane loads a single-file unified diff asynchronously via `go-git` (without invoking the external `git` binary), caches results, and wraps lines to the pane width before applying syntax colors.
+- Binary files, files exceeding 2 MiB per side, and diffs exceeding 2,000 lines are safely reported/truncated.
+- `--no-color` suppresses ANSI escape sequences across all panes, diff lines, overlays, and filter input.

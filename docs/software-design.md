@@ -165,6 +165,9 @@ flowchart TD
 ### 3.4 `pkg/gitutil` Package (Git Engine)
 - **Responsibilities**: Interacts with Git repositories via `go-git/v5` without spawning external processes.
 - **Key Modules**:
+  - `pkg/gitutil/filediff.go`:
+    - `FileDiffProvider`: Thread-safe (`sync.Mutex`) on-demand single-file unified diff generator supporting both commit-to-commit and working-tree comparisons using `go-git` (`utils/diff.Do` + `plumbing/format/diff.UnifiedEncoder`).
+    - Enforces binary detection, 2 MiB per-side file size limit, 2,000-line output truncation, and safe repository-root path validation for working tree reads.
   - `repo.go`:
     - `OpenRepository(startPath)`: Discovers `.git` upward from CWD with `DetectDotGit: true` and `EnableDotGitCommonDir: true` (guaranteeing seamless compatibility with `git worktree` environments by traversing `commondir` references).
     - Verifies `repo.Head()`. If `.git` is not found or repository has zero commits, terminates with Exit Code 1.
@@ -214,10 +217,12 @@ flowchart TD
   - `churn_*.go`: Specialized formatters (Table, JSON, CSV, TSV, Markdown) for code churn and hotspot reports.
 
 ### 3.7 `pkg/tui` Package (Interactive Terminal UI)
-- **Responsibilities**: Provides an interactive terminal UI powered by `bubbletea` to explore and drill down the directory diff hierarchy.
+- **Responsibilities**: Provides an interactive terminal UI powered by `bubbletea` to explore and drill down the directory diff hierarchy and inspect colored single-file diffs.
 - **Key Capabilities**:
   - **Terminal Protection**: Requires active TTY via `isatty.IsTerminal()`; fails cleanly with Exit Code 2 in non-interactive pipelines.
   - **Navigation & Exploration**: Supports keyboard controls (`↑`/`↓`/`j`/`k` for selection, `Enter`/`Space`/`h`/`l` for branch expansion and collapsing).
+  - **On-Demand Colored Diff Preview**: Automatically fetches plain unified diffs asynchronously via `Options.DiffLoader` (injected from `cmd/tui.go` using `gitutil.FileDiffProvider`), caches results, guards against stale responses with a monotonic sequence counter, wraps lines by display width before applying `lipgloss` styles, and honors `--no-color`. Falls back to line-count summaries when `DiffLoader` is `nil`.
+  - **Dynamic Pane Focus & Scrolling**: Pressing `Tab` switches focus between the Tree pane (`60:40` split) and the Diff pane (`30:70` split) backed by `bubbles/viewport` (`j`/`k`, `u`/`d`, `PgUp`/`PgDn`, `g`/`G`, `Esc`).
   - **Interactive Sorting**: Pressing `s` dynamically re-sorts tree nodes by metrics without re-computing diffs.
 
 ---

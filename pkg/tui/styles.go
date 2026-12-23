@@ -60,6 +60,26 @@ var (
 				Bold(true).
 				Foreground(lipgloss.Color("15"))
 
+	// Diff Content Styles
+	diffFileHeaderStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("15"))
+
+	diffHunkHeaderStyle = lipgloss.NewStyle().
+				Foreground(colorPrimary)
+
+	diffAddedStyle = lipgloss.NewStyle().
+			Foreground(colorGreen)
+
+	diffDeletedStyle = lipgloss.NewStyle().
+				Foreground(colorRed)
+
+	diffContextStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("252"))
+
+	diffMetaStyle = lipgloss.NewStyle().
+			Foreground(colorSecondary)
+
 	// Status / Footer Bar Styles
 	statusBarStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("250")).

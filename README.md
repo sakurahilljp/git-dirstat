@@ -216,9 +216,10 @@ git-dirstat tui
 # Compare commits in TUI
 git-dirstat tui main..feature
 ```
-- **Navigation**: `↑`/`↓` (`k`/`j`) to move cursor, `Space`/`Enter` to toggle directory expansion.
-- **Actions**: `o`/`O` to expand/collapse all, `s` to cycle sort fields, `p` to toggle percent, `g` to toggle graphs, `/` to filter paths, `?` for help, `q` to quit.
-- **Two-Pane Layout**: Browse the tree on the left, and inspect direct modified files with individual line diffs on the right.
+- **Navigation**: `↑`/`↓` (`k`/`j`) to move cursor, `Space`/`Enter` to toggle directory expansion, `Tab` to switch focus between Tree (`60:40`) and Diff (`30:70`).
+- **Diff Pane**: When a file is selected, its unified diff is loaded on demand with syntax colors (respecting `--no-color`) and wrapped to pane width. When focused, scroll with `j`/`k`/`↑`/`↓`, `u`/`d`/`PgUp`/`PgDn`, and `g`/`G` (press `Tab` or `Esc` to return to the tree).
+- **Actions**: `o`/`O` to expand/collapse all, `s` to cycle sort fields, `p` to toggle percent, `g` to toggle graphs (in Tree pane), `/` to filter paths, `?` for help, `q` to quit.
+- **Two-Pane Layout**: Browse the tree on the left, and inspect directory file lists or colored single-file diffs on the right.
 
 #### 12. Hotspot & Code Churn Analysis (`churn` / `hotspot`)
 Inspect historical commit frequency and cumulative code modifications:
@@ -373,6 +374,7 @@ All error messages are written to standard error (`stderr`).
 
 - [Tool Specification](docs/git-dirstat-spec.md): Detailed specification and functional requirements.
 - [Software Design Document](docs/software-design.md): Architectural design, package structure, and data flow.
+- [TUI Colored Diff Preview](docs/tui-colored-diff.md): Design record and architecture for on-demand colored diffs in the interactive TUI.
 - [Known Issues](docs/known-issues.md): Known limitations and workarounds related to `go-git v5` (e.g. `loose-*.pack` handling, symlinked CWD, `relativeworktrees`).
 - [Changelog](CHANGELOG.md): History of notable changes.
 
