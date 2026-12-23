@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
 ### Added
 - Added on-demand colored unified diff preview in the interactive TUI right pane (`pkg/gitutil/filediff.go`, `pkg/tui`, `cmd/tui.go`):
   - Automatically loads single-file unified diffs asynchronously via `go-git` when selecting a file, with caching and sequence-based stale-response protection.
