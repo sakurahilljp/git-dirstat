@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-25
+
 ### Added
 - Added pure-Go commit log views (`l` for one-line log, `L` for detailed log) in the TUI right pane for root, directory, and file nodes (`pkg/gitutil/log.go`, `pkg/model/diff.go`, `pkg/tui`, `cmd/tui.go`).
   - Uses an independent `*git.Repository` handle with its own `sync.Mutex` (`FileLogProvider` with `Load`, `RangeLabel`, and `Close`) ordered by committer time, returning history from `HEAD` in working-tree mode or restricting to `FromCommit..ToCommit` (excluding `FromCommit` and its ancestors via commit-graph reachability, shown as `[from..to]` in the header) in commit-diff mode, including merge commits, excluding uncommitted `(local)` changes, and capped at 100 commits with a truncation notice.
