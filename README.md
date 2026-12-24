@@ -38,7 +38,7 @@ Built entirely on pure Go ([go-git](https://github.com/go-git/go-git)), `git-dir
 ## Installation
 
 ### Prerequisites
-- Go 1.25 or later (if building from source)
+- Go 1.26 or later (if building from source)
 
 ### From Source
 

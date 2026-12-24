@@ -3,7 +3,7 @@
 本ドキュメントは、`git-dirstat` の調査過程で確認された潜在的な問題（主に依存ライブラリ `go-git v5` に起因する制約・不具合）と、その原因・回避策・将来の恒久対策案を記録したものです。
 
 - **調査日**: 2026-12-23
-- **対象バージョン**: `git-dirstat v0.5.0` / `github.com/go-git/go-git/v5 v5.19.2`
+- **対象バージョン**: `git-dirstat v0.5.0` / `github.com/go-git/go-git/v5 v5.19.2`（2026-12-24 に `v5.19.5` 更新時にも全項目未解消であることを確認）
 - **対応方針**: 運用上の回避策が確立しているため、現時点ではコード修正を行わず記録に留める。
 
 ---
@@ -104,4 +104,5 @@ git repack -a -d
   Error: failed to open git repository: core.repositoryformatversion does not support extension: relativeworktrees
   ```
 - **回避策**: 相対パスオプションを付けない通常の `git worktree add` を使用する。
+- **備考**: `go-git v5.19.5` 時点でも未対応（ソースコード上に `relativeworktrees` の実装なし）。
 - **将来の恒久対策案**: `go-git` 上流の拡張対応状況に応じてバージョンアップを検討する。

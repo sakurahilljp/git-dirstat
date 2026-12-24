@@ -45,7 +45,7 @@ All AI agents and automated tools must strictly adhere to the following Git oper
 
 ## 2. Code Quality & Build Standards
 
-- **Go Version**: Go >= 1.25.
+- **Go Version**: Go >= 1.26.
 - **No External Git Dependencies**: The core engine must rely solely on `go-git` (`github.com/go-git/go-git/v5`). Do not invoke the `git` binary from Go code.
 - **Testing**: All unit tests (`pkg/...`, `cmd/...`) and E2E tests (`test/...`) must pass before requesting commit approval (`make test`).
 - **Formatting**: Preserve formatting with `go fmt` and ensure static checks pass cleanly.

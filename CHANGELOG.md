@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Upgraded `github.com/go-git/go-git/v5` from `v5.19.2` to `v5.19.5` (includes packfile delta fixes, `commondir` close leak fix, `go-billy/v5 v5.9.2`, `pjbgf/sha1cd v0.8.0`, `golang.org/x/sys v0.50.0`, `golang.org/x/text v0.44.0`, and security dependency updates for `golang.org/x/crypto v0.60.0` and `golang.org/x/net v0.64.0`).
+- Updated Go requirement documentation in `README.md`, `AGENTS.md`, and `docs/git-dirstat-spec.md` to `Go 1.26` to match `go.mod` (`go 1.26.0`, required by `go-git/v5 >= v5.19.3`).
+- Tidied `go.mod` dependencies (`golang.org/x/sync` upgraded `v0.23.0` → `v0.25.0` and promoted to direct; `github.com/muesli/termenv v0.16.0` promoted from indirect to direct; removed unused `github.com/klauspost/cpuid/v2`).
+
 ## [0.6.0] - 2026-12-23
 
 ### Added
