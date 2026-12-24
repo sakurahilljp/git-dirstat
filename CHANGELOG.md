@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Resolved `--version` automatically from Go build info (`runtime/debug.ReadBuildInfo()`) when `-ldflags` is not provided (`cmd/root.go`), displaying the installed module version for `go install github.com/sakurahilljp/git-dirstat@latest` / `@vX.Y.Z`, pseudo-version for local VCS builds on Go 1.24+, and `v0.0.0+<short-sha>[-dirty]` as a VCS fallback when `Main.Version` is `(devel)` or empty.
+- Documented `go install` installation instructions in `README.md`.
+
 ### Changed
 - Upgraded `github.com/go-git/go-git/v5` from `v5.19.2` to `v5.19.5` (includes packfile delta fixes, `commondir` close leak fix, `go-billy/v5 v5.9.2`, `pjbgf/sha1cd v0.8.0`, `golang.org/x/sys v0.50.0`, `golang.org/x/text v0.44.0`, and security dependency updates for `golang.org/x/crypto v0.60.0` and `golang.org/x/net v0.64.0`).
 - Updated Go requirement documentation in `README.md`, `AGENTS.md`, and `docs/git-dirstat-spec.md` to `Go 1.26` to match `go.mod` (`go 1.26.0`, required by `go-git/v5 >= v5.19.3`).

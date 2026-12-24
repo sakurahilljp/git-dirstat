@@ -38,7 +38,25 @@ Built entirely on pure Go ([go-git](https://github.com/go-git/go-git)), `git-dir
 ## Installation
 
 ### Prerequisites
-- Go 1.26 or later (if building from source)
+- Go 1.26 or later
+
+### Using `go install`
+
+Install the latest released version directly with Go:
+
+```bash
+go install github.com/sakurahilljp/git-dirstat@latest
+```
+
+To install a specific version tag:
+
+```bash
+go install github.com/sakurahilljp/git-dirstat@vX.Y.Z
+```
+
+Ensure `$(go env GOPATH)/bin` (or `$GOBIN` if configured) is in your `PATH`.
+
+> **Note:** On `v0.6.0` and earlier releases, `git-dirstat --version` prints `v0.0.0` when installed via `go install`. Automatic version detection from Go build info takes effect starting with the next release tag.
 
 ### From Source
 
@@ -264,7 +282,7 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
 | `--exclude` | `-e` | `[]` | Exclude paths matching glob patterns (`doublestar` syntax). Repeatable. |
 | `--exclude-from` | | `[]` | Exclude paths matching patterns from file(s). Alias: `--exclude-file`. Repeatable. |
 | `--no-color` | | `false` | Suppress ANSI color codes in table output. |
-| `--version` | `-v` | | Print the version (`v0.6.0`). |
+| `--version` | `-v` | | Print version information and exit. |
 | `--help` | `-h` | | Print help and usage information. |
 
 ---

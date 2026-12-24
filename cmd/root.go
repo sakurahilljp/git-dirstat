@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"os"
+	"runtime/debug"
+	"strings"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/aggregator"
 	"github.com/sakurahilljp/git-dirstat/pkg/formatter"
@@ -10,7 +12,55 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var Version = "v0.0.0"
+const defaultVersion = "v0.0.0"
+
+// Version can be overridden at link time via -ldflags; when empty or
+// defaultVersion, resolveVersion falls back to Go build info.
+var Version = defaultVersion
+
+func currentBuildInfo() *debug.BuildInfo {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		return info
+	}
+	return nil
+}
+
+// resolveVersion determines the displayed CLI version:
+//  1. Explicit -ldflags value (trimmed; anything other than "" or defaultVersion).
+//  2. Module version from BuildInfo (e.g. `go install pkg@latest`, `@vX.Y.Z`, or local VCS pseudo-versions on Go 1.24+).
+//  3. VCS revision from BuildInfo settings when Main.Version is "(devel)" or "" (e.g. v0.0.0+608ca48[-dirty]).
+//  4. defaultVersion ("v0.0.0").
+func resolveVersion(base string, info *debug.BuildInfo) string {
+	base = strings.TrimSpace(base)
+	if base != "" && base != defaultVersion {
+		return base
+	}
+	if info != nil {
+		if v := strings.TrimSpace(info.Main.Version); v != "" && v != "(devel)" {
+			return v
+		}
+		var revision string
+		var modified bool
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				revision = strings.TrimSpace(setting.Value)
+			case "vcs.modified":
+				modified = setting.Value == "true"
+			}
+		}
+		if revision != "" {
+			if len(revision) > 7 {
+				revision = revision[:7]
+			}
+			if modified {
+				revision += "-dirty"
+			}
+			return defaultVersion + "+" + revision
+		}
+	}
+	return defaultVersion
+}
 
 // NewRootCommand creates the root cobra command.
 func NewRootCommand() *cobra.Command {
@@ -31,7 +81,7 @@ func NewRootCommand() *cobra.Command {
 		Use:           "git-dirstat [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
 		Short:         "git-dirstat aggregates git changes by directory",
 		Long:          `git-dirstat inspects changes between commits or working tree in a Git repository and aggregates modifications by directory.`,
-		Version:       Version,
+		Version:       resolveVersion(Version, currentBuildInfo()),
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		Args:          cobra.ArbitraryArgs,

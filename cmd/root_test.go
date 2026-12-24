@@ -3,13 +3,331 @@ package cmd
 import (
 	"bytes"
 	"os"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
 
+func TestResolveVersion(t *testing.T) {
+	tests := []struct {
+		name string
+		base string
+		info *debug.BuildInfo
+		want string
+	}{
+		{
+			name: "ldflags version takes precedence over build info",
+			base: "v0.6.1",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v0.6.0"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890"},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			want: "v0.6.1",
+		},
+		{
+			name: "ldflags dirty version takes precedence",
+			base: "v0.6.0-dirty",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+			},
+			want: "v0.6.0-dirty",
+		},
+		{
+			name: "ldflags version used when build info is nil",
+			base: "v0.6.1",
+			info: nil,
+			want: "v0.6.1",
+		},
+		{
+			name: "whitespace-only base falls through to build info",
+			base: "   ",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v0.6.1"},
+			},
+			want: "v0.6.1",
+		},
+		{
+			name: "whitespace-padded default base falls through to build info",
+			base: " v0.0.0 ",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v0.6.1"},
+			},
+			want: "v0.6.1",
+		},
+		{
+			name: "trimmed ldflags base returned",
+			base: "  v0.6.2  ",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v0.6.1"},
+			},
+			want: "v0.6.2",
+		},
+		{
+			name: "module version used when base is default",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v0.6.1"},
+			},
+			want: "v0.6.1",
+		},
+		{
+			name: "module version trimmed",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "  v0.6.1  "},
+			},
+			want: "v0.6.1",
+		},
+		{
+			name: "module version used when base is empty",
+			base: "",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v0.6.1"},
+			},
+			want: "v0.6.1",
+		},
+		{
+			name: "pseudo-version preserved",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v0.6.1-0.20261224100000-abcdef123456"},
+			},
+			want: "v0.6.1-0.20261224100000-abcdef123456",
+		},
+		{
+			name: "devel with whitespace falls through to vcs revision",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "  (devel)  "},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890"},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "whitespace-only module version falls through to vcs revision",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "   "},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890"},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "devel without vcs revision falls back to default",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "GOARCH", Value: "arm64"},
+				},
+			},
+			want: defaultVersion,
+		},
+		{
+			name: "vcs revision used for clean local build",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890abcdef"},
+					{Key: "vcs.modified", Value: "false"},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "vcs revision without modified flag",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890abcdef"},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "vcs revision marked dirty when modified is true",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890abcdef"},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			want: "v0.0.0+608ca48-dirty",
+		},
+		{
+			name: "vcs modified before vcs revision marks dirty",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.modified", Value: "true"},
+					{Key: "vcs.revision", Value: "608ca481234567890abcdef"},
+				},
+			},
+			want: "v0.0.0+608ca48-dirty",
+		},
+		{
+			name: "vcs modified uppercase TRUE not treated as dirty",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890abcdef"},
+					{Key: "vcs.modified", Value: "TRUE"},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "vcs modified 1 not treated as dirty",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890abcdef"},
+					{Key: "vcs.modified", Value: "1"},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "vcs modified with whitespace not treated as dirty",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca481234567890abcdef"},
+					{Key: "vcs.modified", Value: " true "},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "duplicate vcs keys use last value",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "1111111abcdef"},
+					{Key: "vcs.modified", Value: "true"},
+					{Key: "vcs.revision", Value: "2222222abcdef"},
+					{Key: "vcs.modified", Value: "false"},
+				},
+			},
+			want: "v0.0.0+2222222",
+		},
+		{
+			name: "vcs revision exact length 7 kept intact",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca48"},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "vcs revision length 8 truncated to 7",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "608ca48f"},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "vcs revision trimmed before truncation",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "  608ca481234567890  "},
+				},
+			},
+			want: "v0.0.0+608ca48",
+		},
+		{
+			name: "short vcs revision kept as-is",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "abc12"},
+				},
+			},
+			want: "v0.0.0+abc12",
+		},
+		{
+			name: "empty vcs revision falls back to default",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: ""},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			want: defaultVersion,
+		},
+		{
+			name: "whitespace vcs revision falls back to default",
+			base: defaultVersion,
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "   "},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			want: defaultVersion,
+		},
+		{
+			name: "nil build info falls back to default",
+			base: defaultVersion,
+			info: nil,
+			want: defaultVersion,
+		},
+		{
+			name: "empty base and nil build info fall back to default",
+			base: "",
+			info: nil,
+			want: defaultVersion,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveVersion(tc.base, tc.info)
+			if got != tc.want {
+				t.Errorf("resolveVersion(%q, %+v) = %q, want %q", tc.base, tc.info, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRootCommand_VersionAndHelp(t *testing.T) {
+	expectedVersion := resolveVersion(Version, currentBuildInfo())
+	expectedOutput := "git-dirstat version " + expectedVersion + "\n"
+
 	// 1. Version flag
 	root := NewRootCommand()
+	if root.Version != expectedVersion {
+		t.Errorf("root.Version = %q, want %q", root.Version, expectedVersion)
+	}
 	var outBuf bytes.Buffer
 	root.SetOut(&outBuf)
 	root.SetArgs([]string{"--version"})
@@ -17,8 +335,8 @@ func TestRootCommand_VersionAndHelp(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(outBuf.String(), Version) {
-		t.Errorf("expected version %q in output, got: %s", Version, outBuf.String())
+	if outBuf.String() != expectedOutput {
+		t.Errorf("expected version output %q, got: %q", expectedOutput, outBuf.String())
 	}
 
 	// 2. Short version flag -v
@@ -29,8 +347,8 @@ func TestRootCommand_VersionAndHelp(t *testing.T) {
 	if err := root.Execute(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(outBuf.String(), Version) {
-		t.Errorf("expected version %q in output, got: %s", Version, outBuf.String())
+	if outBuf.String() != expectedOutput {
+		t.Errorf("expected version output %q, got: %q", expectedOutput, outBuf.String())
 	}
 
 	// 3. Help flag
@@ -44,6 +362,50 @@ func TestRootCommand_VersionAndHelp(t *testing.T) {
 	if !strings.Contains(outBuf.String(), "git-dirstat") || !strings.Contains(outBuf.String(), "Usage:") {
 		t.Errorf("expected usage in help output: %s", outBuf.String())
 	}
+}
+
+func TestRootCommand_VersionOverride(t *testing.T) {
+	orig := Version
+	t.Cleanup(func() {
+		Version = orig
+	})
+
+	t.Run("explicit version overrides build info", func(t *testing.T) {
+		Version = "v1.2.3-test"
+		root := NewRootCommand()
+		if root.Version != "v1.2.3-test" {
+			t.Errorf("root.Version = %q, want %q", root.Version, "v1.2.3-test")
+		}
+		var outBuf bytes.Buffer
+		root.SetOut(&outBuf)
+		root.SetArgs([]string{"--version"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := "git-dirstat version v1.2.3-test\n"
+		if outBuf.String() != want {
+			t.Errorf("got %q, want %q", outBuf.String(), want)
+		}
+	})
+
+	t.Run("empty version falls back to build info", func(t *testing.T) {
+		Version = ""
+		wantVersion := resolveVersion("", currentBuildInfo())
+		root := NewRootCommand()
+		if root.Version != wantVersion {
+			t.Errorf("root.Version = %q, want %q", root.Version, wantVersion)
+		}
+		var outBuf bytes.Buffer
+		root.SetOut(&outBuf)
+		root.SetArgs([]string{"--version"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := "git-dirstat version " + wantVersion + "\n"
+		if outBuf.String() != want {
+			t.Errorf("got %q, want %q", outBuf.String(), want)
+		}
+	})
 }
 
 func TestRootCommand_NonGitDir(t *testing.T) {
