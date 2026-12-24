@@ -408,22 +408,24 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 
 | Key | Action |
 | --- | --- |
-| `↑` / `k` | Move cursor up (Tree) / Move line cursor up (Diff / Blame) |
-| `↓` / `j` | Move cursor down (Tree) / Move line cursor down (Diff / Blame) |
+| `↑` / `k` | Move cursor up (Tree) / Move line cursor up (Diff / Blame / Log) |
+| `↓` / `j` | Move cursor down (Tree) / Move line cursor down (Diff / Blame / Log) |
 | `Shift+↑` / `K` | Jump to previous block sharing active commit ID or `(local)` (Blame, wraps around) |
 | `Shift+↓` / `J` | Jump to next block sharing active commit ID or `(local)` (Blame, wraps around) |
-| `Tab` / `Shift+Tab` | Toggle focus between Tree (`60:40`) and Diff/Blame (`30:70`) panes |
+| `Tab` / `Shift+Tab` | Toggle focus between Tree (`60:40`) and Diff/Blame/Log (`30:70`) panes |
 | `Enter` | Expand or collapse selected directory branch (Tree) |
-| `Space` | Expand or collapse directory (Tree) / Toggle commit detail panel for active line (Diff / Blame) |
+| `Space` | Expand or collapse directory (Tree) / Toggle commit detail panel (Diff / Blame / Oneline Log) |
 | `←` / `h` | Collapse current directory / jump to parent (Tree) |
-| `→` / `l` | Expand selected directory (Tree) |
-| `u` / `d` / `PgUp` / `PgDn` | Scroll diff half page / full page (Diff) |
-| `g` / `G` | Toggle graph (Tree) / Jump to top or bottom of diff (Diff) |
+| `→` | Expand selected directory (Tree) |
+| `u` / `d` / `PgUp` / `PgDn` | Scroll right pane half page / full page (Diff / Blame / Log) |
+| `g` / `G` | Toggle graph (Tree) / Jump to top or bottom of right pane |
 | `o` / `O` | Expand all / collapse all directories except root (Tree) |
 | `s` | Cycle sort order (Added, Deleted, Net, Percent, Files, Path) |
 | `p` | Toggle percentage column (Tree) |
-| `b` | Toggle full-file `Blame` mode (`Diff` / `Blame+Date` ⇄ `Blame`) |
-| `B` | Toggle full-file `Blame+Date` mode (`Diff` / `Blame` ⇄ `Blame+Date`) |
+| `b` | Toggle full-file `Blame` mode (`Diff` / `Blame+Date` / `Log`* ⇄ `Blame`) (*files only) |
+| `B` | Toggle full-file `Blame+Date` mode (`Diff` / `Blame` / `Log`* ⇄ `Blame+Date`) (*files only) |
+| `l` | Toggle one-line commit log mode (`Normal` / `Blame` / `Detail` ⇄ `Log`) |
+| `L` | Toggle detailed commit log mode (`Normal` / `Blame` / `Log` ⇄ `Detail`) |
 | `/` | Filter tree by path |
 | `Esc` | Return to Tree pane (Diff) / Clear filter / Close help modal |
 | `?` | Toggle help modal overlay |
@@ -436,5 +438,6 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 - `--no-color` suppresses ANSI escape sequences across all panes, diff lines, overlays, and filter input.
 - When `BlameLoader` is provided (default for `git-dirstat tui` / `-i`), pressing `b` switches the right pane from unified diff to the full source file with dynamic line numbers and pure-Go `go-git` blame metadata (`FileBlameProvider`, using an independent repository handle to prevent data races with `FileDiffProvider`). In working-tree mode, the real disk file is aligned against `HEAD` blame and uncommitted added/modified lines show `(local)` with subtle green text (deleted files fall back to `HEAD` with `[deleted]`); in commit-diff mode, the target commit is displayed (falling back to the base commit with `[deleted]`). Lines sharing the active line's commit ID (or `(local)` group) are highlighted with a muted blue background and bright bold hash (or `*` marker under `--no-color`). Press `B` or pass `--blame-date` to include `YYYY-MM-DD` dates.
 - When the right pane is focused, `↑`/`k`, `↓`/`j`, `u`/`d`, `PgUp`/`PgDn`, and `g`/`G` move a logical line cursor (initial position line 0), highlighting the active line in bold with the same selection background as the tree pane (or with a leading `>` marker under `--no-color`). Cursor resets to line 0 on file switch or `Diff ⇄ Blame/Blame+Date` transitions (preserved between `Blame` and `Blame+Date`).
-- Pressing `Space` in the right pane (in either Diff or Blame mode) toggles a bottom commit detail panel (up to 14 rows) showing short hash, author, timestamp, and commit message for the active line via `CommitLoader`, auto-following cursor movement and displaying subtle notices on `(local)` or non-commit lines. Switching files closes the panel.
+- Pressing `Space` in the right pane (in Diff, Blame, or Oneline Log mode) toggles a bottom commit detail panel (up to 14 rows) showing short hash, author, timestamp, and commit message for the active line via `CommitLoader`, auto-following cursor movement and displaying subtle notices on `(local)` or non-commit lines. Switching files closes the panel.
 - Binary files, empty files, files exceeding 1 MiB, or files exceeding 5,000 lines are safely skipped. When pane width is too narrow (`bodyWidth < 16`), the blame gutter is omitted with `[narrow]` in the header.
+- When `LogLoader` is provided (default for `git-dirstat tui` / `-i`), pressing `l` toggles one-line commit log (`<shortHash> <YYYY-MM-DD> <author> <subject>`) and `L` toggles detailed commit log (full hash, author, email, date, full message, and commit-wide change stats) for the selected root, directory, or file via pure-Go `FileLogProvider` (independent `*git.Repository` handle + `sync.Mutex` + `Close()`). In working-tree mode, history starts from `HEAD`; in commit-diff mode, history is restricted to `FromCommit..ToCommit` (`reachable(ToCommit) \ reachable(FromCommit)`, excluding `FromCommit` and its ancestors, shown as `[<from>..<to>]` in the header via `Options.LogRangeLabel`, showing `"No commits in this range for this path"` when empty). Commits are ordered by committer time, include merge commits, exclude uncommitted `(local)` changes, and are capped at 100 commits with a truncation footer notice. Log mode works in both panes without shifting focus, persists across tree navigation, always exits back to normal view (`Diff`/`Files`), ignores `b`/`B` when a directory is selected, and reuses cached detail entries for one-line view. In right-pane focus, `Space` toggles the bottom commit detail panel in one-line log mode (even for directories) and is disabled in detailed log mode.

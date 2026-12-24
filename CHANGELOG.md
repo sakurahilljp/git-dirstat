@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added pure-Go commit log views (`l` for one-line log, `L` for detailed log) in the TUI right pane for root, directory, and file nodes (`pkg/gitutil/log.go`, `pkg/model/diff.go`, `pkg/tui`, `cmd/tui.go`).
+  - Uses an independent `*git.Repository` handle with its own `sync.Mutex` (`FileLogProvider` with `Load`, `RangeLabel`, and `Close`) ordered by committer time, returning history from `HEAD` in working-tree mode or restricting to `FromCommit..ToCommit` (excluding `FromCommit` and its ancestors via commit-graph reachability, shown as `[from..to]` in the header) in commit-diff mode, including merge commits, excluding uncommitted `(local)` changes, and capped at 100 commits with a truncation notice.
+  - One-line log displays `<shortHash> <YYYY-MM-DD> <author> <subject>` (1 commit per row, truncated with `…`), reusing cached detail entries and supporting the `Space`-toggled bottom commit detail panel in right-pane focus (including on directories and when diff/blame loaders are unset).
+  - Detailed log displays full hash, timestamp, author/email, commit-wide change stats (`N file(s) changed, +A / -D`), and wrapped full commit message separated by horizontal rules (`Space` disabled).
+  - Symmetric `l` / `L` toggles work in both panes without moving focus, persist across tree navigation, and always return to normal view (`Diff`/`Files`) on toggle-off; `b`/`B` leave log mode unchanged when a directory is selected.
+
+### Changed
+- Reassigned `l` in the TUI tree pane from directory expand/collapse to one-line commit log view (`Enter`, `Space`, and `→` remain for directory expansion/collapse).
+
 ## [0.8.0] - 2026-12-25
 
 ### Added

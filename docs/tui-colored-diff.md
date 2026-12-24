@@ -156,3 +156,18 @@ sequenceDiagram
   - 右側ペインフォーカス時は Diff / Blame 共通で論理行カーソル（初期位置 0 行目）を持ち、`↑`/`k`・`↓`/`j`・`u`/`d`・`PgUp`/`PgDn`・`g`/`G` で移動。カラー時は現在論理行の全折り返し行を左ペインと同じ背景色（`colorSelected`、行幅全体）＋太字表示、`--no-color` 時は ANSI エスケープを抑止し先頭に `>` マーカーを表示。
   - 右側ペインで `Space` を押すと下側にコミット詳細パネル（最大 14 行）を表示／再押下で非表示。Diff モードでもオンデマンドで blame → commit を取得し、カーソル移動に自動追従。`(local)` 行・diff ヘッダー等ではパネルを開いたまま案内を表示し、ファイル切替時に閉じる。
 - **安全ガード**: バイナリ・空ファイル・1 MiB 超・5,000 行超を安全にスキップし、本文幅が 16 桁未満となる狭いペインでは自動的にガターを省略（`[narrow]`）。Working Tree 読み取りは共通の `resolveSafeRepoPath` でパストラバーサル／symlink 脱出を拒否。`AuthorName`・コミットメッセージも ANSI/OSC・改行サニタイズを実施し、`--no-color` では ANSI エスケープを完全抑止します。
+
+---
+
+## 9. コミットログビュー（`l` / `L`）
+
+右側ペインで、選択中のルート・ディレクトリ・ファイルに対する純 Go（`go-git v5` `repo.Log`）のコミット履歴を表示できます。
+
+- **独立リポジトリハンドル**: `pkg/gitutil/log.go` の `FileLogProvider` は `OpenRepository(repoRoot)` で別個の `*git.Repository` を開き、専用の `sync.Mutex`（`Load` / `Close`）で直列化します。
+- **キー操作・状態遷移**:
+  - `l`: ワンライナーログ（`<shortHash:7> <YYYY-MM-DD> <author:8> <subject>`、1 コミット 1 行で幅超過時は `…` 省略）
+  - `L`: 詳細ログ（フルハッシュ・日時・著者・メール・コミット全体の変更統計 `N file(s) changed, +A / -D`・フルメッセージ折り返し、コミット間を区切り線 `─` で分離）
+  - 左右どちらのペインでも有効でフォーカスは移動せず、ツリー移動中もログモードを維持します。左ペインのディレクトリ開閉は `enter` / `Space` / `→` を使用します。
+  - 再押下時は常に通常表示（ファイル: `Diff`、ディレクトリ: `Files`）へ戻ります。`b`/`B` はファイル選択時のみ Blame へ切り替わり、ディレクトリ選択時はログモードを維持します。
+- **範囲・件数制限・キャッシュ**: Working Tree 時は `HEAD` からの履歴、コミット指定時は `FromCommit..ToCommit`（`FromCommit` とその祖先を除外した `reachable(ToCommit) \ reachable(FromCommit)`、ヘッダーに `[<from>..<to>]` を表示、0 件時は `"No commits in this range for this path"`）をコミット時刻順（マージコミット含む、未コミット `(local)` なし）で直近 100 件まで取得し、超過時は末尾に `... (showing latest 100 commits)` を表示。`(path, isDir, includeStats)` でキャッシュし、詳細ログがキャッシュ済みの場合はワンライナー表示で再利用します。
+- **右ペイン操作**: ワンライナー表示では `Space` で下部コミット詳細パネルを開閉でき（ディレクトリや `DiffLoader`/`BlameLoader` 未設定時でも動作）、詳細ログ表示では行カーソル / スクロール移動のみ（`Space` 無効）となります。

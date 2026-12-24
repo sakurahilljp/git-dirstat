@@ -89,3 +89,45 @@ type FileBlame struct {
 	// Message provides an informational status message (e.g., skip reason or binary notice).
 	Message string
 }
+
+// LogEntry holds metadata, message, and optional commit-level statistics for a single commit.
+type LogEntry struct {
+	// Hash is the full commit SHA-1 hex string.
+	Hash string
+	// ShortHash is the shortened commit hash (7 chars).
+	ShortHash string
+	// AuthorName is the author display name.
+	AuthorName string
+	// AuthorEmail is the author email address.
+	AuthorEmail string
+	// Date is the author timestamp.
+	Date time.Time
+	// Subject is the first line of the commit message.
+	Subject string
+	// Message is the full commit message (subject + body).
+	Message string
+	// FilesChanged is the total number of files changed across the entire commit.
+	FilesChanged int
+	// Added is the total number of added lines across the entire commit.
+	Added int
+	// Deleted is the total number of deleted lines across the entire commit.
+	Deleted int
+	// StatsLoaded indicates whether FilesChanged/Added/Deleted were populated.
+	StatsLoaded bool
+}
+
+// PathLog holds commit history entries for a repository path (root, directory, or file).
+type PathLog struct {
+	// Path is the normalized repository-relative path ("" for repository root).
+	Path string
+	// IsDir indicates whether Path represents a directory (or repository root).
+	IsDir bool
+	// Entries holds commits ordered by committer time (newest first).
+	Entries []LogEntry
+	// Truncated indicates whether more commits exist beyond the configured limit.
+	Truncated bool
+	// HasStats indicates whether Entries were loaded with commit-level statistics.
+	HasStats bool
+	// Message provides an informational status message (e.g., empty history notice).
+	Message string
+}

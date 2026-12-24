@@ -120,6 +120,12 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 	}
 	defer func() { _ = blameProvider.Close() }()
 
+	logProvider, err := gitutil.NewFileLogProvider(resolved, repoCtx.RepoRoot, gitutil.FileLogOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = logProvider.Close() }()
+
 	return tui.Run(report, tui.Options{
 		ShowPercent:   cfg.ShowPercent,
 		ShowGraph:     cfg.ShowGraph,
@@ -130,5 +136,7 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		DiffLoader:    diffProvider.Load,
 		BlameLoader:   blameProvider.Load,
 		CommitLoader:  blameProvider.LoadCommit,
+		LogLoader:     logProvider.Load,
+		LogRangeLabel: logProvider.RangeLabel(),
 	})
 }

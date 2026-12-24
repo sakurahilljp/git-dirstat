@@ -36,6 +36,12 @@ type Options struct {
 	// CommitLoader loads full commit metadata and message for a commit SHA-1 hash on demand.
 	// When nil, commit detail lookup is unavailable.
 	CommitLoader func(hash string) (model.CommitInfo, error)
+	// LogLoader loads commit history for a repository path (root, directory, or file) on demand.
+	// When nil, log view toggling (l/L) is disabled.
+	LogLoader func(path string, isDir bool, includeStats bool) (model.PathLog, error)
+	// LogRangeLabel optionally describes the commit-diff log range (e.g. "abc1234..def5678")
+	// shown in the right-pane header when Log view is active.
+	LogRangeLabel string
 }
 
 type paneFocus int
@@ -43,6 +49,14 @@ type paneFocus int
 const (
 	focusTree paneFocus = iota
 	focusDetail
+)
+
+type logMode int
+
+const (
+	logModeNone logMode = iota
+	logModeOneline
+	logModeDetail
 )
 
 const (
@@ -101,6 +115,24 @@ type commitLoadedMsg struct {
 	err  error
 }
 
+type logCacheKey struct {
+	path         string
+	isDir        bool
+	includeStats bool
+}
+
+type logCacheEntry struct {
+	log model.PathLog
+	err error
+}
+
+type logLoadedMsg struct {
+	seq int
+	key logCacheKey
+	log model.PathLog
+	err error
+}
+
 type detailLineCommitKind int
 
 const (
@@ -155,12 +187,18 @@ type AppModel struct {
 	diffLoading        bool
 	loadingPath        string
 	activeDiffPath     string
+	activeIsDir        bool
 	lastDiffWidth      int
 	showBlame          bool
 	blameCache         map[string]blameCacheEntry
 	blameLoadSeq       int
 	blameLoading       bool
 	blameLoadingPath   string
+	logMode            logMode
+	logCache           map[logCacheKey]logCacheEntry
+	logLoadSeq         int
+	logLoading         bool
+	logLoadingKey      logCacheKey
 	detailCursor       int
 	detailLines        []detailLogicalLine
 	detailLineRowStart []int
@@ -222,6 +260,7 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		diffCache:      make(map[string]diffCacheEntry),
 		showBlame:      opts.ShowBlameDate && opts.BlameLoader != nil && opts.DiffLoader != nil,
 		blameCache:     make(map[string]blameCacheEntry),
+		logCache:       make(map[logCacheKey]logCacheEntry),
 		commitCache:    make(map[string]commitCacheEntry),
 	}
 
@@ -338,8 +377,20 @@ func (m *AppModel) commitDetailPanelHeight(contentHeight int) int {
 		return 0
 	}
 	curr := m.currentNode()
-	if curr == nil || curr.IsDir || m.opts.DiffLoader == nil {
+	if curr == nil {
 		return 0
+	}
+	switch m.logMode {
+	case logModeOneline:
+		if m.opts.LogLoader == nil {
+			return 0
+		}
+	case logModeDetail:
+		return 0
+	default:
+		if curr.IsDir || m.opts.DiffLoader == nil {
+			return 0
+		}
 	}
 	avail := contentHeight - detailHeaderLines - minCodeViewportHeight
 	if avail <= 0 {
@@ -391,10 +442,14 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.diffLoading = false
 		m.loadingPath = ""
 		m.activeDiffPath = ""
+		m.activeIsDir = false
 		m.lastDiffWidth = 0
 		m.blameLoadSeq++
 		m.blameLoading = false
 		m.blameLoadingPath = ""
+		m.logLoadSeq++
+		m.logLoading = false
+		m.logLoadingKey = logCacheKey{}
 		m.detailCursor = 0
 		m.detailLines = nil
 		m.detailLineRowStart = nil
@@ -406,26 +461,37 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		return nil
 	}
 
+	pathChanged := m.activeDiffPath != curr.Path || m.activeIsDir != curr.IsDir
+
 	if curr.IsDir || m.opts.DiffLoader == nil {
 		m.loadSeq++ // Invalidate any in-flight diff load for a previously selected file.
 		m.diffLoading = false
 		m.loadingPath = ""
 		m.activeDiffPath = curr.Path
+		m.activeIsDir = curr.IsDir
 		m.lastDiffWidth = 0
 		m.blameLoadSeq++ // Invalidate any in-flight blame load for a previously selected file.
 		m.blameLoading = false
 		m.blameLoadingPath = ""
-		m.detailCursor = 0
-		m.detailLines = nil
-		m.detailLineRowStart = nil
-		m.detailLineRowEnd = nil
-		m.resetCommitDetailState()
-		m.detailViewport.SetYOffset(0)
+		if pathChanged || m.logMode == logModeNone {
+			m.detailCursor = 0
+			m.detailLines = nil
+			m.detailLineRowStart = nil
+			m.detailLineRowEnd = nil
+			m.resetCommitDetailState()
+			m.detailViewport.SetYOffset(0)
+		}
 		m.syncDetailLayout()
+		if m.logMode != logModeNone && m.opts.LogLoader != nil {
+			logCmd := m.ensureLogLoaded(curr, m.logMode == logModeDetail)
+			m.refreshDetailViewport(pathChanged)
+			m.ensureDetailCursorVisible()
+			commitCmd := m.ensureSelectedCommitLoaded()
+			return batchCmds(logCmd, commitCmd)
+		}
 		return nil
 	}
 
-	pathChanged := m.activeDiffPath != curr.Path
 	if pathChanged {
 		m.detailCursor = 0
 		m.resetCommitDetailState()
@@ -438,7 +504,10 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.diffLoading = false
 		m.loadingPath = ""
 		m.activeDiffPath = curr.Path
-		m.renderActiveDetail(curr.Path, entry, pathChanged)
+		m.activeIsDir = curr.IsDir
+		if m.logMode == logModeNone || m.opts.LogLoader == nil {
+			m.renderActiveDetail(curr.Path, entry, pathChanged)
+		}
 	} else if !(m.diffLoading && m.loadingPath == curr.Path) {
 		m.loadSeq++
 		seq := m.loadSeq
@@ -447,12 +516,15 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.diffLoading = true
 		m.loadingPath = path
 		m.activeDiffPath = path
-		m.lastDiffWidth = m.detailViewport.Width
-		m.detailLines = nil
-		m.detailLineRowStart = nil
-		m.detailLineRowEnd = nil
-		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
-		m.detailViewport.SetYOffset(0)
+		m.activeIsDir = curr.IsDir
+		if m.logMode == logModeNone || m.opts.LogLoader == nil {
+			m.lastDiffWidth = m.detailViewport.Width
+			m.detailLines = nil
+			m.detailLineRowStart = nil
+			m.detailLineRowEnd = nil
+			m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
+			m.detailViewport.SetYOffset(0)
+		}
 
 		diffCmd = func() tea.Msg {
 			patch, err := loader(path)
@@ -465,14 +537,135 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		}
 	}
 
+	if m.logMode != logModeNone && m.opts.LogLoader != nil {
+		logCmd := m.ensureLogLoaded(curr, m.logMode == logModeDetail)
+		m.refreshDetailViewport(pathChanged)
+		m.ensureDetailCursorVisible()
+		commitCmd := m.ensureSelectedCommitLoaded()
+		return batchCmds(diffCmd, logCmd, commitCmd)
+	}
+
 	blameCmd := m.ensureBlameLoaded(curr)
-	if diffCmd != nil && blameCmd != nil {
-		return tea.Batch(diffCmd, blameCmd)
+	return batchCmds(diffCmd, blameCmd)
+}
+
+func batchCmds(cmds ...tea.Cmd) tea.Cmd {
+	var nonNil []tea.Cmd
+	for _, c := range cmds {
+		if c != nil {
+			nonNil = append(nonNil, c)
+		}
 	}
-	if diffCmd != nil {
-		return diffCmd
+	switch len(nonNil) {
+	case 0:
+		return nil
+	case 1:
+		return nonNil[0]
+	default:
+		return tea.Batch(nonNil...)
 	}
-	return blameCmd
+}
+
+func (m *AppModel) lookupCachedLog(path string, isDir bool, includeStats bool) (logCacheEntry, bool) {
+	key := logCacheKey{path: path, isDir: isDir, includeStats: includeStats}
+	if entry, ok := m.logCache[key]; ok {
+		return entry, true
+	}
+	if !includeStats {
+		detailKey := logCacheKey{path: path, isDir: isDir, includeStats: true}
+		if entry, ok := m.logCache[detailKey]; ok {
+			return entry, true
+		}
+	}
+	return logCacheEntry{}, false
+}
+
+func (m *AppModel) ensureLogLoaded(curr *model.TreeNode, includeStats bool) tea.Cmd {
+	if m.logMode == logModeNone || m.opts.LogLoader == nil || curr == nil {
+		return nil
+	}
+	if _, ok := m.lookupCachedLog(curr.Path, curr.IsDir, includeStats); ok {
+		m.logLoadSeq++
+		m.logLoading = false
+		m.logLoadingKey = logCacheKey{}
+		return nil
+	}
+	key := logCacheKey{path: curr.Path, isDir: curr.IsDir, includeStats: includeStats}
+	if m.logLoading && m.logLoadingKey == key {
+		return nil
+	}
+
+	m.logLoadSeq++
+	seq := m.logLoadSeq
+	loader := m.opts.LogLoader
+	m.logLoading = true
+	m.logLoadingKey = key
+
+	return func() tea.Msg {
+		logRes, err := loader(key.path, key.isDir, key.includeStats)
+		return logLoadedMsg{
+			seq: seq,
+			key: key,
+			log: logRes,
+			err: err,
+		}
+	}
+}
+
+func (m *AppModel) setLogMode(next logMode) tea.Cmd {
+	if m.opts.LogLoader == nil {
+		return nil
+	}
+	curr := m.currentNode()
+	prev := m.logMode
+	modeChanged := prev != next
+	m.logMode = next
+
+	if next != logModeNone {
+		m.showBlame = false
+		m.blameLoadSeq++
+		m.blameLoading = false
+		m.blameLoadingPath = ""
+	}
+	if modeChanged {
+		m.detailCursor = 0
+		if next == logModeDetail || next == logModeNone || prev == logModeNone {
+			m.resetCommitDetailState()
+		}
+	}
+	if next == logModeNone {
+		m.logLoadSeq++
+		m.logLoading = false
+		m.logLoadingKey = logCacheKey{}
+		m.syncDetailLayout()
+		m.refreshDetailViewport(true)
+		m.ensureDetailCursorVisible()
+		return nil
+	}
+
+	m.syncDetailLayout()
+	logCmd := m.ensureLogLoaded(curr, next == logModeDetail)
+	m.refreshDetailViewport(modeChanged)
+	m.ensureDetailCursorVisible()
+	var commitCmd tea.Cmd
+	if next == logModeOneline && m.showCommitDetail {
+		commitCmd = m.ensureSelectedCommitLoaded()
+	}
+	return batchCmds(logCmd, commitCmd)
+}
+
+func (m *AppModel) toggleLogOneline() tea.Cmd {
+	if m.logMode == logModeOneline {
+		return m.setLogMode(logModeNone)
+	}
+	return m.setLogMode(logModeOneline)
+}
+
+func (m *AppModel) toggleLogDetail() tea.Cmd {
+	if m.logMode == logModeDetail {
+		return m.setLogMode(logModeNone)
+	}
+	return m.setLogMode(logModeDetail)
 }
 
 func (m *AppModel) ensureBlameLoaded(curr *model.TreeNode) tea.Cmd {
@@ -556,6 +749,19 @@ func (m *AppModel) setBlameMode(showBlame, showDate bool) tea.Cmd {
 	if m.opts.BlameLoader == nil || m.opts.DiffLoader == nil {
 		return nil
 	}
+	curr := m.currentNode()
+	if m.logMode != logModeNone {
+		if curr == nil || curr.IsDir {
+			return nil
+		}
+		m.logMode = logModeNone
+		m.logLoadSeq++
+		m.logLoading = false
+		m.logLoadingKey = logCacheKey{}
+		m.resetCommitDetailState()
+		m.detailCursor = 0
+		m.syncDetailLayout()
+	}
 	wasBlame := m.showBlame
 	m.showBlame = showBlame
 	m.opts.ShowBlameDate = showDate
@@ -576,17 +782,11 @@ func (m *AppModel) setBlameMode(showBlame, showDate bool) tea.Cmd {
 		}
 		return nil
 	}
-	blameCmd := m.ensureBlameLoaded(m.currentNode())
+	blameCmd := m.ensureBlameLoaded(curr)
 	m.refreshDetailViewport(modeKindChanged)
 	m.ensureDetailCursorVisible()
 	commitCmd := m.ensureSelectedCommitLoaded()
-	if blameCmd != nil && commitCmd != nil {
-		return tea.Batch(blameCmd, commitCmd)
-	}
-	if blameCmd != nil {
-		return blameCmd
-	}
-	return commitCmd
+	return batchCmds(blameCmd, commitCmd)
 }
 
 func (m *AppModel) toggleBlame() tea.Cmd {
@@ -609,7 +809,28 @@ func (m *AppModel) toggleBlameDate() tea.Cmd {
 
 func (m *AppModel) toggleCommitDetail() tea.Cmd {
 	curr := m.currentNode()
-	if curr == nil || curr.IsDir || m.opts.DiffLoader == nil || m.opts.BlameLoader == nil {
+	if curr == nil {
+		return nil
+	}
+	if m.logMode == logModeDetail {
+		return nil
+	}
+	if m.logMode == logModeOneline {
+		if m.opts.LogLoader == nil || m.opts.CommitLoader == nil {
+			return nil
+		}
+		m.showCommitDetail = !m.showCommitDetail
+		m.syncDetailLayout()
+		if !m.showCommitDetail {
+			m.commitLoadSeq++
+			m.commitLoading = false
+			m.commitLoadingHash = ""
+			return nil
+		}
+		m.ensureDetailCursorVisible()
+		return m.ensureSelectedCommitLoaded()
+	}
+	if curr.IsDir || m.opts.DiffLoader == nil || m.opts.BlameLoader == nil {
 		return nil
 	}
 	m.showCommitDetail = !m.showCommitDetail
@@ -624,13 +845,7 @@ func (m *AppModel) toggleCommitDetail() tea.Cmd {
 	m.refreshDetailViewport(false)
 	m.ensureDetailCursorVisible()
 	commitCmd := m.ensureSelectedCommitLoaded()
-	if blameCmd != nil && commitCmd != nil {
-		return tea.Batch(blameCmd, commitCmd)
-	}
-	if blameCmd != nil {
-		return blameCmd
-	}
-	return commitCmd
+	return batchCmds(blameCmd, commitCmd)
 }
 
 func (m *AppModel) moveDetailCursor(delta int) tea.Cmd {
@@ -730,6 +945,13 @@ func (m *AppModel) ensureDetailCursorVisible() {
 	}
 	startRow := m.detailLineRowStart[m.detailCursor]
 	endRow := m.detailLineRowEnd[m.detailCursor]
+	// On the last selectable line, allow scrolling down to reveal any trailing
+	// non-selectable footer notice (e.g. truncated log/diff message).
+	if m.detailCursor == len(m.detailLines)-1 {
+		if total := m.detailViewport.TotalLineCount(); total > endRow {
+			endRow = total
+		}
+	}
 	yOff := m.detailViewport.YOffset
 	if startRow < yOff {
 		m.detailViewport.SetYOffset(startRow)
@@ -747,7 +969,18 @@ func (m *AppModel) ensureDetailCursorVisible() {
 
 func (m *AppModel) refreshDetailViewport(resetScroll bool) {
 	curr := m.currentNode()
-	if curr == nil || curr.IsDir || m.opts.DiffLoader == nil {
+	if curr == nil {
+		return
+	}
+	if m.logMode != logModeNone && m.opts.LogLoader != nil {
+		if m.logMode == logModeOneline {
+			m.renderLogOnelineContent(curr, resetScroll)
+		} else {
+			m.renderLogDetailContent(curr, resetScroll)
+		}
+		return
+	}
+	if curr.IsDir || m.opts.DiffLoader == nil {
 		return
 	}
 	if m.showBlame && m.opts.BlameLoader != nil {
@@ -770,11 +1003,303 @@ func (m *AppModel) refreshDetailViewport(resetScroll bool) {
 }
 
 func (m *AppModel) renderActiveDetail(path string, entry diffCacheEntry, resetScroll bool) {
+	if m.logMode != logModeNone && m.opts.LogLoader != nil {
+		if curr := m.currentNode(); curr != nil {
+			if m.logMode == logModeOneline {
+				m.renderLogOnelineContent(curr, resetScroll)
+			} else {
+				m.renderLogDetailContent(curr, resetScroll)
+			}
+			return
+		}
+	}
 	if m.showBlame && m.opts.BlameLoader != nil {
 		m.renderBlameSourceContent(path, resetScroll)
 		return
 	}
 	m.setDetailDiffContent(path, entry, resetScroll)
+}
+
+func (m *AppModel) renderLogOnelineContent(curr *model.TreeNode, resetScroll bool) {
+	width := m.detailViewport.Width
+	if width < 1 {
+		width = 40
+	}
+	m.lastDiffWidth = width
+	m.detailLines = nil
+	m.detailLineRowStart = nil
+	m.detailLineRowEnd = nil
+
+	entry, ok := m.lookupCachedLog(curr.Path, curr.IsDir, false)
+	if !ok {
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading log..."))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	if entry.err != nil {
+		var rows []string
+		errText := sanitizeBlameField(fmt.Sprintf("Failed to load log: %v", entry.err))
+		for _, wrapped := range wrapLine(errText, width) {
+			rows = append(rows, m.styled(diffDeletedStyle, wrapped))
+		}
+		m.detailViewport.SetContent(strings.Join(rows, "\n"))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	commits := entry.log.Entries
+	if len(commits) == 0 {
+		msg := entry.log.Message
+		if msg == "" {
+			msg = "No commits found for this path"
+		}
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  "+sanitizeBlameField(msg)))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	m.detailLines = make([]detailLogicalLine, len(commits))
+	m.detailLineRowStart = make([]int, len(commits))
+	m.detailLineRowEnd = make([]int, len(commits))
+	for i, c := range commits {
+		if c.Hash != "" {
+			m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: c.Hash}
+		}
+	}
+	m.clampDetailCursor()
+
+	cursorCol := 0
+	if m.opts.NoColor {
+		cursorCol = 1
+	}
+	bodyWidth := width - cursorCol
+	if bodyWidth < 1 {
+		bodyWidth = 1
+	}
+
+	var rows []string
+	for i, c := range commits {
+		hl := rowHighlightNone
+		if m.focus == focusDetail && i == m.detailCursor {
+			hl = rowHighlightCurrent
+		}
+		prefix := m.cursorPrefixForLine(hl, true)
+		row := prefix + m.formatLogOnelineRow(c, bodyWidth, hl)
+		m.detailLineRowStart[i] = len(rows)
+		rows = append(rows, m.padHighlightedRow(row, width, hl))
+		m.detailLineRowEnd[i] = len(rows)
+	}
+
+	if entry.log.Truncated {
+		note := fmt.Sprintf("... (showing latest %d commits)", len(commits))
+		rows = append(rows, m.cursorPrefixForLine(rowHighlightNone, false)+m.styled(diffMetaStyle, truncateToWidth(note, bodyWidth)))
+	}
+
+	m.detailViewport.SetContent(strings.Join(rows, "\n"))
+	if resetScroll {
+		m.detailViewport.SetYOffset(0)
+	}
+}
+
+func (m *AppModel) formatLogOnelineRow(c model.LogEntry, width int, hl rowHighlight) string {
+	shortHash := c.ShortHash
+	if shortHash == "" {
+		shortHash = shortDisplayHash(c.Hash)
+	}
+	hashStr := padRightToWidth(sanitizeBlameField(shortHash), blameHashWidth)
+	dateStr := strings.Repeat(" ", blameDateWidth)
+	if !c.Date.IsZero() {
+		dateStr = c.Date.Format("2006-01-02")
+	}
+	authorStr := padRightToWidth(sanitizeBlameField(c.AuthorName), blameAuthorWidth)
+	subjectStr := sanitizeBlameField(c.Subject)
+	if subjectStr == "" {
+		subjectStr = "(no subject)"
+	}
+
+	hashStyled := m.styled(m.styleForHighlight(diffBlameHashStyle, hl), hashStr)
+	sp := m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), " ")
+	dateStyled := m.styled(m.styleForHighlight(diffBlameDateStyle, hl), dateStr)
+	authorStyled := m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), authorStr)
+
+	metaPlainWidth := blameHashWidth + 1 + blameDateWidth + 1 + blameAuthorWidth + 1
+	if width <= metaPlainWidth {
+		plain := fmt.Sprintf("%s %s %s %s", hashStr, dateStr, authorStr, subjectStr)
+		return m.styled(m.styleForHighlight(diffContextStyle, hl), truncateToWidth(plain, width))
+	}
+
+	availSubject := width - metaPlainWidth
+	subjTrunc := truncateToWidth(subjectStr, availSubject)
+	subjStyled := m.styled(m.styleForHighlight(diffContextStyle, hl), subjTrunc)
+	return hashStyled + sp + dateStyled + sp + authorStyled + sp + subjStyled
+}
+
+func (m *AppModel) renderLogDetailContent(curr *model.TreeNode, resetScroll bool) {
+	width := m.detailViewport.Width
+	if width < 1 {
+		width = 40
+	}
+	m.lastDiffWidth = width
+	m.detailLines = nil
+	m.detailLineRowStart = nil
+	m.detailLineRowEnd = nil
+
+	entry, ok := m.lookupCachedLog(curr.Path, curr.IsDir, true)
+	if !ok {
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading detailed log..."))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	if entry.err != nil {
+		var rows []string
+		errText := sanitizeBlameField(fmt.Sprintf("Failed to load log: %v", entry.err))
+		for _, wrapped := range wrapLine(errText, width) {
+			rows = append(rows, m.styled(diffDeletedStyle, wrapped))
+		}
+		m.detailViewport.SetContent(strings.Join(rows, "\n"))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	commits := entry.log.Entries
+	if len(commits) == 0 {
+		msg := entry.log.Message
+		if msg == "" {
+			msg = "No commits found for this path"
+		}
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  "+sanitizeBlameField(msg)))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	cursorCol := 0
+	if m.opts.NoColor {
+		cursorCol = 1
+	}
+	bodyWidth := width - cursorCol
+	if bodyWidth < 1 {
+		bodyWidth = 1
+	}
+
+	type styledDetailRow struct {
+		text         string
+		style        lipgloss.Style
+		isStats      bool
+		filesChanged int
+		fileWord     string
+		added        int
+		deleted      int
+	}
+	var logicalRows []styledDetailRow
+	sepLine := strings.Repeat("─", bodyWidth)
+
+	for ci, c := range commits {
+		if ci > 0 {
+			logicalRows = append(logicalRows, styledDetailRow{text: sepLine, style: commitDetailSepStyle})
+		}
+
+		headerText := sanitizeBlameField(c.Hash)
+		if !c.Date.IsZero() {
+			headerText += "  " + c.Date.Format("2006-01-02 15:04")
+		}
+		for _, w := range wrapLine(headerText, bodyWidth) {
+			logicalRows = append(logicalRows, styledDetailRow{text: w, style: commitDetailHeaderStyle})
+		}
+
+		authorText := "Author: " + sanitizeBlameField(c.AuthorName)
+		if strings.TrimSpace(c.AuthorEmail) != "" {
+			authorText += " <" + sanitizeBlameField(c.AuthorEmail) + ">"
+		}
+		for _, w := range wrapLine(authorText, bodyWidth) {
+			logicalRows = append(logicalRows, styledDetailRow{text: w, style: commitDetailMetaStyle})
+		}
+
+		if c.StatsLoaded {
+			fileWord := "files"
+			if c.FilesChanged == 1 {
+				fileWord = "file"
+			}
+			plainStats := fmt.Sprintf("Stats: %d %s changed, +%d / -%d", c.FilesChanged, fileWord, c.Added, c.Deleted)
+			if lipgloss.Width(plainStats) <= bodyWidth {
+				logicalRows = append(logicalRows, styledDetailRow{
+					isStats:      true,
+					filesChanged: c.FilesChanged,
+					fileWord:     fileWord,
+					added:        c.Added,
+					deleted:      c.Deleted,
+				})
+			} else {
+				for _, w := range wrapLine(plainStats, bodyWidth) {
+					logicalRows = append(logicalRows, styledDetailRow{text: w, style: commitDetailMetaStyle})
+				}
+			}
+		}
+
+		logicalRows = append(logicalRows, styledDetailRow{text: "", style: commitDetailBodyStyle})
+
+		normalizedMsg := strings.ReplaceAll(strings.ReplaceAll(c.Message, "\r\n", "\n"), "\r", "\n")
+		trimmed := strings.TrimRight(normalizedMsg, "\n")
+		if strings.TrimSpace(trimmed) == "" {
+			logicalRows = append(logicalRows, styledDetailRow{text: "(empty commit message)", style: commitDetailMetaStyle})
+		} else {
+			for _, rl := range strings.Split(trimmed, "\n") {
+				clean := expandTabs(sanitizeDiffLine(rl))
+				for _, w := range wrapLine(clean, bodyWidth) {
+					logicalRows = append(logicalRows, styledDetailRow{text: w, style: commitDetailBodyStyle})
+				}
+			}
+		}
+	}
+
+	m.detailLines = make([]detailLogicalLine, len(logicalRows))
+	m.detailLineRowStart = make([]int, len(logicalRows))
+	m.detailLineRowEnd = make([]int, len(logicalRows))
+	m.clampDetailCursor()
+
+	rows := make([]string, 0, len(logicalRows)+1)
+	for i, lr := range logicalRows {
+		hl := rowHighlightNone
+		if m.focus == focusDetail && i == m.detailCursor {
+			hl = rowHighlightCurrent
+		}
+		prefix := m.cursorPrefixForLine(hl, true)
+		var rendered string
+		if lr.isStats {
+			rendered = m.styled(m.styleForHighlight(commitDetailMetaStyle, hl), fmt.Sprintf("Stats: %d %s changed, ", lr.filesChanged, lr.fileWord)) +
+				m.styled(m.styleForHighlight(diffAddedStyle, hl), fmt.Sprintf("+%d", lr.added)) +
+				m.styled(m.styleForHighlight(commitDetailMetaStyle, hl), " / ") +
+				m.styled(m.styleForHighlight(diffDeletedStyle, hl), fmt.Sprintf("-%d", lr.deleted))
+		} else {
+			rendered = m.styled(m.styleForHighlight(lr.style, hl), lr.text)
+		}
+		m.detailLineRowStart[i] = len(rows)
+		rows = append(rows, m.padHighlightedRow(prefix+rendered, width, hl))
+		m.detailLineRowEnd[i] = len(rows)
+	}
+
+	if entry.log.Truncated {
+		note := fmt.Sprintf("... (showing latest %d commits)", len(commits))
+		rows = append(rows, m.cursorPrefixForLine(rowHighlightNone, false)+m.styled(diffMetaStyle, truncateToWidth(note, bodyWidth)))
+	}
+
+	m.detailViewport.SetContent(strings.Join(rows, "\n"))
+	if resetScroll {
+		m.detailViewport.SetYOffset(0)
+	}
 }
 
 func (m *AppModel) clampDetailCursor() {
@@ -1124,6 +1649,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.diffLoading = false
 		m.loadingPath = ""
 		m.activeDiffPath = msg.path
+		if m.logMode != logModeNone && m.opts.LogLoader != nil {
+			return m, nil
+		}
 		m.renderActiveDetail(msg.path, m.diffCache[msg.path], true)
 		m.ensureDetailCursorVisible()
 		return m, m.ensureSelectedCommitLoaded()
@@ -1142,6 +1670,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.blameLoading = false
 		m.blameLoadingPath = ""
+		if m.logMode != logModeNone {
+			return m, nil
+		}
 		if m.showBlame || m.showCommitDetail {
 			m.refreshDetailViewport(false)
 			m.ensureDetailCursorVisible()
@@ -1161,6 +1692,29 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.commitLoading = false
 		m.commitLoadingHash = ""
+		return m, nil
+
+	case logLoadedMsg:
+		m.logCache[msg.key] = logCacheEntry{
+			log: msg.log,
+			err: msg.err,
+		}
+		if msg.seq != m.logLoadSeq {
+			return m, nil
+		}
+		curr := m.currentNode()
+		if curr == nil || curr.Path != msg.key.path || curr.IsDir != msg.key.isDir {
+			return m, nil
+		}
+		m.logLoading = false
+		m.logLoadingKey = logCacheKey{}
+		if m.logMode != logModeNone {
+			m.refreshDetailViewport(true)
+			m.ensureDetailCursorVisible()
+			if m.logMode == logModeOneline && m.showCommitDetail {
+				return m, m.ensureSelectedCommitLoaded()
+			}
+		}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -1271,6 +1825,10 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.toggleBlame()
 	case "B":
 		return m, m.toggleBlameDate()
+	case "l":
+		return m, m.toggleLogOneline()
+	case "L":
+		return m, m.toggleLogDetail()
 	case "/":
 		m.focus = focusTree
 		m.syncDetailLayout()
@@ -1306,7 +1864,7 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.onSelectionChanged()
 		}
 
-	case "enter", " ", "right", "l":
+	case "enter", " ", "right":
 		if curr := m.currentNode(); curr != nil && curr.IsDir {
 			curr.Expanded = !curr.Expanded
 			m.rebuildVisibleNodes()
@@ -1368,6 +1926,12 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "B":
 		return m, m.toggleBlameDate()
+
+	case "l":
+		return m, m.toggleLogOneline()
+
+	case "L":
+		return m, m.toggleLogDetail()
 
 	case "/":
 		m.isFiltering = true
@@ -1640,6 +2204,11 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 	}
 	lines = append(lines, strings.Repeat("─", width))
 
+	if m.logMode != logModeNone && m.opts.LogLoader != nil {
+		lines = append(lines, m.renderDetailViewportAndPanel(width, height)...)
+		return strings.Join(lines, "\n")
+	}
+
 	if curr.IsDir {
 		if len(curr.FileDiffs) == 0 {
 			lines = append(lines, "  (No direct files in this directory)")
@@ -1662,6 +2231,11 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 		return strings.Join(lines, "\n")
 	}
 
+	lines = append(lines, m.renderDetailViewportAndPanel(width, height)...)
+	return strings.Join(lines, "\n")
+}
+
+func (m *AppModel) renderDetailViewportAndPanel(width, height int) []string {
 	// Keep viewport synchronized in case View is called directly in tests without WindowSizeMsg.
 	panelHeight := m.commitDetailPanelHeight(height)
 	vpHeight := height - detailHeaderLines - panelHeight
@@ -1674,11 +2248,11 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 		m.refreshDetailViewport(false)
 	}
 
-	lines = append(lines, m.detailViewport.View())
+	out := []string{m.detailViewport.View()}
 	if panelHeight > 0 {
-		lines = append(lines, m.renderCommitDetailPanel(width, panelHeight))
+		out = append(out, m.renderCommitDetailPanel(width, panelHeight))
 	}
-	return strings.Join(lines, "\n")
+	return out
 }
 
 func (m *AppModel) renderCommitDetailPanel(width, panelHeight int) string {
@@ -1696,9 +2270,9 @@ func (m *AppModel) renderCommitDetailPanel(width, panelHeight int) string {
 	}
 
 	switch {
-	case curr != nil && m.blameLoading && m.blameLoadingPath == curr.Path && !m.hasValidBlameCache(curr.Path):
+	case m.logMode == logModeNone && curr != nil && m.blameLoading && m.blameLoadingPath == curr.Path && !m.hasValidBlameCache(curr.Path):
 		rows = append(rows, m.styled(commitDetailMetaStyle, truncateToWidth("Loading blame metadata...", width)))
-	case curr != nil && m.blameCacheHasErrorOrSkip(curr.Path):
+	case m.logMode == logModeNone && curr != nil && m.blameCacheHasErrorOrSkip(curr.Path):
 		msg := m.blameStatusMessage(curr.Path)
 		rows = append(rows, m.styled(commitDetailMetaStyle, truncateToWidth(msg, width)))
 	case !hasLine || line.commitKind == commitKindNone:
@@ -1817,30 +2391,58 @@ func (m *AppModel) renderFooter() string {
 	}
 
 	blameEnabled := m.opts.BlameLoader != nil && m.opts.DiffLoader != nil
+	logEnabled := m.opts.LogLoader != nil
 	var bar string
 	if m.focus == focusDetail {
 		focusLabel := "Diff"
-		if m.showBlame && blameEnabled {
+		if logEnabled && m.logMode != logModeNone {
+			focusLabel = "Log"
+		} else if m.showBlame && blameEnabled {
 			focusLabel = "Blame"
 		}
-		if blameEnabled {
-			if m.showBlame {
+		curr := m.currentNode()
+		blameSwitchable := blameEnabled && curr != nil && !curr.IsDir
+		switch {
+		case logEnabled && m.logMode == logModeOneline:
+			logKeys := "[↑/↓/j/k] Line  [Space] Commit  [l] Log  [L] Detail"
+			if blameSwitchable {
+				logKeys += "  [b] Blame"
+			}
+			bar = fmt.Sprintf(" Focus: %s  |  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys)
+		case logEnabled && m.logMode == logModeDetail:
+			logKeys := "[↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [l] Log  [L] Detail"
+			if blameSwitchable {
+				logKeys += "  [b] Blame"
+			}
+			bar = fmt.Sprintf(" Focus: %s  |  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys)
+		case blameEnabled && m.showBlame:
+			if logEnabled {
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame  [B] Blame+Date  [l/L] Log  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
+			} else {
 				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame  [B] Blame+Date  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
+			}
+		case blameEnabled:
+			if logEnabled {
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame  [B] Blame+Date  [l/L] Log  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
 			} else {
 				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame  [B] Blame+Date  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
 			}
-		} else {
+		case logEnabled:
+			bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
+		default:
 			bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
 		}
 	} else {
 		sortText := fmt.Sprintf("Sort: %s", m.opts.SortField)
+		parts := []string{"[↑/↓/j/k] Move", "[Space/Enter] Toggle", "[Tab] Focus"}
 		if blameEnabled {
-			keys := "[↑/↓/j/k] Move  [Space/Enter] Toggle  [Tab] Focus  [b] Blame  [o/O] All  [s] Sort  [p] %  [g] Graph  [/] Filter  [?] Help  [q] Quit"
-			bar = fmt.Sprintf(" %s  |  %s", sortText, keys)
-		} else {
-			keys := "[↑/↓/j/k] Move  [Space/Enter] Toggle  [Tab] Focus  [o/O] All  [s] Sort  [p] %  [g] Graph  [/] Filter  [?] Help  [q] Quit"
-			bar = fmt.Sprintf(" %s  |  %s", sortText, keys)
+			parts = append(parts, "[b] Blame")
 		}
+		if logEnabled {
+			parts = append(parts, "[l/L] Log")
+		}
+		parts = append(parts, "[o/O] All", "[s] Sort", "[p] %", "[g] Graph", "[/] Filter", "[?] Help", "[q] Quit")
+		bar = fmt.Sprintf(" %s  |  %s", sortText, strings.Join(parts, "  "))
 	}
 	maxBarWidth := m.width
 	if !m.opts.NoColor && maxBarWidth > 2 {
@@ -1861,24 +2463,26 @@ Navigation (Tree Pane):
   ↑, k          Move cursor up
   ↓, j          Move cursor down
   Space, Enter  Expand / collapse directory
-  →, l          Expand directory
+  →             Expand directory
   ←, h          Collapse directory or step to parent
   o             Expand all directories
   O             Collapse all directories (except root)
 
-Focus & Detail Navigation (Diff / Blame Pane):
-  Tab           Switch focus between Tree (60:40) and Diff/Blame (30:70)
+Focus & Detail Navigation (Diff / Blame / Log Pane):
+  Tab           Switch focus between Tree (60:40) and Diff/Blame/Log (30:70)
   ↑, k / ↓, j   Move line cursor up / down (bold active line)
   S-↑, K/S-↓, J Jump to prev / next block with same commit ID (Blame)
   u, d          Move half page up / down
   PgUp, PgDn    Move full page up / down
   g, G          Jump to first / last line
-  Space         Toggle commit detail panel for the current line
+  Space         Toggle commit detail panel (Diff / Blame / Oneline Log)
   Esc           Return focus to Tree pane
 
 Display & Options:
   b             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)
   B             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)
+  l             Toggle one-line commit log (Normal / Blame / Detail ⇄ Log)
+  L             Toggle detailed commit log (Normal / Blame / Log ⇄ Detail)
   s             Cycle sort field (added, deleted, net, percent, files, path)
   p             Toggle percentage column
   g             Toggle bar graph column (in Tree pane)
@@ -2114,6 +2718,26 @@ func padLeftToWidth(s string, targetWidth int) string {
 }
 
 func (m *AppModel) detailHeaderTitle(curr *model.TreeNode, width int) string {
+	if curr != nil && m.logMode != logModeNone && m.opts.LogLoader != nil {
+		title := "Details / Log"
+		includeStats := m.logMode == logModeDetail
+		if includeStats {
+			title += " [Detail]"
+		}
+		if rl := sanitizeBlameField(strings.TrimSpace(m.opts.LogRangeLabel)); rl != "" {
+			title += " [" + rl + "]"
+		}
+		if entry, ok := m.lookupCachedLog(curr.Path, curr.IsDir, includeStats); ok {
+			if entry.err != nil {
+				title += " [error]"
+			} else if entry.log.Truncated {
+				title += fmt.Sprintf(" [top %d]", len(entry.log.Entries))
+			}
+		} else if m.logLoading && m.logLoadingKey.path == curr.Path && m.logLoadingKey.isDir == curr.IsDir && m.logLoadingKey.includeStats == includeStats {
+			title += " [loading...]"
+		}
+		return truncateToWidth(title, width)
+	}
 	if curr == nil || curr.IsDir || m.opts.DiffLoader == nil {
 		return truncateToWidth("Details / Files", width)
 	}
