@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added pure-Go full-file blame view, logical line cursor, and commit detail panel in the TUI right pane (`pkg/gitutil/blame.go`, `pkg/model/diff.go`, `pkg/tui`, `cmd/tui.go`, `cmd/root.go`, `cmd/args.go`):
+  - Uses `go-git`'s `git.Blame` via an independent repository handle and dedicated mutex (`FileBlameProvider` with `Load`, `LoadCommit`, and `Close`) so blame and commit lookups run asynchronously without blocking diff preview or introducing `ObjectStorage` data races.
+  - Pressing `b` (default OFF, Tree or Diff focus) switches the right pane from unified diff to the **full source file** with dynamic line numbers and blame gutter (`hash author line │ `). Working-tree mode displays the actual disk file aligned against `HEAD` blame, marking uncommitted added/modified lines with `(local)` and subtle green text (deleted files fall back to `HEAD` with `[deleted]`); commit-diff mode displays the target commit (falling back to the base commit with `[deleted]`). In Blame view, lines sharing the active line's commit ID (or `(local)` group) are highlighted across full row width with a muted blue background (`colorSameCommit`) and bright bold hash (or `*` marker under `--no-color`), and `Shift+↑`/`K` and `Shift+↓`/`J` jump between matching contiguous block starts (wrapping around).
+  - Added optional commit date display (`YYYY-MM-DD`) via `--blame-date` (on `git-dirstat tui` and `git-dirstat -i`, opening directly in `Blame+Date` mode) and symmetric `b` (`Blame` toggle) / `B` (`Blame+Date` toggle) keybindings.
+  - Added a logical line cursor (initial position line 0) in the right pane for both Diff and Blame modes (`↑`/`↓`/`j`/`k`, `u`/`d`/`PgUp`/`PgDn`, `g`/`G`), rendering the active line in bold with the left-pane selection background highlight (`colorSelected` full-row width, or a `>` marker under `--no-color`). Resets to line 0 on file switch or `Diff ⇄ Blame/Blame+Date` transitions (preserves cursor on `Blame ⇄ Blame+Date`).
+  - Pressing `Space` in the right pane toggles a bottom commit detail panel (up to 14 rows) showing short hash, author, date, and commit message (auto-following the cursor, working on demand even in Diff mode, and showing subtle notices on `(local)` or non-commit lines). Resets closed on file switch.
+  - Includes binary detection, empty-file handling, size/line limits (1 MiB / 5,000 lines), stale-response sequence protection, display-width-aware wrapping with aligned continuation gutters, narrow-pane auto-omission (`[narrow]`), ANSI/newline sanitization, and full `--no-color` support.
+
 ## [0.7.2] - 2026-12-24
 
 ### Changed

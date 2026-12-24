@@ -168,6 +168,9 @@ flowchart TD
   - `pkg/gitutil/filediff.go`:
     - `FileDiffProvider`: Thread-safe (`sync.Mutex`) on-demand single-file unified diff generator supporting both commit-to-commit and working-tree comparisons using `go-git` (`utils/diff.Do` + `plumbing/format/diff.UnifiedEncoder`).
     - Enforces binary detection, 2 MiB per-side file size limit, 2,000-line output truncation, and safe repository-root path validation for working tree reads.
+  - `pkg/gitutil/blame.go`:
+    - `FileBlameProvider`: Pure-Go (`git.Blame`) single-file blame, full-file source alignment, and commit message loader opening an independent `*git.Repository` handle with its own `sync.Mutex` (plus `Load`, `LoadCommit`, and `Close`) to avoid `go-git` `ObjectStorage` data races alongside `FileDiffProvider`.
+    - Enforces empty-file shortcut, 1 MiB file size limit, binary detection, streaming 5,000-line limit, and shared safe disk path validation (`resolveSafeRepoPath`).
   - `repo.go`:
     - `OpenRepository(startPath)`: Discovers `.git` upward from CWD with `DetectDotGit: true` and `EnableDotGitCommonDir: true` (guaranteeing seamless compatibility with `git worktree` environments by traversing `commondir` references).
     - Verifies `repo.Head()`. If `.git` is not found or repository has zero commits, terminates with Exit Code 1.
@@ -222,6 +225,7 @@ flowchart TD
   - **Terminal Protection**: Requires active TTY via `isatty.IsTerminal()`; fails cleanly with Exit Code 2 in non-interactive pipelines.
   - **Navigation & Exploration**: Supports keyboard controls (`↑`/`↓`/`j`/`k` for selection, `Enter`/`Space`/`h`/`l` for branch expansion and collapsing).
   - **On-Demand Colored Diff Preview**: Automatically fetches plain unified diffs asynchronously via `Options.DiffLoader` (injected from `cmd/tui.go` using `gitutil.FileDiffProvider`), caches results, guards against stale responses with a monotonic sequence counter, wraps lines by display width before applying `lipgloss` styles, and honors `--no-color`. Falls back to line-count summaries when `DiffLoader` is `nil`.
+  - **Full-File Blame View & Commit Detail Panel**: Toggleable pure-Go full-file blame view (`b` key, `B` / `--blame-date` for `YYYY-MM-DD`) via `Options.BlameLoader` backed by `gitutil.FileBlameProvider`, aligning working-tree files against `HEAD` blame (marking uncommitted lines `(local)` in green) and showing target commits in commit-diff mode (deleted fallback `[deleted]`), highlighting lines sharing the active line's commit ID (or `(local)` group) with `colorSameCommit` (or `*` under `--no-color`). Both Diff and Blame modes share a logical line cursor (bold active line with selection background `colorSelected`, or `>` marker under `--no-color`, initial line 0) and a `Space`-toggled bottom commit detail panel (up to 14 rows, `Options.CommitLoader`) that fetches and auto-follows commit messages on demand.
   - **Dynamic Pane Focus & Scrolling**: Pressing `Tab` switches focus between the Tree pane (`60:40` split) and the Diff pane (`30:70` split) backed by `bubbles/viewport` (`j`/`k`, `u`/`d`, `PgUp`/`PgDn`, `g`/`G`, `Esc`).
   - **Interactive Sorting**: Pressing `s` dynamically re-sorts tree nodes by metrics without re-computing diffs.
 

@@ -65,6 +65,13 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 
 	reverse, _ := cmd.Flags().GetBool("reverse")
 	noColor, _ := cmd.Flags().GetBool("no-color")
+	showBlameDate := false
+	if cmd.Flags().Lookup("blame-date") != nil {
+		showBlameDate, err = cmd.Flags().GetBool("blame-date")
+		if err != nil {
+			return nil, model.NewInputError("invalid blame-date flag: %w", err)
+		}
+	}
 	percent, _ := cmd.Flags().GetBool("percent")
 	graph, _ := cmd.Flags().GetBool("graph")
 	stat, _ := cmd.Flags().GetBool("stat")
@@ -124,19 +131,20 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 	}
 
 	return &model.Config{
-		CommitOpts:  *commitOpts,
-		TargetPath:  targetPath,
-		Depth:       depth,
-		Sort:        sortField,
-		Reverse:     reverse,
-		Format:      format,
-		Exclude:     exclude,
-		NoColor:     noColor,
-		ShowPercent: percent,
-		ShowGraph:   graph,
-		Tree:        tree,
-		Interactive: interactive,
-		Workers:     workers,
+		CommitOpts:    *commitOpts,
+		TargetPath:    targetPath,
+		Depth:         depth,
+		Sort:          sortField,
+		Reverse:       reverse,
+		Format:        format,
+		Exclude:       exclude,
+		NoColor:       noColor,
+		ShowBlameDate: showBlameDate,
+		ShowPercent:   percent,
+		ShowGraph:     graph,
+		Tree:          tree,
+		Interactive:   interactive,
+		Workers:       workers,
 	}, nil
 }
 

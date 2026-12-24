@@ -4,12 +4,13 @@ import "github.com/charmbracelet/lipgloss"
 
 var (
 	// Colors
-	colorPrimary   = lipgloss.Color("39")  // Blue / Cyan
-	colorSecondary = lipgloss.Color("245") // Dim Gray
-	colorGreen     = lipgloss.Color("42")  // Green
-	colorRed       = lipgloss.Color("196") // Red
-	colorHighlight = lipgloss.Color("212") // Pink / Magenta
-	colorSelected  = lipgloss.Color("237") // Dark Gray background
+	colorPrimary    = lipgloss.Color("39")  // Blue / Cyan
+	colorSecondary  = lipgloss.Color("245") // Dim Gray
+	colorGreen      = lipgloss.Color("42")  // Green
+	colorRed        = lipgloss.Color("196") // Red
+	colorHighlight  = lipgloss.Color("212") // Pink / Magenta
+	colorSelected   = lipgloss.Color("237") // Dark Gray background
+	colorSameCommit = lipgloss.Color("24")  // Muted steel-blue background for matching commit lines
 
 	// Header Styles
 	titleStyle = lipgloss.NewStyle().
@@ -79,6 +80,53 @@ var (
 
 	diffMetaStyle = lipgloss.NewStyle().
 			Foreground(colorSecondary)
+
+	// Diff Blame Gutter Styles
+	diffBlameHashStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("214")) // Amber/Yellow for short hash
+
+	diffBlameDateStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("109")) // Muted cyan-gray for YYYY-MM-DD
+
+	diffBlameAuthorStyle = lipgloss.NewStyle().
+				Foreground(colorSecondary)
+
+	diffBlameLocalStyle = lipgloss.NewStyle().
+				Foreground(colorSecondary).
+				Italic(true)
+
+	diffBlameSepStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("240"))
+
+	blameLineNoStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("243"))
+
+	// Commit Detail Sub-pane Styles
+	commitDetailSepStyle = lipgloss.NewStyle().
+				Foreground(colorPrimary)
+
+	commitDetailHeaderStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("214"))
+
+	commitDetailMetaStyle = lipgloss.NewStyle().
+				Foreground(colorSecondary)
+
+	commitDetailBodyStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("252"))
+
+	// Active right-pane row background fill (matches left-pane cursorStyle background).
+	activeRowFillStyle = lipgloss.NewStyle().
+				Background(colorSelected)
+
+	// Same-commit line highlight styles in full-file blame view.
+	sameCommitRowFillStyle = lipgloss.NewStyle().
+				Background(colorSameCommit)
+
+	sameCommitHashStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("221")).
+				Background(colorSameCommit)
 
 	// Status / Footer Bar Styles
 	statusBarStyle = lipgloss.NewStyle().

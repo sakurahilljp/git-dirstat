@@ -139,3 +139,20 @@ sequenceDiagram
 2. **デバウンス / キャンセル制御**: 超大規模ファイル連続移動時の `FileDiffProvider.mu` 待機を短縮するため、`tea.Tick` による 50〜100ms のデバウンスや世代チェック導入が今後の候補です。
 3. **`--no-color` 時のフォーカス境界表現**: `NoColor` モードでもフォーカス中のペイン枠を `ThickBorder()` / `DoubleBorder()` で区別すると視認性がさらに向上します。
 4. **エラー結果のキャッシュ戦略**: 現在は一時的な読み込みエラーもセッション中キャッシュされるため、再試行キーやエラー非キャッシュ化を検討できます。
+
+---
+
+## 8. 全体 Blame ビュー・行カーソル・コミット詳細パネル（`b` / `B` / `Space` / `--blame-date`）
+
+右側ペインを拡張し、純 Go（`go-git v5` `git.Blame`）による **ファイル全体 Blame 表示**・**論理行カーソル**・**コミット詳細サブペイン** を実装しました。
+
+- **独立リポジトリハンドル**: `go-git` の `storage/filesystem.ObjectStorage` は `index` / `packfiles` map にロックを持たないため、`pkg/gitutil/blame.go` の `FileBlameProvider` は `OpenRepository(repoRoot)` で別個の `*git.Repository` を開き、専用の `sync.Mutex` で直列化します（`Load` / `LoadCommit` / `Close`）。これにより diff プレビューをブロックせず、並列実行しても data race を起こしません。
+- **操作・表示**:
+  - `b`: `Blame`（日付なし）モードトグル（`Diff`/`Blame+Date` ⇄ `Blame`）。`Diff` からの遷移時はカーソルを文頭リセット、`Blame+Date` からの遷移時はカーソル維持。
+  - `B`: `Blame+Date`（日付あり）モードトグル（`Diff`/`Blame` ⇄ `Blame+Date`）。`Diff` からの遷移時はカーソルを文頭リセット、`Blame` からの遷移時はカーソル維持。`--blame-date` 指定時は最初から `Blame+Date` で起動。
+  - ガター形式は動的桁幅の行番号付き（`hash:7 author:8 line │ `、日時付き時は `hash:7 YYYY-MM-DD author:8 line │ `）。
+  - Working Tree 比較時は実ファイル（ディスク）全体を表示し、`HEAD` との差分で未変更行に `HEAD` blame、追加・未コミット変更行に `(local)`＋控えめな緑色テキストを適用（削除ファイルは `HEAD` にフォールバックし `[deleted]`）。コミット間比較時は `ToCommit` 全体を表示（削除ファイルは `FromCommit` にフォールバックし `[deleted]`）。
+  - Blame 表示かつ右ペインフォーカス時は、現在行と同じコミット ID（および `(local)` 同士）を持つ全行を控えめな青系背景（`colorSameCommit` / `24`、行幅全体）＋明るい太字ハッシュで強調（`--no-color` 時は行頭に `*` マーカー）。`Shift+↑`/`K` および `Shift+↓`/`J` で同一コミット（または `(local)`）の連続ブロック先頭へ前後ジャンプ（先頭／末尾でラップアラウンド、ブロックが 1 つだけの時は移動しない）。
+  - 右側ペインフォーカス時は Diff / Blame 共通で論理行カーソル（初期位置 0 行目）を持ち、`↑`/`k`・`↓`/`j`・`u`/`d`・`PgUp`/`PgDn`・`g`/`G` で移動。カラー時は現在論理行の全折り返し行を左ペインと同じ背景色（`colorSelected`、行幅全体）＋太字表示、`--no-color` 時は ANSI エスケープを抑止し先頭に `>` マーカーを表示。
+  - 右側ペインで `Space` を押すと下側にコミット詳細パネル（最大 14 行）を表示／再押下で非表示。Diff モードでもオンデマンドで blame → commit を取得し、カーソル移動に自動追従。`(local)` 行・diff ヘッダー等ではパネルを開いたまま案内を表示し、ファイル切替時に閉じる。
+- **安全ガード**: バイナリ・空ファイル・1 MiB 超・5,000 行超を安全にスキップし、本文幅が 16 桁未満となる狭いペインでは自動的にガターを省略（`[narrow]`）。Working Tree 読み取りは共通の `resolveSafeRepoPath` でパストラバーサル／symlink 脱出を拒否。`AuthorName`・コミットメッセージも ANSI/OSC・改行サニタイズを実施し、`--no-color` では ANSI エスケープを完全抑止します。

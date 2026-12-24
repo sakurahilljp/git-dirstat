@@ -964,4 +964,85 @@ func TestParseAndValidate_OptionalFlagsAndTypeErrors(t *testing.T) {
 			t.Errorf("error = %q, want substring %q", err.Error(), "invalid format flag")
 		}
 	})
+
+	t.Run("minimal command without blame-date defaults to false", func(t *testing.T) {
+		cmd := newMinimalCmd()
+		if cmd.Flags().Lookup("blame-date") != nil {
+			t.Fatalf("minimal command should not define blame-date flag")
+		}
+
+		cfg, err := ParseAndValidate(cmd, nil)
+		if err != nil {
+			t.Fatalf("ParseAndValidate() unexpected error: %v", err)
+		}
+		if cfg.ShowBlameDate {
+			t.Errorf("ShowBlameDate = true, want false")
+		}
+	})
+
+	t.Run("wrong-type blame-date flag returns ExitCode 2 input error", func(t *testing.T) {
+		cmd := newMinimalCmd()
+		cmd.Flags().String("blame-date", "not-a-bool", "Wrong type blame-date")
+
+		_, err := ParseAndValidate(cmd, nil)
+		if err == nil {
+			t.Fatalf("expected error for wrong-type blame-date flag, got nil")
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Errorf("expected ExitCodeError with code 2, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "invalid blame-date flag") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "invalid blame-date flag")
+		}
+	})
+}
+
+func TestParseAndValidate_BlameDateFlag(t *testing.T) {
+	builders := []struct {
+		name string
+		new  func() *cobra.Command
+	}{
+		{name: "tui", new: NewTUICommand},
+		{name: "root", new: NewRootCommand},
+	}
+
+	for _, b := range builders {
+		t.Run(b.name, func(t *testing.T) {
+			flag := b.new().Flags().Lookup("blame-date")
+			if flag == nil {
+				t.Fatalf("expected %s command to define --blame-date flag", b.name)
+			}
+			if flag.DefValue != "false" {
+				t.Errorf("expected --blame-date default value %q, got %q", "false", flag.DefValue)
+			}
+
+			cases := []struct {
+				name string
+				args []string
+				want bool
+			}{
+				{name: "default false", args: []string{}, want: false},
+				{name: "enabled", args: []string{"--blame-date"}, want: true},
+				{name: "explicit true", args: []string{"--blame-date=true"}, want: true},
+				{name: "explicit false", args: []string{"--blame-date=false"}, want: false},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					cmd := b.new()
+					if err := cmd.ParseFlags(tc.args); err != nil {
+						t.Fatalf("ParseFlags(%v) unexpected error: %v", tc.args, err)
+					}
+					cfg, err := ParseAndValidate(cmd, cmd.Flags().Args())
+					if err != nil {
+						t.Fatalf("ParseAndValidate() unexpected error: %v", err)
+					}
+					if cfg.ShowBlameDate != tc.want {
+						t.Errorf("ShowBlameDate = %v, want %v", cfg.ShowBlameDate, tc.want)
+					}
+				})
+			}
+		})
+	}
 }

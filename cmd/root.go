@@ -76,6 +76,7 @@ func NewRootCommand() *cobra.Command {
 	var treeFlag bool
 	var interactiveFlag bool
 	var workersFlag int
+	var blameDateFlag bool
 
 	rootCmd := &cobra.Command{
 		Use:           "git-dirstat [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
@@ -214,6 +215,7 @@ func NewRootCommand() *cobra.Command {
 	rootCmd.Flags().BoolVar(&treeFlag, "tree", false, "Output hierarchical tree view")
 	rootCmd.Flags().BoolVarP(&interactiveFlag, "interactive", "i", false, "Start interactive TUI browser")
 	rootCmd.Flags().IntVarP(&workersFlag, "workers", "W", 1, "Number of concurrent workers for diff calculation (1 = serial, 0 = auto)")
+	rootCmd.Flags().BoolVar(&blameDateFlag, "blame-date", false, "Include commit date (YYYY-MM-DD) in TUI blame gutter")
 
 	rootCmd.AddCommand(NewChurnCommand())
 	rootCmd.AddCommand(NewTUICommand())

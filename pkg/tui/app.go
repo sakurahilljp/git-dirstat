@@ -6,6 +6,7 @@ import (
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -27,6 +28,14 @@ type Options struct {
 	// DiffLoader loads the plain unified diff for a single repository-relative file path on demand.
 	// When nil, the detail pane falls back to displaying line-count summaries only.
 	DiffLoader func(path string) (model.FilePatch, error)
+	// ShowBlameDate includes commit date (YYYY-MM-DD) in the blame gutter when blame is enabled.
+	ShowBlameDate bool
+	// BlameLoader loads line-level blame metadata and full-file source lines for a single repository-relative file path on demand.
+	// When nil, blame toggling and commit detail lookup are disabled.
+	BlameLoader func(path string) (model.FileBlame, error)
+	// CommitLoader loads full commit metadata and message for a commit SHA-1 hash on demand.
+	// When nil, commit detail lookup is unavailable.
+	CommitLoader func(hash string) (model.CommitInfo, error)
 }
 
 type paneFocus int
@@ -37,8 +46,17 @@ const (
 )
 
 const (
-	detailHeaderLines = 4
-	minTwoPaneWidth   = 80
+	detailHeaderLines        = 4
+	minTwoPaneWidth          = 80
+	blameHashWidth           = 7
+	blameDateWidth           = 10
+	blameAuthorWidth         = 8
+	blameSep                 = " │ "
+	blameSepWidth            = 3
+	blameLocalLabel          = "(local)"
+	minDiffBodyWidthForBlame = 16
+	maxCommitDetailHeight    = 14
+	minCodeViewportHeight    = 3
 )
 
 type flatNode struct {
@@ -59,6 +77,51 @@ type diffLoadedMsg struct {
 	err   error
 }
 
+type blameCacheEntry struct {
+	blame model.FileBlame
+	err   error
+}
+
+type blameLoadedMsg struct {
+	seq   int
+	path  string
+	blame model.FileBlame
+	err   error
+}
+
+type commitCacheEntry struct {
+	info model.CommitInfo
+	err  error
+}
+
+type commitLoadedMsg struct {
+	seq  int
+	hash string
+	info model.CommitInfo
+	err  error
+}
+
+type detailLineCommitKind int
+
+const (
+	commitKindNone detailLineCommitKind = iota
+	commitKindLocal
+	commitKindCommit
+)
+
+type detailLogicalLine struct {
+	commitKind detailLineCommitKind
+	commitHash string
+}
+
+type rowHighlight int
+
+const (
+	rowHighlightNone rowHighlight = iota
+	rowHighlightCurrent
+	rowHighlightSameCommit
+)
+
 type diffLineKind int
 
 const (
@@ -72,27 +135,41 @@ const (
 
 // AppModel is the Bubbletea model for git-dirstat TUI.
 type AppModel struct {
-	report         *model.TreeReport
-	opts           Options
-	width          int
-	height         int
-	cursor         int
-	visibleNodes   []flatNode
-	sortIndex      int
-	sortFields     []string
-	filterInput    textinput.Model
-	isFiltering    bool
-	filterQuery    string
-	showHelp       bool
-	scrollOffset   int
-	focus          paneFocus
-	detailViewport viewport.Model
-	diffCache      map[string]diffCacheEntry
-	loadSeq        int
-	diffLoading    bool
-	loadingPath    string
-	activeDiffPath string
-	lastDiffWidth  int
+	report             *model.TreeReport
+	opts               Options
+	width              int
+	height             int
+	cursor             int
+	visibleNodes       []flatNode
+	sortIndex          int
+	sortFields         []string
+	filterInput        textinput.Model
+	isFiltering        bool
+	filterQuery        string
+	showHelp           bool
+	scrollOffset       int
+	focus              paneFocus
+	detailViewport     viewport.Model
+	diffCache          map[string]diffCacheEntry
+	loadSeq            int
+	diffLoading        bool
+	loadingPath        string
+	activeDiffPath     string
+	lastDiffWidth      int
+	showBlame          bool
+	blameCache         map[string]blameCacheEntry
+	blameLoadSeq       int
+	blameLoading       bool
+	blameLoadingPath   string
+	detailCursor       int
+	detailLines        []detailLogicalLine
+	detailLineRowStart []int
+	detailLineRowEnd   []int
+	showCommitDetail   bool
+	commitCache        map[string]commitCacheEntry
+	commitLoadSeq      int
+	commitLoading      bool
+	commitLoadingHash  string
 }
 
 var defaultSortFields = []string{
@@ -143,6 +220,9 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		focus:          focusTree,
 		detailViewport: viewport.New(30, 18),
 		diffCache:      make(map[string]diffCacheEntry),
+		showBlame:      opts.ShowBlameDate && opts.BlameLoader != nil && opts.DiffLoader != nil,
+		blameCache:     make(map[string]blameCacheEntry),
+		commitCache:    make(map[string]commitCacheEntry),
 	}
 
 	m.rebuildVisibleNodes()
@@ -253,6 +333,24 @@ func (m *AppModel) paneDimensions() (contentHeight, leftWidth, rightWidth, right
 	return contentHeight, leftWidth, rightWidth, rightInnerWidth
 }
 
+func (m *AppModel) commitDetailPanelHeight(contentHeight int) int {
+	if !m.showCommitDetail {
+		return 0
+	}
+	curr := m.currentNode()
+	if curr == nil || curr.IsDir || m.opts.DiffLoader == nil {
+		return 0
+	}
+	avail := contentHeight - detailHeaderLines - minCodeViewportHeight
+	if avail <= 0 {
+		return 0
+	}
+	if avail > maxCommitDetailHeight {
+		return maxCommitDetailHeight
+	}
+	return avail
+}
+
 func (m *AppModel) syncDetailLayout() {
 	if m.width < minTwoPaneWidth && m.focus == focusDetail {
 		m.focus = focusTree
@@ -263,7 +361,8 @@ func (m *AppModel) syncDetailLayout() {
 		return
 	}
 
-	vpHeight := contentHeight - detailHeaderLines
+	panelHeight := m.commitDetailPanelHeight(contentHeight)
+	vpHeight := contentHeight - detailHeaderLines - panelHeight
 	if vpHeight < 1 {
 		vpHeight = 1
 	}
@@ -275,6 +374,14 @@ func (m *AppModel) syncDetailLayout() {
 	if prevWidth != rightInnerWidth {
 		m.refreshDetailViewport(false)
 	}
+	m.ensureDetailCursorVisible()
+}
+
+func (m *AppModel) resetCommitDetailState() {
+	m.showCommitDetail = false
+	m.commitLoadSeq++
+	m.commitLoading = false
+	m.commitLoadingHash = ""
 }
 
 func (m *AppModel) onSelectionChanged() tea.Cmd {
@@ -285,8 +392,17 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.loadingPath = ""
 		m.activeDiffPath = ""
 		m.lastDiffWidth = 0
+		m.blameLoadSeq++
+		m.blameLoading = false
+		m.blameLoadingPath = ""
+		m.detailCursor = 0
+		m.detailLines = nil
+		m.detailLineRowStart = nil
+		m.detailLineRowEnd = nil
+		m.resetCommitDetailState()
 		m.detailViewport.SetContent("")
 		m.detailViewport.SetYOffset(0)
+		m.syncDetailLayout()
 		return nil
 	}
 
@@ -296,44 +412,336 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.loadingPath = ""
 		m.activeDiffPath = curr.Path
 		m.lastDiffWidth = 0
+		m.blameLoadSeq++ // Invalidate any in-flight blame load for a previously selected file.
+		m.blameLoading = false
+		m.blameLoadingPath = ""
+		m.detailCursor = 0
+		m.detailLines = nil
+		m.detailLineRowStart = nil
+		m.detailLineRowEnd = nil
+		m.resetCommitDetailState()
 		m.detailViewport.SetYOffset(0)
+		m.syncDetailLayout()
 		return nil
 	}
 
+	pathChanged := m.activeDiffPath != curr.Path
+	if pathChanged {
+		m.detailCursor = 0
+		m.resetCommitDetailState()
+		m.syncDetailLayout()
+	}
+
+	var diffCmd tea.Cmd
 	if entry, ok := m.diffCache[curr.Path]; ok {
-		pathChanged := m.activeDiffPath != curr.Path
 		m.loadSeq++
 		m.diffLoading = false
 		m.loadingPath = ""
 		m.activeDiffPath = curr.Path
-		m.setDetailDiffContent(entry, pathChanged)
+		m.renderActiveDetail(curr.Path, entry, pathChanged)
+	} else if !(m.diffLoading && m.loadingPath == curr.Path) {
+		m.loadSeq++
+		seq := m.loadSeq
+		path := curr.Path
+		loader := m.opts.DiffLoader
+		m.diffLoading = true
+		m.loadingPath = path
+		m.activeDiffPath = path
+		m.lastDiffWidth = m.detailViewport.Width
+		m.detailLines = nil
+		m.detailLineRowStart = nil
+		m.detailLineRowEnd = nil
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
+		m.detailViewport.SetYOffset(0)
+
+		diffCmd = func() tea.Msg {
+			patch, err := loader(path)
+			return diffLoadedMsg{
+				seq:   seq,
+				path:  path,
+				patch: patch,
+				err:   err,
+			}
+		}
+	}
+
+	blameCmd := m.ensureBlameLoaded(curr)
+	if diffCmd != nil && blameCmd != nil {
+		return tea.Batch(diffCmd, blameCmd)
+	}
+	if diffCmd != nil {
+		return diffCmd
+	}
+	return blameCmd
+}
+
+func (m *AppModel) ensureBlameLoaded(curr *model.TreeNode) tea.Cmd {
+	if (!m.showBlame && !m.showCommitDetail) || m.opts.BlameLoader == nil || curr == nil || curr.IsDir {
+		return nil
+	}
+	if _, ok := m.blameCache[curr.Path]; ok {
+		m.blameLoadSeq++
+		m.blameLoading = false
+		m.blameLoadingPath = ""
+		return nil
+	}
+	if m.blameLoading && m.blameLoadingPath == curr.Path {
 		return nil
 	}
 
-	// Start async load if not already loading this exact path.
-	if m.diffLoading && m.loadingPath == curr.Path {
-		return nil
-	}
-
-	m.loadSeq++
-	seq := m.loadSeq
+	m.blameLoadSeq++
+	seq := m.blameLoadSeq
 	path := curr.Path
-	loader := m.opts.DiffLoader
-	m.diffLoading = true
-	m.loadingPath = path
-	m.activeDiffPath = path
-	m.lastDiffWidth = m.detailViewport.Width
-	m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
-	m.detailViewport.SetYOffset(0)
+	loader := m.opts.BlameLoader
+	m.blameLoading = true
+	m.blameLoadingPath = path
 
 	return func() tea.Msg {
-		patch, err := loader(path)
-		return diffLoadedMsg{
+		blame, err := loader(path)
+		return blameLoadedMsg{
 			seq:   seq,
 			path:  path,
-			patch: patch,
+			blame: blame,
 			err:   err,
 		}
+	}
+}
+
+func (m *AppModel) ensureSelectedCommitLoaded() tea.Cmd {
+	if !m.showCommitDetail || m.opts.CommitLoader == nil {
+		return nil
+	}
+	if m.detailCursor < 0 || m.detailCursor >= len(m.detailLines) {
+		m.commitLoadSeq++
+		m.commitLoading = false
+		m.commitLoadingHash = ""
+		return nil
+	}
+	line := m.detailLines[m.detailCursor]
+	if line.commitKind != commitKindCommit || line.commitHash == "" {
+		m.commitLoadSeq++
+		m.commitLoading = false
+		m.commitLoadingHash = ""
+		return nil
+	}
+	if _, ok := m.commitCache[line.commitHash]; ok {
+		m.commitLoadSeq++
+		m.commitLoading = false
+		m.commitLoadingHash = ""
+		return nil
+	}
+	if m.commitLoading && m.commitLoadingHash == line.commitHash {
+		return nil
+	}
+
+	m.commitLoadSeq++
+	seq := m.commitLoadSeq
+	hash := line.commitHash
+	loader := m.opts.CommitLoader
+	m.commitLoading = true
+	m.commitLoadingHash = hash
+
+	return func() tea.Msg {
+		info, err := loader(hash)
+		return commitLoadedMsg{
+			seq:  seq,
+			hash: hash,
+			info: info,
+			err:  err,
+		}
+	}
+}
+
+func (m *AppModel) setBlameMode(showBlame, showDate bool) tea.Cmd {
+	if m.opts.BlameLoader == nil || m.opts.DiffLoader == nil {
+		return nil
+	}
+	wasBlame := m.showBlame
+	m.showBlame = showBlame
+	m.opts.ShowBlameDate = showDate
+	modeKindChanged := wasBlame != showBlame
+	if modeKindChanged {
+		m.detailCursor = 0
+	}
+	if !showBlame {
+		if !m.showCommitDetail {
+			m.blameLoadSeq++
+			m.blameLoading = false
+			m.blameLoadingPath = ""
+		}
+		m.refreshDetailViewport(true)
+		m.ensureDetailCursorVisible()
+		if m.showCommitDetail {
+			return m.ensureSelectedCommitLoaded()
+		}
+		return nil
+	}
+	blameCmd := m.ensureBlameLoaded(m.currentNode())
+	m.refreshDetailViewport(modeKindChanged)
+	m.ensureDetailCursorVisible()
+	commitCmd := m.ensureSelectedCommitLoaded()
+	if blameCmd != nil && commitCmd != nil {
+		return tea.Batch(blameCmd, commitCmd)
+	}
+	if blameCmd != nil {
+		return blameCmd
+	}
+	return commitCmd
+}
+
+func (m *AppModel) toggleBlame() tea.Cmd {
+	if m.showBlame && !m.opts.ShowBlameDate {
+		// Blame -> Diff
+		return m.setBlameMode(false, false)
+	}
+	// Diff or Blame+Date -> Blame
+	return m.setBlameMode(true, false)
+}
+
+func (m *AppModel) toggleBlameDate() tea.Cmd {
+	if m.showBlame && m.opts.ShowBlameDate {
+		// Blame+Date -> Diff
+		return m.setBlameMode(false, false)
+	}
+	// Diff or Blame -> Blame+Date
+	return m.setBlameMode(true, true)
+}
+
+func (m *AppModel) toggleCommitDetail() tea.Cmd {
+	curr := m.currentNode()
+	if curr == nil || curr.IsDir || m.opts.DiffLoader == nil || m.opts.BlameLoader == nil {
+		return nil
+	}
+	m.showCommitDetail = !m.showCommitDetail
+	m.syncDetailLayout()
+	if !m.showCommitDetail {
+		m.commitLoadSeq++
+		m.commitLoading = false
+		m.commitLoadingHash = ""
+		return nil
+	}
+	blameCmd := m.ensureBlameLoaded(curr)
+	m.refreshDetailViewport(false)
+	m.ensureDetailCursorVisible()
+	commitCmd := m.ensureSelectedCommitLoaded()
+	if blameCmd != nil && commitCmd != nil {
+		return tea.Batch(blameCmd, commitCmd)
+	}
+	if blameCmd != nil {
+		return blameCmd
+	}
+	return commitCmd
+}
+
+func (m *AppModel) moveDetailCursor(delta int) tea.Cmd {
+	if len(m.detailLines) == 0 {
+		m.detailCursor = 0
+		return nil
+	}
+	next := m.detailCursor + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(m.detailLines) {
+		next = len(m.detailLines) - 1
+	}
+	if next == m.detailCursor {
+		m.ensureDetailCursorVisible()
+		return nil
+	}
+	m.detailCursor = next
+	m.refreshDetailViewport(false)
+	m.ensureDetailCursorVisible()
+	return m.ensureSelectedCommitLoaded()
+}
+
+func (m *AppModel) setDetailCursor(index int) tea.Cmd {
+	if len(m.detailLines) == 0 {
+		m.detailCursor = 0
+		return nil
+	}
+	if index < 0 {
+		index = 0
+	}
+	if index >= len(m.detailLines) {
+		index = len(m.detailLines) - 1
+	}
+	if index == m.detailCursor {
+		m.ensureDetailCursorVisible()
+		return nil
+	}
+	m.detailCursor = index
+	m.refreshDetailViewport(false)
+	m.ensureDetailCursorVisible()
+	return m.ensureSelectedCommitLoaded()
+}
+
+func sameCommitBlockStarts(lines []detailLogicalLine, active detailLogicalLine) []int {
+	var starts []int
+	prevMatch := false
+	for i, l := range lines {
+		match := isSameCommitLine(active, l)
+		if match && !prevMatch {
+			starts = append(starts, i)
+		}
+		prevMatch = match
+	}
+	return starts
+}
+
+func (m *AppModel) jumpSameCommitBlock(dir int) tea.Cmd {
+	if !m.showBlame || m.opts.BlameLoader == nil || len(m.detailLines) == 0 {
+		return nil
+	}
+	if m.detailCursor < 0 || m.detailCursor >= len(m.detailLines) {
+		return nil
+	}
+	active := m.detailLines[m.detailCursor]
+	starts := sameCommitBlockStarts(m.detailLines, active)
+	if len(starts) <= 1 {
+		return nil
+	}
+
+	curBlockIdx := 0
+	for i, s := range starts {
+		if s <= m.detailCursor {
+			curBlockIdx = i
+		} else {
+			break
+		}
+	}
+
+	var targetIdx int
+	if dir >= 0 {
+		targetIdx = (curBlockIdx + 1) % len(starts)
+	} else {
+		targetIdx = (curBlockIdx - 1 + len(starts)) % len(starts)
+	}
+	return m.setDetailCursor(starts[targetIdx])
+}
+
+func (m *AppModel) ensureDetailCursorVisible() {
+	if len(m.detailLineRowStart) == 0 || m.detailCursor < 0 || m.detailCursor >= len(m.detailLineRowStart) {
+		return
+	}
+	vpHeight := m.detailViewport.Height
+	if vpHeight <= 0 {
+		return
+	}
+	startRow := m.detailLineRowStart[m.detailCursor]
+	endRow := m.detailLineRowEnd[m.detailCursor]
+	yOff := m.detailViewport.YOffset
+	if startRow < yOff {
+		m.detailViewport.SetYOffset(startRow)
+	} else if endRow > yOff+vpHeight {
+		newOff := endRow - vpHeight
+		if newOff > startRow {
+			newOff = startRow
+		}
+		if newOff < 0 {
+			newOff = 0
+		}
+		m.detailViewport.SetYOffset(newOff)
 	}
 }
 
@@ -342,7 +750,14 @@ func (m *AppModel) refreshDetailViewport(resetScroll bool) {
 	if curr == nil || curr.IsDir || m.opts.DiffLoader == nil {
 		return
 	}
+	if m.showBlame && m.opts.BlameLoader != nil {
+		m.renderBlameSourceContent(curr.Path, resetScroll)
+		return
+	}
 	if m.diffLoading && m.loadingPath == curr.Path {
+		m.detailLines = nil
+		m.detailLineRowStart = nil
+		m.detailLineRowEnd = nil
 		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 		if resetScroll {
 			m.detailViewport.SetYOffset(0)
@@ -350,22 +765,224 @@ func (m *AppModel) refreshDetailViewport(resetScroll bool) {
 		return
 	}
 	if entry, ok := m.diffCache[curr.Path]; ok {
-		m.setDetailDiffContent(entry, resetScroll)
+		m.setDetailDiffContent(curr.Path, entry, resetScroll)
 	}
 }
 
-func (m *AppModel) setDetailDiffContent(entry diffCacheEntry, resetScroll bool) {
+func (m *AppModel) renderActiveDetail(path string, entry diffCacheEntry, resetScroll bool) {
+	if m.showBlame && m.opts.BlameLoader != nil {
+		m.renderBlameSourceContent(path, resetScroll)
+		return
+	}
+	m.setDetailDiffContent(path, entry, resetScroll)
+}
+
+func (m *AppModel) clampDetailCursor() {
+	if len(m.detailLines) == 0 {
+		m.detailCursor = 0
+		return
+	}
+	if m.detailCursor < 0 {
+		m.detailCursor = 0
+	}
+	if m.detailCursor >= len(m.detailLines) {
+		m.detailCursor = len(m.detailLines) - 1
+	}
+}
+
+func (m *AppModel) cursorPrefixForLine(hl rowHighlight, isFirstRow bool) string {
+	if !m.opts.NoColor {
+		return ""
+	}
+	if isFirstRow {
+		switch hl {
+		case rowHighlightCurrent:
+			return ">"
+		case rowHighlightSameCommit:
+			return "*"
+		}
+	}
+	return " "
+}
+
+func isSameCommitLine(active, target detailLogicalLine) bool {
+	switch active.commitKind {
+	case commitKindLocal:
+		return target.commitKind == commitKindLocal
+	case commitKindCommit:
+		return active.commitHash != "" && target.commitKind == commitKindCommit && target.commitHash == active.commitHash
+	default:
+		return false
+	}
+}
+
+func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 	width := m.detailViewport.Width
 	if width < 1 {
 		width = 40
 	}
 	m.lastDiffWidth = width
+	m.detailLines = nil
+	m.detailLineRowStart = nil
+	m.detailLineRowEnd = nil
 
-	var lines []string
+	if m.blameLoading && m.blameLoadingPath == path {
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading blame..."))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	bEntry, ok := m.blameCache[path]
+	if !ok {
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading blame..."))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	if bEntry.err != nil {
+		var rows []string
+		errText := fmt.Sprintf("Failed to load blame: %v", bEntry.err)
+		for _, wrapped := range wrapLine(expandTabs(errText), width) {
+			rows = append(rows, m.styled(diffDeletedStyle, wrapped))
+		}
+		m.detailViewport.SetContent(strings.Join(rows, "\n"))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	if bEntry.blame.IsBinary || bEntry.blame.Skipped {
+		msg := bEntry.blame.Message
+		if msg == "" {
+			msg = "Blame unavailable for this file"
+		}
+		var rows []string
+		for _, wrapped := range wrapLine(expandTabs(msg), width) {
+			rows = append(rows, m.styled(diffMetaStyle, wrapped))
+		}
+		m.detailViewport.SetContent(strings.Join(rows, "\n"))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	sourceLines := bEntry.blame.SourceLines
+	if len(sourceLines) == 0 {
+		msg := bEntry.blame.Message
+		if msg == "" {
+			msg = "No source content available"
+		}
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, msg))
+		if resetScroll {
+			m.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+
+	m.detailLines = make([]detailLogicalLine, len(sourceLines))
+	for i, sl := range sourceLines {
+		if sl.IsLocal {
+			m.detailLines[i] = detailLogicalLine{commitKind: commitKindLocal}
+		} else if sl.Blame.FullHash != "" {
+			m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: sl.Blame.FullHash}
+		}
+	}
+	m.clampDetailCursor()
+
+	cursorCol := 0
+	if m.opts.NoColor {
+		cursorCol = 1
+	}
+	showDate := m.opts.ShowBlameDate
+	lineNoWidth := blameLineNoWidth(len(sourceLines))
+	gutterTotal := blameSourceGutterTotalWidth(showDate, lineNoWidth)
+	useGutter := width-cursorCol-gutterTotal >= minDiffBodyWidthForBlame
+	bodyWidth := width - cursorCol
+	if useGutter {
+		bodyWidth = width - cursorCol - gutterTotal
+	}
+	if bodyWidth < 1 {
+		bodyWidth = 1
+	}
+
+	var activeLine detailLogicalLine
+	if m.focus == focusDetail && m.detailCursor >= 0 && m.detailCursor < len(m.detailLines) {
+		activeLine = m.detailLines[m.detailCursor]
+	}
+
+	m.detailLineRowStart = make([]int, len(sourceLines))
+	m.detailLineRowEnd = make([]int, len(sourceLines))
+	var rows []string
+	for i, sl := range sourceLines {
+		hl := rowHighlightNone
+		if m.focus == focusDetail {
+			if i == m.detailCursor {
+				hl = rowHighlightCurrent
+			} else if isSameCommitLine(activeLine, m.detailLines[i]) {
+				hl = rowHighlightSameCommit
+			}
+		}
+		cleanText := sanitizeDiffLine(sl.Text)
+		wrappedLines := wrapLine(expandTabs(cleanText), bodyWidth)
+
+		bodyStyle := diffContextStyle
+		if sl.IsLocal {
+			bodyStyle = diffAddedStyle
+		}
+		bodyStyle = m.styleForHighlight(bodyStyle, hl)
+
+		m.detailLineRowStart[i] = len(rows)
+		for wi, wrapped := range wrappedLines {
+			prefix := m.cursorPrefixForLine(hl, wi == 0)
+			styledBody := m.styled(bodyStyle, wrapped)
+			var row string
+			if useGutter {
+				var gutter string
+				if wi == 0 {
+					if sl.IsLocal {
+						gutter = m.formatSourceBlameLocal(showDate, sl.LineNo, lineNoWidth, hl)
+					} else {
+						gutter = m.formatSourceBlameMeta(sl.Blame, showDate, sl.LineNo, lineNoWidth, hl)
+					}
+				} else {
+					gutter = m.formatSourceBlameBlank(showDate, lineNoWidth, hl)
+				}
+				row = prefix + gutter + styledBody
+			} else {
+				row = prefix + styledBody
+			}
+			rows = append(rows, m.padHighlightedRow(row, width, hl))
+		}
+		m.detailLineRowEnd[i] = len(rows)
+	}
+
+	m.detailViewport.SetContent(strings.Join(rows, "\n"))
+	if resetScroll {
+		m.detailViewport.SetYOffset(0)
+	}
+}
+
+func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, resetScroll bool) {
+	width := m.detailViewport.Width
+	if width < 1 {
+		width = 40
+	}
+	m.lastDiffWidth = width
+	m.detailLines = nil
+	m.detailLineRowStart = nil
+	m.detailLineRowEnd = nil
+
+	var rows []string
 	if entry.err != nil {
 		errText := fmt.Sprintf("Failed to load diff: %v", entry.err)
 		for _, wrapped := range wrapLine(expandTabs(errText), width) {
-			lines = append(lines, m.styled(diffDeletedStyle, wrapped))
+			rows = append(rows, m.styled(diffDeletedStyle, wrapped))
 		}
 	} else if entry.patch.Diff == "" {
 		msg := entry.patch.Message
@@ -373,33 +990,112 @@ func (m *AppModel) setDetailDiffContent(entry diffCacheEntry, resetScroll bool) 
 			msg = "No diff available"
 		}
 		for _, wrapped := range wrapLine(expandTabs(msg), width) {
-			lines = append(lines, m.styled(diffMetaStyle, wrapped))
+			rows = append(rows, m.styled(diffMetaStyle, wrapped))
 		}
 	} else {
+		var blameData model.FileBlame
+		hasBlame := false
+		if bEntry, ok := m.blameCache[path]; ok && bEntry.err == nil && !bEntry.blame.IsBinary && !bEntry.blame.Skipped {
+			blameData = bEntry.blame
+			hasBlame = true
+		}
+
 		rawLines := strings.Split(entry.patch.Diff, "\n")
+		m.detailLines = make([]detailLogicalLine, len(rawLines))
+		m.detailLineRowStart = make([]int, len(rawLines))
+		m.detailLineRowEnd = make([]int, len(rawLines))
+
+		// Pre-compute logical line metadata & clamp cursor before rendering bold/marker.
 		inHunk := false
-		for _, raw := range rawLines {
+		oldLine := 0
+		newLine := 0
+		cleanLines := make([]string, len(rawLines))
+		kinds := make([]diffLineKind, len(rawLines))
+		for i, raw := range rawLines {
 			clean := sanitizeDiffLine(raw)
+			cleanLines[i] = clean
 			if strings.HasPrefix(clean, "diff --git ") {
 				inHunk = false
+				oldLine = 0
+				newLine = 0
 			}
 			kind := classifyDiffLineInHunk(clean, inHunk)
+			kinds[i] = kind
 			if kind == diffLineHunkHeader {
 				inHunk = true
+				if o, n, ok := parseHunkHeader(clean); ok {
+					oldLine = o
+					newLine = n
+				} else {
+					oldLine = 0
+					newLine = 0
+				}
 			}
-			style := m.styleForDiffLine(kind)
-			for _, wrapped := range wrapLine(expandTabs(clean), width) {
-				lines = append(lines, m.styled(style, wrapped))
+
+			switch kind {
+			case diffLineContext:
+				if hasBlame {
+					if idx := oldLine - 1; idx >= 0 && idx < len(blameData.OldLines) && blameData.OldLines[idx].FullHash != "" {
+						m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: blameData.OldLines[idx].FullHash}
+					}
+				}
+				oldLine++
+				newLine++
+			case diffLineDeleted:
+				if hasBlame {
+					if idx := oldLine - 1; idx >= 0 && idx < len(blameData.OldLines) && blameData.OldLines[idx].FullHash != "" {
+						m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: blameData.OldLines[idx].FullHash}
+					}
+				}
+				oldLine++
+			case diffLineAdded:
+				if hasBlame {
+					if blameData.IsWorkingTree {
+						m.detailLines[i] = detailLogicalLine{commitKind: commitKindLocal}
+					} else if idx := newLine - 1; idx >= 0 && idx < len(blameData.NewLines) && blameData.NewLines[idx].FullHash != "" {
+						m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: blameData.NewLines[idx].FullHash}
+					}
+				}
+				newLine++
 			}
 		}
+
+		m.clampDetailCursor()
+
+		cursorCol := 0
+		if m.opts.NoColor {
+			cursorCol = 1
+		}
+		bodyWidth := width - cursorCol
+		if bodyWidth < 1 {
+			bodyWidth = 1
+		}
+
+		for i, clean := range cleanLines {
+			hl := rowHighlightNone
+			if m.focus == focusDetail && i == m.detailCursor {
+				hl = rowHighlightCurrent
+			}
+			style := m.styleForHighlight(m.styleForDiffLine(kinds[i]), hl)
+			wrappedLines := wrapLine(expandTabs(clean), bodyWidth)
+			m.detailLineRowStart[i] = len(rows)
+			for wi, wrapped := range wrappedLines {
+				prefix := m.cursorPrefixForLine(hl, wi == 0)
+				row := prefix + m.styled(style, wrapped)
+				rows = append(rows, m.padHighlightedRow(row, width, hl))
+			}
+			m.detailLineRowEnd[i] = len(rows)
+		}
+
 		if entry.patch.Truncated && entry.patch.Message != "" {
-			for _, wrapped := range wrapLine(expandTabs(sanitizeDiffLine(entry.patch.Message)), width) {
-				lines = append(lines, m.styled(diffMetaStyle, wrapped))
+			for _, wrapped := range wrapLine(expandTabs(sanitizeDiffLine(entry.patch.Message)), bodyWidth) {
+				prefix := m.cursorPrefixForLine(rowHighlightNone, false)
+				rows = append(rows, prefix+m.styled(diffMetaStyle, wrapped))
 			}
 		}
 	}
 
-	m.detailViewport.SetContent(strings.Join(lines, "\n"))
+	m.detailViewport.SetContent(strings.Join(rows, "\n"))
 	if resetScroll {
 		m.detailViewport.SetYOffset(0)
 	}
@@ -428,7 +1124,43 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.diffLoading = false
 		m.loadingPath = ""
 		m.activeDiffPath = msg.path
-		m.setDetailDiffContent(m.diffCache[msg.path], true)
+		m.renderActiveDetail(msg.path, m.diffCache[msg.path], true)
+		m.ensureDetailCursorVisible()
+		return m, m.ensureSelectedCommitLoaded()
+
+	case blameLoadedMsg:
+		m.blameCache[msg.path] = blameCacheEntry{
+			blame: msg.blame,
+			err:   msg.err,
+		}
+		if msg.seq != m.blameLoadSeq {
+			return m, nil
+		}
+		curr := m.currentNode()
+		if curr == nil || curr.Path != msg.path {
+			return m, nil
+		}
+		m.blameLoading = false
+		m.blameLoadingPath = ""
+		if m.showBlame || m.showCommitDetail {
+			m.refreshDetailViewport(false)
+			m.ensureDetailCursorVisible()
+		}
+		if m.showCommitDetail {
+			return m, m.ensureSelectedCommitLoaded()
+		}
+		return m, nil
+
+	case commitLoadedMsg:
+		m.commitCache[msg.hash] = commitCacheEntry{
+			info: msg.info,
+			err:  msg.err,
+		}
+		if msg.seq != m.commitLoadSeq {
+			return m, nil
+		}
+		m.commitLoading = false
+		m.commitLoadingHash = ""
 		return m, nil
 
 	case tea.KeyMsg:
@@ -466,6 +1198,8 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.focus = focusTree
 				}
 				m.syncDetailLayout()
+				m.refreshDetailViewport(false)
+				m.ensureDetailCursorVisible()
 			}
 			return m, nil
 		}
@@ -492,27 +1226,55 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.focus = focusTree
 		m.syncDetailLayout()
+		m.refreshDetailViewport(false)
 		return m, nil
 
 	case "up", "k":
-		m.detailViewport.ScrollUp(1)
+		return m, m.moveDetailCursor(-1)
 	case "down", "j":
-		m.detailViewport.ScrollDown(1)
+		return m, m.moveDetailCursor(1)
+	case "shift+up", "K":
+		return m, m.jumpSameCommitBlock(-1)
+	case "shift+down", "J":
+		return m, m.jumpSameCommitBlock(1)
 	case "u", "ctrl+u":
-		m.detailViewport.HalfPageUp()
+		step := m.detailViewport.Height / 2
+		if step < 1 {
+			step = 1
+		}
+		return m, m.moveDetailCursor(-step)
 	case "d", "ctrl+d":
-		m.detailViewport.HalfPageDown()
+		step := m.detailViewport.Height / 2
+		if step < 1 {
+			step = 1
+		}
+		return m, m.moveDetailCursor(step)
 	case "pgup":
-		m.detailViewport.PageUp()
+		step := m.detailViewport.Height
+		if step < 1 {
+			step = 1
+		}
+		return m, m.moveDetailCursor(-step)
 	case "pgdown":
-		m.detailViewport.PageDown()
+		step := m.detailViewport.Height
+		if step < 1 {
+			step = 1
+		}
+		return m, m.moveDetailCursor(step)
 	case "g", "home":
-		m.detailViewport.GotoTop()
+		return m, m.setDetailCursor(0)
 	case "G", "end":
-		m.detailViewport.GotoBottom()
+		return m, m.setDetailCursor(len(m.detailLines) - 1)
+	case " ":
+		return m, m.toggleCommitDetail()
+	case "b":
+		return m, m.toggleBlame()
+	case "B":
+		return m, m.toggleBlameDate()
 	case "/":
 		m.focus = focusTree
 		m.syncDetailLayout()
+		m.refreshDetailViewport(false)
 		m.isFiltering = true
 		m.filterInput.Focus()
 		return m, textinput.Blink
@@ -600,6 +1362,12 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "g":
 		m.opts.ShowGraph = !m.opts.ShowGraph
+
+	case "b":
+		return m, m.toggleBlame()
+
+	case "B":
+		return m, m.toggleBlameDate()
 
 	case "/":
 		m.isFiltering = true
@@ -852,10 +1620,7 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 	var lines []string
 	curr := m.currentNode()
 
-	headerTitle := "Details / Files"
-	if curr != nil && !curr.IsDir && m.opts.DiffLoader != nil {
-		headerTitle = "Details / Diff"
-	}
+	headerTitle := m.detailHeaderTitle(curr, width)
 	lines = append(lines, m.styled(detailHeaderStyle, headerTitle))
 
 	if curr == nil {
@@ -898,18 +1663,146 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 	}
 
 	// Keep viewport synchronized in case View is called directly in tests without WindowSizeMsg.
-	if m.detailViewport.Width != width || m.lastDiffWidth != width {
+	panelHeight := m.commitDetailPanelHeight(height)
+	vpHeight := height - detailHeaderLines - panelHeight
+	if vpHeight < 1 {
+		vpHeight = 1
+	}
+	if m.detailViewport.Width != width || m.detailViewport.Height != vpHeight || m.lastDiffWidth != width {
 		m.detailViewport.Width = width
-		vpHeight := height - detailHeaderLines
-		if vpHeight < 1 {
-			vpHeight = 1
-		}
 		m.detailViewport.Height = vpHeight
 		m.refreshDetailViewport(false)
 	}
 
 	lines = append(lines, m.detailViewport.View())
+	if panelHeight > 0 {
+		lines = append(lines, m.renderCommitDetailPanel(width, panelHeight))
+	}
 	return strings.Join(lines, "\n")
+}
+
+func (m *AppModel) renderCommitDetailPanel(width, panelHeight int) string {
+	var rows []string
+	rows = append(rows, m.styled(commitDetailSepStyle, strings.Repeat("─", width)))
+	if panelHeight <= 1 {
+		return strings.Join(rows, "\n")
+	}
+
+	curr := m.currentNode()
+	var line detailLogicalLine
+	hasLine := m.detailCursor >= 0 && m.detailCursor < len(m.detailLines)
+	if hasLine {
+		line = m.detailLines[m.detailCursor]
+	}
+
+	switch {
+	case curr != nil && m.blameLoading && m.blameLoadingPath == curr.Path && !m.hasValidBlameCache(curr.Path):
+		rows = append(rows, m.styled(commitDetailMetaStyle, truncateToWidth("Loading blame metadata...", width)))
+	case curr != nil && m.blameCacheHasErrorOrSkip(curr.Path):
+		msg := m.blameStatusMessage(curr.Path)
+		rows = append(rows, m.styled(commitDetailMetaStyle, truncateToWidth(msg, width)))
+	case !hasLine || line.commitKind == commitKindNone:
+		rows = append(rows, m.styled(commitDetailMetaStyle, truncateToWidth("(no commit for this line)", width)))
+	case line.commitKind == commitKindLocal:
+		rows = append(rows, m.styled(diffBlameLocalStyle, truncateToWidth("(uncommitted working-tree change)", width)))
+	case m.opts.CommitLoader == nil:
+		rows = append(rows, m.styled(commitDetailMetaStyle, truncateToWidth("Commit details unavailable", width)))
+	default:
+		entry, ok := m.commitCache[line.commitHash]
+		if !ok {
+			rows = append(rows, m.styled(commitDetailMetaStyle, truncateToWidth(fmt.Sprintf("Loading commit %s...", shortDisplayHash(line.commitHash)), width)))
+		} else if entry.err != nil {
+			errText := sanitizeBlameField(fmt.Sprintf("Failed to load commit: %v", entry.err))
+			rows = append(rows, m.styled(diffDeletedStyle, truncateToWidth(errText, width)))
+		} else {
+			dateStr := ""
+			if !entry.info.Date.IsZero() {
+				dateStr = "  " + entry.info.Date.Format("2006-01-02 15:04")
+			}
+			authorClean := sanitizeBlameField(entry.info.AuthorName)
+			header := fmt.Sprintf("%s  %s%s", shortDisplayHash(entry.info.ShortHash), authorClean, dateStr)
+			if entry.info.ShortHash == "" {
+				header = fmt.Sprintf("%s  %s%s", shortDisplayHash(entry.info.Hash), authorClean, dateStr)
+			}
+			rows = append(rows, m.styled(commitDetailHeaderStyle, truncateToWidth(header, width)))
+
+			maxBodyLines := panelHeight - len(rows)
+			if maxBodyLines > 0 {
+				bodyLines := wrapCommitMessage(entry.info.Message, width, maxBodyLines)
+				for _, bl := range bodyLines {
+					rows = append(rows, m.styled(commitDetailBodyStyle, bl))
+				}
+			}
+		}
+	}
+
+	for len(rows) < panelHeight {
+		rows = append(rows, "")
+	}
+	if len(rows) > panelHeight {
+		rows = rows[:panelHeight]
+	}
+	return strings.Join(rows, "\n")
+}
+
+func (m *AppModel) hasValidBlameCache(path string) bool {
+	bEntry, ok := m.blameCache[path]
+	return ok && bEntry.err == nil && !bEntry.blame.IsBinary && !bEntry.blame.Skipped
+}
+
+func (m *AppModel) blameCacheHasErrorOrSkip(path string) bool {
+	bEntry, ok := m.blameCache[path]
+	return ok && (bEntry.err != nil || bEntry.blame.IsBinary || bEntry.blame.Skipped)
+}
+
+func (m *AppModel) blameStatusMessage(path string) string {
+	bEntry, ok := m.blameCache[path]
+	if !ok {
+		return ""
+	}
+	if bEntry.err != nil {
+		return sanitizeBlameField(fmt.Sprintf("Blame unavailable: %v", bEntry.err))
+	}
+	if bEntry.blame.Message != "" {
+		return sanitizeBlameField(bEntry.blame.Message)
+	}
+	if bEntry.blame.IsBinary {
+		return "Binary file (blame unavailable)"
+	}
+	if bEntry.blame.Skipped {
+		return "Blame skipped"
+	}
+	return ""
+}
+
+func shortDisplayHash(h string) string {
+	h = sanitizeBlameField(h)
+	if len(h) > blameHashWidth {
+		return h[:blameHashWidth]
+	}
+	return h
+}
+
+func wrapCommitMessage(msg string, width, maxLines int) []string {
+	if maxLines <= 0 {
+		return nil
+	}
+	trimmed := strings.TrimRight(strings.ReplaceAll(msg, "\r\n", "\n"), "\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return []string{"(empty commit message)"}
+	}
+	rawLines := strings.Split(trimmed, "\n")
+	var wrapped []string
+	for _, rl := range rawLines {
+		clean := expandTabs(sanitizeDiffLine(rl))
+		clean = strings.ReplaceAll(clean, "\r", " ")
+		wrapped = append(wrapped, wrapLine(clean, width)...)
+	}
+	if len(wrapped) > maxLines {
+		last := wrapped[maxLines-1]
+		wrapped = append(wrapped[:maxLines-1], truncateToWidth(last+"…", width))
+	}
+	return wrapped
 }
 
 var ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
@@ -923,14 +1816,37 @@ func (m *AppModel) renderFooter() string {
 		return view
 	}
 
+	blameEnabled := m.opts.BlameLoader != nil && m.opts.DiffLoader != nil
 	var bar string
 	if m.focus == focusDetail {
-		bar = " Focus: Diff  |  [↑/↓/j/k] Scroll  [d/u/PgUp/PgDn] Page  [g/G] Top/Bottom  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit"
+		focusLabel := "Diff"
+		if m.showBlame && blameEnabled {
+			focusLabel = "Blame"
+		}
+		if blameEnabled {
+			if m.showBlame {
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame  [B] Blame+Date  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
+			} else {
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame  [B] Blame+Date  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
+			}
+		} else {
+			bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
+		}
 	} else {
 		sortText := fmt.Sprintf("Sort: %s", m.opts.SortField)
-		keys := "[↑/↓/j/k] Move  [Space/Enter] Toggle  [Tab] Focus  [o/O] All  [s] Sort  [p] %  [g] Graph  [/] Filter  [?] Help  [q] Quit"
-		bar = fmt.Sprintf(" %s  |  %s", sortText, keys)
+		if blameEnabled {
+			keys := "[↑/↓/j/k] Move  [Space/Enter] Toggle  [Tab] Focus  [b] Blame  [o/O] All  [s] Sort  [p] %  [g] Graph  [/] Filter  [?] Help  [q] Quit"
+			bar = fmt.Sprintf(" %s  |  %s", sortText, keys)
+		} else {
+			keys := "[↑/↓/j/k] Move  [Space/Enter] Toggle  [Tab] Focus  [o/O] All  [s] Sort  [p] %  [g] Graph  [/] Filter  [?] Help  [q] Quit"
+			bar = fmt.Sprintf(" %s  |  %s", sortText, keys)
+		}
 	}
+	maxBarWidth := m.width
+	if !m.opts.NoColor && maxBarWidth > 2 {
+		maxBarWidth -= 2
+	}
+	bar = truncateToWidth(bar, maxBarWidth)
 
 	if m.opts.NoColor {
 		return bar
@@ -950,15 +1866,19 @@ Navigation (Tree Pane):
   o             Expand all directories
   O             Collapse all directories (except root)
 
-Focus & Diff Scrolling (Diff Pane):
-  Tab           Switch focus between Tree (60:40) and Diff (30:70)
-  ↑, k / ↓, j   Scroll diff up / down
-  u, d          Half page up / down
-  PgUp, PgDn    Full page up / down
-  g, G          Jump to top / bottom of diff
+Focus & Detail Navigation (Diff / Blame Pane):
+  Tab           Switch focus between Tree (60:40) and Diff/Blame (30:70)
+  ↑, k / ↓, j   Move line cursor up / down (bold active line)
+  S-↑, K/S-↓, J Jump to prev / next block with same commit ID (Blame)
+  u, d          Move half page up / down
+  PgUp, PgDn    Move full page up / down
+  g, G          Jump to first / last line
+  Space         Toggle commit detail panel for the current line
   Esc           Return focus to Tree pane
 
 Display & Options:
+  b             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)
+  B             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)
   s             Cycle sort field (added, deleted, net, percent, files, path)
   p             Toggle percentage column
   g             Toggle bar graph column (in Tree pane)
@@ -1134,4 +2054,186 @@ func wrapLine(s string, maxWidth int) []string {
 		result = append(result, cur.String())
 	}
 	return result
+}
+
+var hunkHeaderPattern = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+
+func parseHunkHeader(line string) (oldStart, newStart int, ok bool) {
+	m := hunkHeaderPattern.FindStringSubmatch(line)
+	if len(m) != 3 {
+		return 0, 0, false
+	}
+	o, err1 := strconv.Atoi(m[1])
+	n, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return o, n, true
+}
+
+func blamePrefixWidth(showDate bool) int {
+	// "<hash:7> <author:8>" or "<hash:7> <date:10> <author:8>"
+	w := blameHashWidth + 1 + blameAuthorWidth
+	if showDate {
+		w += blameDateWidth + 1
+	}
+	return w
+}
+
+func blameLineNoWidth(totalLines int) int {
+	if totalLines <= 0 {
+		return 2
+	}
+	w := len(strconv.Itoa(totalLines))
+	if w < 2 {
+		return 2
+	}
+	return w
+}
+
+func blameSourceGutterTotalWidth(showDate bool, lineNoWidth int) int {
+	// "<prefix> <lineno:N> │ "
+	return blamePrefixWidth(showDate) + 1 + lineNoWidth + blameSepWidth
+}
+
+func padRightToWidth(s string, targetWidth int) string {
+	truncated := truncateToWidth(s, targetWidth)
+	w := lipgloss.Width(truncated)
+	if w < targetWidth {
+		return truncated + strings.Repeat(" ", targetWidth-w)
+	}
+	return truncated
+}
+
+func padLeftToWidth(s string, targetWidth int) string {
+	w := lipgloss.Width(s)
+	if w < targetWidth {
+		return strings.Repeat(" ", targetWidth-w) + s
+	}
+	return s
+}
+
+func (m *AppModel) detailHeaderTitle(curr *model.TreeNode, width int) string {
+	if curr == nil || curr.IsDir || m.opts.DiffLoader == nil {
+		return truncateToWidth("Details / Files", width)
+	}
+	if !m.showBlame || m.opts.BlameLoader == nil {
+		return truncateToWidth("Details / Diff", width)
+	}
+
+	title := "Details / Blame"
+	switch {
+	case m.blameLoading && m.blameLoadingPath == curr.Path:
+		title += " [loading...]"
+	default:
+		if entry, ok := m.blameCache[curr.Path]; ok {
+			lineNoWidth := blameLineNoWidth(len(entry.blame.SourceLines))
+			cursorCol := 0
+			if m.opts.NoColor {
+				cursorCol = 1
+			}
+			gutterTotal := blameSourceGutterTotalWidth(m.opts.ShowBlameDate, lineNoWidth)
+			switch {
+			case entry.err != nil:
+				title += " [error]"
+			case entry.blame.IsBinary:
+				title += " [binary]"
+			case entry.blame.Skipped:
+				title += " [skipped]"
+			case width-cursorCol-gutterTotal < minDiffBodyWidthForBlame:
+				title += " [narrow]"
+			default:
+				if m.opts.ShowBlameDate {
+					title += " [Date]"
+				}
+				if entry.blame.IsDeleted {
+					title += " [deleted]"
+				}
+			}
+		} else if m.opts.ShowBlameDate {
+			title += " [Date]"
+		}
+	}
+	return truncateToWidth(title, width)
+}
+
+func (m *AppModel) styleForHighlight(s lipgloss.Style, hl rowHighlight) lipgloss.Style {
+	if m.opts.NoColor {
+		return s
+	}
+	switch hl {
+	case rowHighlightCurrent:
+		return s.Bold(true).Background(colorSelected)
+	case rowHighlightSameCommit:
+		return s.Background(colorSameCommit)
+	default:
+		return s
+	}
+}
+
+func (m *AppModel) padHighlightedRow(row string, width int, hl rowHighlight) string {
+	if m.opts.NoColor || hl == rowHighlightNone {
+		return row
+	}
+	w := lipgloss.Width(row)
+	if w < width {
+		fill := activeRowFillStyle
+		if hl == rowHighlightSameCommit {
+			fill = sameCommitRowFillStyle
+		}
+		return row + m.styled(fill, strings.Repeat(" ", width-w))
+	}
+	return row
+}
+
+func (m *AppModel) formatSourceBlameMeta(bl model.BlameLine, showDate bool, lineNo, lineNoWidth int, hl rowHighlight) string {
+	lineNoStr := padLeftToWidth(strconv.Itoa(lineNo), lineNoWidth)
+	lineNoStyled := m.styled(m.styleForHighlight(blameLineNoStyle, hl), lineNoStr)
+	sep := m.styled(m.styleForHighlight(diffBlameSepStyle, hl), blameSep)
+
+	if bl.Hash == "" {
+		pad := strings.Repeat(" ", blamePrefixWidth(showDate)+1)
+		return m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), pad) + lineNoStyled + sep
+	}
+	hashStr := padRightToWidth(sanitizeBlameField(bl.Hash), blameHashWidth)
+	authorStr := padRightToWidth(sanitizeBlameField(bl.AuthorName), blameAuthorWidth)
+	hashStyle := m.styleForHighlight(diffBlameHashStyle, hl)
+	if hl == rowHighlightSameCommit && !m.opts.NoColor {
+		hashStyle = sameCommitHashStyle
+	}
+	hashStyled := m.styled(hashStyle, hashStr)
+	authorStyled := m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), authorStr)
+	sp := m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), " ")
+
+	if !showDate {
+		return hashStyled + sp + authorStyled + sp + lineNoStyled + sep
+	}
+
+	dateText := strings.Repeat(" ", blameDateWidth)
+	if !bl.Date.IsZero() {
+		dateText = bl.Date.Format("2006-01-02")
+	}
+	dateStyled := m.styled(m.styleForHighlight(diffBlameDateStyle, hl), dateText)
+	return hashStyled + sp + dateStyled + sp + authorStyled + sp + lineNoStyled + sep
+}
+
+func (m *AppModel) formatSourceBlameLocal(showDate bool, lineNo, lineNoWidth int, hl rowHighlight) string {
+	label := padRightToWidth(blameLocalLabel, blamePrefixWidth(showDate))
+	lineNoStr := padLeftToWidth(strconv.Itoa(lineNo), lineNoWidth)
+	localStyled := m.styled(m.styleForHighlight(diffBlameLocalStyle, hl), label)
+	sp := m.styled(m.styleForHighlight(diffBlameLocalStyle, hl), " ")
+	lineNoStyled := m.styled(m.styleForHighlight(blameLineNoStyle, hl), lineNoStr)
+	sep := m.styled(m.styleForHighlight(diffBlameSepStyle, hl), blameSep)
+	return localStyled + sp + lineNoStyled + sep
+}
+
+func (m *AppModel) formatSourceBlameBlank(showDate bool, lineNoWidth int, hl rowHighlight) string {
+	pad := strings.Repeat(" ", blamePrefixWidth(showDate)+1+lineNoWidth)
+	return m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), pad) + m.styled(m.styleForHighlight(diffBlameSepStyle, hl), blameSep)
+}
+
+func sanitizeBlameField(s string) string {
+	s = sanitizeDiffLine(s)
+	s = strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+	return expandTabs(s)
 }

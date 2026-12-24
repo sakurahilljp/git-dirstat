@@ -1,5 +1,7 @@
 package model
 
+import "time"
+
 // FileDiff represents changes made to a single file.
 type FileDiff struct {
 	// Path is the file path relative to the repository root.
@@ -23,5 +25,67 @@ type FilePatch struct {
 	// Truncated indicates whether the diff was skipped or truncated due to size/line limits.
 	Truncated bool
 	// Message provides an informational status message (e.g., binary notice or truncation note).
+	Message string
+}
+
+// BlameLine holds commit authorship metadata for a single source line.
+type BlameLine struct {
+	// Hash is the shortened commit hash (e.g., 7 hex chars).
+	Hash string
+	// FullHash is the full 40-char commit SHA-1 hex string.
+	FullHash string
+	// AuthorName is the author display name.
+	AuthorName string
+	// Date is the commit timestamp for this line.
+	Date time.Time
+}
+
+// SourceBlameLine represents a single line of a file in full-file blame view.
+type SourceBlameLine struct {
+	// LineNo is the 1-based line number in the displayed source file.
+	LineNo int
+	// Text is the raw source line text (without trailing newline).
+	Text string
+	// Blame holds authorship metadata for committed lines.
+	Blame BlameLine
+	// IsLocal indicates an uncommitted added or modified line in working-tree mode.
+	IsLocal bool
+}
+
+// CommitInfo holds commit metadata and message for the TUI commit detail panel.
+type CommitInfo struct {
+	// Hash is the full commit SHA-1 hex string.
+	Hash string
+	// ShortHash is the shortened commit hash (7 chars).
+	ShortHash string
+	// AuthorName is the author display name.
+	AuthorName string
+	// AuthorEmail is the author email address.
+	AuthorEmail string
+	// Date is the author timestamp.
+	Date time.Time
+	// Message is the full commit message (subject + body).
+	Message string
+}
+
+// FileBlame holds blame results for a single file (both diff-line mapping and full-file view).
+type FileBlame struct {
+	// Path is the file path relative to the repository root.
+	Path string
+	// OldLines contains blame lines for HEAD (working tree mode) or FromCommit (commit diff mode).
+	OldLines []BlameLine
+	// NewLines contains blame lines for ToCommit (empty in working tree mode).
+	NewLines []BlameLine
+	// SourceLines contains the full source file annotated with blame for full-file blame view.
+	SourceLines []SourceBlameLine
+	// IsWorkingTree indicates whether the target side is the uncommitted working tree.
+	IsWorkingTree bool
+	// IsDeleted indicates whether the target side is deleted and SourceLines fell back to the base commit.
+	IsDeleted bool
+	// IsBinary indicates whether the file is binary (blame skipped).
+	IsBinary bool
+	// Skipped indicates whether blame was skipped due to size/line limits.
+	Skipped bool
+	// Message provides an informational status message (e.g., skip reason or binary notice).
 	Message string
 }

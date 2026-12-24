@@ -318,19 +318,23 @@ func (p *FileDiffProvider) loadWorkingTree(normPath string) (model.FilePatch, er
 }
 
 func (p *FileDiffProvider) resolveSafeDiskPath(normPath string) (string, error) {
-	if p.repoRootClean == "" {
+	return resolveSafeRepoPath(p.repoRootClean, p.evalRepoRoot, normPath)
+}
+
+func resolveSafeRepoPath(repoRootClean, evalRepoRoot, normPath string) (string, error) {
+	if repoRootClean == "" {
 		return "", model.NewRuntimeError("repository root is required for working tree diff")
 	}
-	fullPath := filepath.Clean(filepath.Join(p.repoRootClean, filepath.FromSlash(normPath)))
-	rel, err := filepath.Rel(p.repoRootClean, fullPath)
+	fullPath := filepath.Clean(filepath.Join(repoRootClean, filepath.FromSlash(normPath)))
+	rel, err := filepath.Rel(repoRootClean, fullPath)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", model.NewInputError("path %q escapes repository root", normPath)
 	}
 	// Resolve symlinks when the target exists to guard against symlink escapes.
 	if evalPath, evalErr := filepath.EvalSymlinks(fullPath); evalErr == nil {
-		evalRoot := p.evalRepoRoot
+		evalRoot := evalRepoRoot
 		if evalRoot == "" {
-			evalRoot = p.repoRootClean
+			evalRoot = repoRootClean
 		}
 		evalRel, relErr := filepath.Rel(evalRoot, evalPath)
 		if relErr != nil || evalRel == ".." || strings.HasPrefix(evalRel, ".."+string(filepath.Separator)) || filepath.IsAbs(evalRel) {

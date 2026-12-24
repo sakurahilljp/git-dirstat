@@ -23,19 +23,20 @@ type CommitOptions struct {
 
 // Config represents all resolved options for running git-dirstat.
 type Config struct {
-	CommitOpts  CommitOptions
-	TargetPath  string
-	Depth       int
-	Sort        string
-	Reverse     bool
-	Format      string
-	Exclude     []string
-	NoColor     bool
-	ShowPercent bool
-	ShowGraph   bool
-	Tree        bool
-	Interactive bool
-	Workers     int
+	CommitOpts    CommitOptions
+	TargetPath    string
+	Depth         int
+	Sort          string
+	Reverse       bool
+	Format        string
+	Exclude       []string
+	NoColor       bool
+	ShowPercent   bool
+	ShowGraph     bool
+	Tree          bool
+	Interactive   bool
+	Workers       int
+	ShowBlameDate bool
 }
 
 // ChurnConfig represents all resolved options for running git-dirstat churn/hotspot.
@@ -58,4 +59,3 @@ type ChurnConfig struct {
 	ShowGraph   bool
 	NoColor     bool
 }
-

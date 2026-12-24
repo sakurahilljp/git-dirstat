@@ -397,6 +397,7 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 `git-dirstat tui` supports the common options defined in §4 except `--format` (`-f`), `--tree`, `--interactive` (`-i`), and `--version` (`-v`). Notably:
 
 - `-W`, `--workers` (`int`, default: `1`): Number of concurrent workers for diff calculation (`1` = serial, `0` = auto-scale to CPU cores; must be >= 0, otherwise exits with Exit Code 2).
+- `--blame-date` (`bool`, default: `false`): Launch TUI directly in `Blame+Date` mode with `YYYY-MM-DD` commit dates (also supported on root `-i` / `--interactive`).
 
 #### Terminal Requirement & Error Handling
 
@@ -407,10 +408,13 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 
 | Key | Action |
 | --- | --- |
-| `↑` / `k` | Move cursor up (Tree) / Scroll diff up (Diff) |
-| `↓` / `j` | Move cursor down (Tree) / Scroll diff down (Diff) |
-| `Tab` / `Shift+Tab` | Toggle focus between Tree (`60:40`) and Diff (`30:70`) panes |
-| `Enter` / `Space` | Expand or collapse selected directory branch (Tree) |
+| `↑` / `k` | Move cursor up (Tree) / Move line cursor up (Diff / Blame) |
+| `↓` / `j` | Move cursor down (Tree) / Move line cursor down (Diff / Blame) |
+| `Shift+↑` / `K` | Jump to previous block sharing active commit ID or `(local)` (Blame, wraps around) |
+| `Shift+↓` / `J` | Jump to next block sharing active commit ID or `(local)` (Blame, wraps around) |
+| `Tab` / `Shift+Tab` | Toggle focus between Tree (`60:40`) and Diff/Blame (`30:70`) panes |
+| `Enter` | Expand or collapse selected directory branch (Tree) |
+| `Space` | Expand or collapse directory (Tree) / Toggle commit detail panel for active line (Diff / Blame) |
 | `←` / `h` | Collapse current directory / jump to parent (Tree) |
 | `→` / `l` | Expand selected directory (Tree) |
 | `u` / `d` / `PgUp` / `PgDn` | Scroll diff half page / full page (Diff) |
@@ -418,6 +422,8 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 | `o` / `O` | Expand all / collapse all directories except root (Tree) |
 | `s` | Cycle sort order (Added, Deleted, Net, Percent, Files, Path) |
 | `p` | Toggle percentage column (Tree) |
+| `b` | Toggle full-file `Blame` mode (`Diff` / `Blame+Date` ⇄ `Blame`) |
+| `B` | Toggle full-file `Blame+Date` mode (`Diff` / `Blame` ⇄ `Blame+Date`) |
 | `/` | Filter tree by path |
 | `Esc` | Return to Tree pane (Diff) / Clear filter / Close help modal |
 | `?` | Toggle help modal overlay |
@@ -428,3 +434,7 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 - When a file node is selected and `DiffLoader` is provided (default for `git-dirstat tui` / `-i`), the right pane loads a single-file unified diff asynchronously via `go-git` (without invoking the external `git` binary), caches results, and wraps lines to the pane width before applying syntax colors.
 - Binary files, files exceeding 2 MiB per side, and diffs exceeding 2,000 lines are safely reported/truncated.
 - `--no-color` suppresses ANSI escape sequences across all panes, diff lines, overlays, and filter input.
+- When `BlameLoader` is provided (default for `git-dirstat tui` / `-i`), pressing `b` switches the right pane from unified diff to the full source file with dynamic line numbers and pure-Go `go-git` blame metadata (`FileBlameProvider`, using an independent repository handle to prevent data races with `FileDiffProvider`). In working-tree mode, the real disk file is aligned against `HEAD` blame and uncommitted added/modified lines show `(local)` with subtle green text (deleted files fall back to `HEAD` with `[deleted]`); in commit-diff mode, the target commit is displayed (falling back to the base commit with `[deleted]`). Lines sharing the active line's commit ID (or `(local)` group) are highlighted with a muted blue background and bright bold hash (or `*` marker under `--no-color`). Press `B` or pass `--blame-date` to include `YYYY-MM-DD` dates.
+- When the right pane is focused, `↑`/`k`, `↓`/`j`, `u`/`d`, `PgUp`/`PgDn`, and `g`/`G` move a logical line cursor (initial position line 0), highlighting the active line in bold with the same selection background as the tree pane (or with a leading `>` marker under `--no-color`). Cursor resets to line 0 on file switch or `Diff ⇄ Blame/Blame+Date` transitions (preserved between `Blame` and `Blame+Date`).
+- Pressing `Space` in the right pane (in either Diff or Blame mode) toggles a bottom commit detail panel (up to 14 rows) showing short hash, author, timestamp, and commit message for the active line via `CommitLoader`, auto-following cursor movement and displaying subtle notices on `(local)` or non-commit lines. Switching files closes the panel.
+- Binary files, empty files, files exceeding 1 MiB, or files exceeding 5,000 lines are safely skipped. When pane width is too narrow (`bodyWidth < 16`), the blame gutter is omitted with `[narrow]` in the header.
