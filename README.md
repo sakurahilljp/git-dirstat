@@ -56,7 +56,7 @@ go install github.com/sakurahilljp/git-dirstat@vX.Y.Z
 
 Ensure `$(go env GOPATH)/bin` (or `$GOBIN` if configured) is in your `PATH`.
 
-> **Note:** On `v0.6.0` and earlier releases, `git-dirstat --version` prints `v0.0.0` when installed via `go install`. Automatic version detection from Go build info takes effect starting with the next release tag.
+> **Note:** On `v0.6.0` and earlier releases, `git-dirstat --version` prints `v0.0.0` when installed via `go install`. Automatic version detection from Go build info takes effect starting with `v0.7.0`.
 
 ### From Source
 

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
 ### Added
 - Resolved `--version` automatically from Go build info (`runtime/debug.ReadBuildInfo()`) when `-ldflags` is not provided (`cmd/root.go`), displaying the installed module version for `go install github.com/sakurahilljp/git-dirstat@latest` / `@vX.Y.Z`, pseudo-version for local VCS builds on Go 1.24+, and `v0.0.0+<short-sha>[-dirty]` as a VCS fallback when `Main.Version` is `(devel)` or empty.
 - Documented `go install` installation instructions in `README.md`.
