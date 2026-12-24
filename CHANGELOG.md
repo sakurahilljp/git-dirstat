@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-25
+
 ### Added
 - Added pure-Go full-file blame view, logical line cursor, and commit detail panel in the TUI right pane (`pkg/gitutil/blame.go`, `pkg/model/diff.go`, `pkg/tui`, `cmd/tui.go`, `cmd/root.go`, `cmd/args.go`):
   - Uses `go-git`'s `git.Blame` via an independent repository handle and dedicated mutex (`FileBlameProvider` with `Load`, `LoadCommit`, and `Close`) so blame and commit lookups run asynchronously without blocking diff preview or introducing `ObjectStorage` data races.
