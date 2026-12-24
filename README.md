@@ -278,7 +278,7 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
 | `--percent` | | `false` | Display change percentage column. |
 | `--graph` | | `false` | Display proportional inline change bar graph column. |
 | `--stat` | | `false` | Display both percentage and inline bar graph columns. |
-| `--workers` | `-W` | `1` | Number of concurrent workers for diff patch calculation (`1` = serial, `0` = auto-scale to CPU cores). |
+| `--workers` | `-W` | `1` | Number of concurrent workers for diff patch calculation (`1` = serial, `0` = auto-scale to CPU cores; must be $\ge 0$). |
 | `--exclude` | `-e` | `[]` | Exclude paths matching glob patterns (`doublestar` syntax). Repeatable. |
 | `--exclude-from` | | `[]` | Exclude paths matching patterns from file(s). Alias: `--exclude-file`. Repeatable. |
 | `--no-color` | | `false` | Suppress ANSI color codes in table output. |
@@ -384,7 +384,7 @@ All error messages are written to standard error (`stderr`).
 | :---: | :--- | :--- |
 | `0` | **Success** | Operation completed successfully (including zero diffs found). |
 | `1` | **Git / Runtime Error** | `.git` repository not found, empty repository without commits, unresolvable commit/branch/tag ref, invalid commit hash, or no common ancestor found in three-dot range (`...`). |
-| `2` | **User Input Error** | Unrecognized flags, `--depth < 1`, invalid `--sort` or `--format` values, conflicting `-t` and `-- <target-path>`, malformed range syntax, combining range notation with extra commit arguments, or unreadable exclude pattern file specified via `--exclude-from` / `--exclude-file`. |
+| `2` | **User Input Error** | Unrecognized flags, `--depth < 1`, `--workers < 0`, invalid `--sort` or `--format` values, conflicting `-t` and `-- <target-path>`, malformed range syntax, combining range notation with extra commit arguments, or unreadable exclude pattern file specified via `--exclude-from` / `--exclude-file`. |
 
 ---
 

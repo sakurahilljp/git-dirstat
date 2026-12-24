@@ -67,6 +67,7 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
 | `--percent` | | `false` | bool | Display change percentage column |
 | `--graph` | | `false` | bool | Display proportional inline change bar graph column |
 | `--stat` | | `false` | bool | Display both percentage and inline bar graph columns |
+| `--workers` | `-W` | `1` | int | Number of concurrent workers for diff calculation (`1` = serial, `0` = auto-scale to CPU cores; must be >= 0) |
 | `--exclude` | `-e` | None | []string | File/path patterns to exclude (doublestar `**` format, multi-value allowed) |
 | `--exclude-from` | | None | []string | Read exclusion patterns from file(s) (one pattern per line, alias: `--exclude-file`) |
 | `--no-color` | | `false` | bool | Suppress ANSI color escapes (auto-disabled if stdout is non-TTY) |
@@ -298,7 +299,7 @@ All errors are reported to `stderr`.
 | --- | --- | --- |
 | `0` | Success | Operation completed successfully (including zero diffs) |
 | `1` | Git / Runtime | `.git` repository not found, repository has no commits, broken ref, invalid commit hash, or no common ancestor in `...` range |
-| `2` | User Input | Invalid argument, malformed range notation, combining range syntax with extra commits, `--depth < 1`, unrecognized flag, conflicting `-t` and `-- <path>`, unreadable exclude pattern file specified via `--exclude-from` / `--exclude-file`, or running interactive TUI in a non-terminal environment |
+| `2` | User Input | Invalid argument, malformed range notation, combining range syntax with extra commits, `--depth < 1`, `--workers < 0`, unrecognized flag, conflicting `-t` and `-- <path>`, unreadable exclude pattern file specified via `--exclude-from` / `--exclude-file`, or running interactive TUI in a non-terminal environment |
 
 ---
 
@@ -390,6 +391,12 @@ git-dirstat tui [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 # Or via the root interactive flag:
 git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 ```
+
+#### Options
+
+`git-dirstat tui` supports the common options defined in §4 except `--format` (`-f`), `--tree`, `--interactive` (`-i`), and `--version` (`-v`). Notably:
+
+- `-W`, `--workers` (`int`, default: `1`): Number of concurrent workers for diff calculation (`1` = serial, `0` = auto-scale to CPU cores; must be >= 0, otherwise exits with Exit Code 2).
 
 #### Terminal Requirement & Error Handling
 

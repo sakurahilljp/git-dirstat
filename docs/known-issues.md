@@ -124,8 +124,9 @@ git repack -a -d
 - **対応内容**:
   CLI 層（[cmd/args.go](../cmd/args.go#L58-L60)）で `workers < 0` を終了コード `2` の入力エラー（`workers must be non-negative, got %d`）として拒否するよう修正済み。なお、`pkg/gitutil` はライブラリ API としてのゼロ値互換を維持するため `workers <= 0` = `runtime.GOMAXPROCS(0)` のまま変更していない。
 
-### 2.5 `docs/git-dirstat-spec.md` への `--workers`（`-W`）記載漏れ
+### 2.5 `docs/git-dirstat-spec.md` への `--workers`（`-W`）記載漏れ（解消済み）
 
-- **現象**:
-  `README.md` には `-W` / `--workers` が記載済みだが、[docs/git-dirstat-spec.md](../docs/git-dirstat-spec.md) のオプション一覧（§4 / §9.2）には未反映となっている。
-- **将来の恒久対策案**: 仕様書の次回更新時に `--workers`（`-W`）の説明とデフォルト値（`1`）・`0`（自動）の挙動を追記する。
+- **現象（解消前）**:
+  `README.md` には `-W` / `--workers` が記載済みだったが、[docs/git-dirstat-spec.md](../docs/git-dirstat-spec.md) のオプション一覧（§4 / §9.2）には未反映となっていた。
+- **対応内容**:
+  [docs/git-dirstat-spec.md](../docs/git-dirstat-spec.md) の §4（Options & Flags）、§7（Exit Code `2` の `--workers < 0`）、§9.2（`#### Options` 節での `--workers` / `-W` および §4 共通オプション範囲の明記）に反映済み。あわせて [README.md](../README.md) の `--workers` 説明（`>= 0`）と Exit Code `2` 行（`--workers < 0`）も更新済み。
