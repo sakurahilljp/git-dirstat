@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-24
+
+### Changed
+- Documented `-W` / `--workers` (including `>= 0` validation and exit code `2` on `--workers < 0`) in `docs/git-dirstat-spec.md` (§4, §7, §9.2) and `README.md`, and marked known issues 2.3–2.5 as resolved in `docs/known-issues.md`.
+
 ### Fixed
 - Fixed a data race in `DiffWorkingTreeStream` (`pkg/gitutil/diff.go`) under parallel execution (`-W 0` / `-W > 1`) by resolving `headTree.File(normPath)` on the producer goroutine before spawning `errgroup` workers, avoiding unsynchronized concurrent mutation of `go-git`'s `(*Tree).FindEntry` cache map.
 - Rejected negative `--workers` (`-W`) values with exit code `2` input error (`workers must be non-negative, got <N>`) in `ParseAndValidate` (`cmd/args.go`), matching the `(1 = serial, 0 = auto)` help text and existing non-negative flag conventions.
