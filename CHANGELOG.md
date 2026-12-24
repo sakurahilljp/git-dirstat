@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Rejected negative `--workers` (`-W`) values with exit code `2` input error (`workers must be non-negative, got <N>`) in `ParseAndValidate` (`cmd/args.go`), matching the `(1 = serial, 0 = auto)` help text and existing non-negative flag conventions.
+
 ## [0.7.1] - 2026-12-24
 
 ### Added

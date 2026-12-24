@@ -3,6 +3,7 @@ package test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,6 +215,28 @@ func TestE2E_Comprehensive(t *testing.T) {
 		}
 		if exitErr == nil || exitErr.Code != 2 {
 			t.Errorf("expected exit code 2, got %v", err)
+		}
+	})
+
+	t.Run("exit code 2 on negative workers", func(t *testing.T) {
+		for _, tc := range []struct {
+			args    []string
+			wantMsg string
+		}{
+			{args: []string{"--workers", "-1"}, wantMsg: "workers must be non-negative, got -1"},
+			{args: []string{"-W", "-100"}, wantMsg: "workers must be non-negative, got -100"},
+		} {
+			_, err := runCmdInDir(dir, tc.args...)
+			if err == nil {
+				t.Fatalf("args %v: expected error, got nil", tc.args)
+			}
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+				t.Errorf("args %v: expected exit code 2, got %v", tc.args, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("args %v: error = %q, want substring %q", tc.args, err.Error(), tc.wantMsg)
+			}
 		}
 	})
 

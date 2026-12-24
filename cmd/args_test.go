@@ -503,10 +503,8 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 			},
 		},
 		{
-			// Current contract: ParseAndValidate passes negative workers through;
-			// pkg/gitutil treats workers <= 0 as auto (runtime.GOMAXPROCS(0)).
-			name: "negative workers passed through",
-			args: []string{"-W", "-1"},
+			name: "explicit workers 1",
+			args: []string{"-W", "1"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
 				TargetPath: ".",
@@ -514,8 +512,26 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatTable,
 				Exclude:    []string{},
-				Workers:    -1,
+				Workers:    1,
 			},
+		},
+		{
+			name:           "invalid workers -1 short flag",
+			args:           []string{"-W", "-1"},
+			wantErrCode:    2,
+			wantErrContain: "workers must be non-negative, got -1",
+		},
+		{
+			name:           "invalid workers -1 long flag",
+			args:           []string{"--workers", "-1"},
+			wantErrCode:    2,
+			wantErrContain: "workers must be non-negative, got -1",
+		},
+		{
+			name:           "invalid workers -100 long flag",
+			args:           []string{"--workers", "-100"},
+			wantErrCode:    2,
+			wantErrContain: "workers must be non-negative, got -100",
 		},
 		{
 			name: "combined flags on working tree",
@@ -742,8 +758,8 @@ func TestParseAndValidate_RootCommand(t *testing.T) {
 			},
 		},
 		{
-			name: "negative workers passed through",
-			args: []string{"-W", "-1"},
+			name: "explicit workers 1",
+			args: []string{"-W", "1"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
 				TargetPath: ".",
@@ -751,8 +767,26 @@ func TestParseAndValidate_RootCommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatTable,
 				Exclude:    []string{},
-				Workers:    -1,
+				Workers:    1,
 			},
+		},
+		{
+			name:           "invalid workers -1 short flag",
+			args:           []string{"-W", "-1"},
+			wantErrCode:    2,
+			wantErrContain: "workers must be non-negative, got -1",
+		},
+		{
+			name:           "invalid workers -1 long flag",
+			args:           []string{"--workers", "-1"},
+			wantErrCode:    2,
+			wantErrContain: "workers must be non-negative, got -1",
+		},
+		{
+			name:           "invalid workers -100 long flag",
+			args:           []string{"--workers", "-100"},
+			wantErrCode:    2,
+			wantErrContain: "workers must be non-negative, got -100",
 		},
 		{
 			name: "tree flag overrides format",

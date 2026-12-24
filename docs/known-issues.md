@@ -4,7 +4,7 @@
 
 - **調査日**: 2026-12-23
 - **対象バージョン**: `git-dirstat v0.5.0` / `github.com/go-git/go-git/v5 v5.19.2`（2026-12-24 に `v5.19.5` 更新時にも全項目未解消であることを確認）
-- **対応方針**: 運用上の回避策が確立しているため、現時点ではコード修正を行わず記録に留める。
+- **対応方針**: 運用上の回避策が確立している項目についてはコード修正を行わず記録に留める（一部解消済み項目は各見出しに明記）。
 
 ---
 
@@ -117,12 +117,12 @@ git repack -a -d
 - **回避策**: ワーキングツリー差分で競合を回避したい場合はデフォルトの `-W 1`（直列実行）を使用する。
 - **将来の恒久対策案**: `headTree` へのアクセス（`headTree.File` 等）を `sync.Mutex` で保護するか、ワーカー起動前にメインゴルーチン側で対象ファイルの取得・解決を行う設計に変更する。
 
-### 2.4 負の `--workers` 値の扱いとヘルプ表記の不一致
+### 2.4 負の `--workers` 値の扱いとヘルプ表記の不一致（解消済み）
 
-- **現象**:
-  `--workers`（`-W`）のヘルプ表記は `(1 = serial, 0 = auto)` となっているが（[cmd/root.go](../cmd/root.go#L216)、[cmd/tui.go](../cmd/tui.go#L49)）、[cmd/args.go](../cmd/args.go#L52-L58) では負の整数をエラーにせず通過させており、[pkg/gitutil/diff.go](../pkg/gitutil/diff.go#L69-L72) / [L225-L228](../pkg/gitutil/diff.go#L225-L228) が `workers <= 0` をすべて `runtime.GOMAXPROCS(0)`（自動並列）として解釈している。
-- **回避策**: 自動並列を指定する場合は明示的に `-W 0` を使用する。
-- **将来の恒久対策案**: `--depth < 1` と同様に `workers < 0` を終了コード 2 の入力エラーとして拒否するか、ヘルプ表記を `(1 = serial, <= 0 = auto)` に合わせて明確化する。
+- **現象（解消前）**:
+  `--workers`（`-W`）のヘルプ表記は `(1 = serial, 0 = auto)` となっているが（[cmd/root.go](../cmd/root.go#L216)、[cmd/tui.go](../cmd/tui.go#L49)）、修正前の `cmd/args.go` では負の整数をエラーにせず通過させており、[pkg/gitutil/diff.go](../pkg/gitutil/diff.go#L69-L72) / [L225-L228](../pkg/gitutil/diff.go#L225-L228)（および [pkg/gitutil/walker.go](../pkg/gitutil/walker.go#L227-L230)）が `workers <= 0` をすべて `runtime.GOMAXPROCS(0)`（自動並列）として解釈していた。
+- **対応内容**:
+  CLI 層（[cmd/args.go](../cmd/args.go#L58-L60)）で `workers < 0` を終了コード `2` の入力エラー（`workers must be non-negative, got %d`）として拒否するよう修正済み。なお、`pkg/gitutil` はライブラリ API としてのゼロ値互換を維持するため `workers <= 0` = `runtime.GOMAXPROCS(0)` のまま変更していない。
 
 ### 2.5 `docs/git-dirstat-spec.md` への `--workers`（`-W`）記載漏れ
 

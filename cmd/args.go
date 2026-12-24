@@ -55,6 +55,9 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 		if err != nil {
 			return nil, model.NewInputError("invalid workers flag: %w", err)
 		}
+		if workers < 0 {
+			return nil, model.NewInputError("workers must be non-negative, got %d", workers)
+		}
 	}
 	if tree {
 		format = model.FormatTree
