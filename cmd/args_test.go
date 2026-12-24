@@ -437,3 +437,497 @@ func TestParseAndValidate_TreeAndInteractive(t *testing.T) {
 		t.Errorf("expected cfg.Format to be tree, got %q", cfg.Format)
 	}
 }
+
+func TestParseAndValidate_TUICommand(t *testing.T) {
+	// Verify expected flag definitions on the tui subcommand.
+	tuiFlags := NewTUICommand().Flags()
+	if tuiFlags.Lookup("format") != nil {
+		t.Errorf("expected tui command not to define --format flag")
+	}
+	wf := tuiFlags.Lookup("workers")
+	if wf == nil {
+		t.Fatalf("expected tui command to define --workers flag")
+	}
+	if wf.Shorthand != "W" {
+		t.Errorf("expected --workers shorthand to be %q, got %q", "W", wf.Shorthand)
+	}
+	if wf.DefValue != "1" {
+		t.Errorf("expected --workers default value to be %q, got %q", "1", wf.DefValue)
+	}
+
+	tests := []struct {
+		name           string
+		args           []string
+		wantParseErr   string
+		wantErrCode    int
+		wantErrContain string
+		wantCfg        *model.Config
+	}{
+		{
+			name: "default args",
+			args: []string{},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    1,
+			},
+		},
+		{
+			name: "short workers flag",
+			args: []string{"-W", "4"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    4,
+			},
+		},
+		{
+			name: "long workers auto mode 0",
+			args: []string{"--workers", "0"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    0,
+			},
+		},
+		{
+			// Current contract: ParseAndValidate passes negative workers through;
+			// pkg/gitutil treats workers <= 0 as auto (runtime.GOMAXPROCS(0)).
+			name: "negative workers passed through",
+			args: []string{"-W", "-1"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    -1,
+			},
+		},
+		{
+			name: "combined flags on working tree",
+			args: []string{"-W", "4", "-d", "2", "-s", "net", "-r", "--stat", "--no-color", "-e", "*.tmp", "-e", "vendor/**"},
+			wantCfg: &model.Config{
+				CommitOpts:  model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath:  ".",
+				Depth:       2,
+				Sort:        model.SortNet,
+				Reverse:     true,
+				Format:      model.FormatTable,
+				Exclude:     []string{"*.tmp", "vendor/**"},
+				NoColor:     true,
+				ShowPercent: true,
+				ShowGraph:   true,
+				Workers:     4,
+			},
+		},
+		{
+			name: "combined flags with two-dot range and dash target",
+			args: []string{"-W", "0", "-d", "3", "-s", "files", "-r", "--stat", "--no-color", "-e", "*.gen.go", "main..feature", "--", "pkg/"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{
+					SpecType:   model.CommitSpecTwoDot,
+					FromCommit: "main",
+					ToCommit:   "feature",
+				},
+				TargetPath:  "pkg/",
+				Depth:       3,
+				Sort:        model.SortFiles,
+				Reverse:     true,
+				Format:      model.FormatTable,
+				Exclude:     []string{"*.gen.go"},
+				NoColor:     true,
+				ShowPercent: true,
+				ShowGraph:   true,
+				Workers:     0,
+			},
+		},
+		{
+			name: "three-dot range with workers and dash target",
+			args: []string{"-W", "2", "main...feature", "--", "cmd/"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{
+					SpecType: model.CommitSpecThreeDot,
+					Commit1:  "main",
+					Commit2:  "feature",
+				},
+				TargetPath: "cmd/",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    2,
+			},
+		},
+		{
+			name: "single commit with target flag and workers",
+			args: []string{"-W", "3", "-t", "internal/", "HEAD~1"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{
+					SpecType:   model.CommitSpecCommitToHead,
+					FromCommit: "HEAD~1",
+					ToCommit:   "HEAD",
+				},
+				TargetPath: "internal/",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    3,
+			},
+		},
+		{
+			name: "two commits with dash target and long workers flag",
+			args: []string{"--workers", "2", "abc123", "def456", "--", "src/"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{
+					SpecType:   model.CommitSpecTwoCommits,
+					FromCommit: "abc123",
+					ToCommit:   "def456",
+				},
+				TargetPath: "src/",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    2,
+			},
+		},
+		{
+			name:           "invalid depth 0",
+			args:           []string{"-d", "0"},
+			wantErrCode:    2,
+			wantErrContain: "depth must be greater than or equal to 1",
+		},
+		{
+			name:           "invalid depth -1",
+			args:           []string{"-d", "-1"},
+			wantErrCode:    2,
+			wantErrContain: "depth must be greater than or equal to 1",
+		},
+		{
+			name:           "invalid sort unknown",
+			args:           []string{"-s", "unknown"},
+			wantErrCode:    2,
+			wantErrContain: "invalid sort field",
+		},
+		{
+			name:         "invalid workers non-integer short flag",
+			args:         []string{"-W", "abc"},
+			wantParseErr: "invalid argument",
+		},
+		{
+			name:         "invalid workers non-integer long flag",
+			args:         []string{"--workers", "xyz"},
+			wantParseErr: "invalid argument",
+		},
+		{
+			name:         "missing workers flag value",
+			args:         []string{"-W"},
+			wantParseErr: "flag needs an argument",
+		},
+		{
+			name:         "undefined format flag rejected on tui",
+			args:         []string{"-f", "json"},
+			wantParseErr: "unknown shorthand flag",
+		},
+		{
+			name:           "conflicting target flag and dash target",
+			args:           []string{"-t", "other/", "--", "src/"},
+			wantErrCode:    2,
+			wantErrContain: "cannot specify both -t/--target and '-- <target-path>'",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewTUICommand()
+			err := cmd.ParseFlags(tt.args)
+			if tt.wantParseErr != "" {
+				if err == nil {
+					t.Fatalf("ParseFlags(%v) expected error containing %q, got nil", tt.args, tt.wantParseErr)
+				}
+				if !strings.Contains(err.Error(), tt.wantParseErr) {
+					t.Errorf("ParseFlags(%v) error = %q, want substring %q", tt.args, err.Error(), tt.wantParseErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseFlags(%v) unexpected error: %v", tt.args, err)
+			}
+
+			cfg, err := ParseAndValidate(cmd, cmd.Flags().Args())
+			if tt.wantErrCode != 0 {
+				if err == nil {
+					t.Fatalf("ParseAndValidate() expected error with exit code %d, got nil", tt.wantErrCode)
+				}
+				var exitErr *model.ExitCodeError
+				if !errors.As(err, &exitErr) || exitErr.Code != tt.wantErrCode {
+					t.Errorf("expected ExitCodeError with code %d, got %v", tt.wantErrCode, err)
+				}
+				if tt.wantErrContain != "" && !strings.Contains(err.Error(), tt.wantErrContain) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tt.wantErrContain)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseAndValidate() unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(cfg, tt.wantCfg) {
+				t.Errorf("cfg mismatch:\n got: %+v\nwant: %+v", cfg, tt.wantCfg)
+			}
+		})
+	}
+}
+
+func TestParseAndValidate_RootCommand(t *testing.T) {
+	tests := []struct {
+		name           string
+		args           []string
+		wantParseErr   string
+		wantErrCode    int
+		wantErrContain string
+		wantCfg        *model.Config
+	}{
+		{
+			name: "default args",
+			args: []string{},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    1,
+			},
+		},
+		{
+			name: "explicit format json and workers 4",
+			args: []string{"--format", "json", "--workers", "4"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatJSON,
+				Exclude:    []string{},
+				Workers:    4,
+			},
+		},
+		{
+			name: "short format md normalized and workers 0",
+			args: []string{"-f", "md", "-W", "0"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatMarkdown,
+				Exclude:    []string{},
+				Workers:    0,
+			},
+		},
+		{
+			name: "negative workers passed through",
+			args: []string{"-W", "-1"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTable,
+				Exclude:    []string{},
+				Workers:    -1,
+			},
+		},
+		{
+			name: "tree flag overrides format",
+			args: []string{"-f", "csv", "--tree", "-W", "2"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+				TargetPath: ".",
+				Depth:      1,
+				Sort:       model.SortAdded,
+				Format:     model.FormatTree,
+				Exclude:    []string{},
+				Tree:       true,
+				Workers:    2,
+			},
+		},
+		{
+			name: "combined flags with range and dash target",
+			args: []string{"-f", "tsv", "-W", "8", "-d", "2", "-s", "percent", "-r", "--stat", "--no-color", "-e", "*.lock", "main..feature", "--", "pkg/"},
+			wantCfg: &model.Config{
+				CommitOpts: model.CommitOptions{
+					SpecType:   model.CommitSpecTwoDot,
+					FromCommit: "main",
+					ToCommit:   "feature",
+				},
+				TargetPath:  "pkg/",
+				Depth:       2,
+				Sort:        model.SortPercent,
+				Reverse:     true,
+				Format:      model.FormatTSV,
+				Exclude:     []string{"*.lock"},
+				NoColor:     true,
+				ShowPercent: true,
+				ShowGraph:   true,
+				Workers:     8,
+			},
+		},
+		{
+			name:           "invalid format",
+			args:           []string{"--format", "xml"},
+			wantErrCode:    2,
+			wantErrContain: "invalid format",
+		},
+		{
+			name:           "invalid depth 0",
+			args:           []string{"-d", "0"},
+			wantErrCode:    2,
+			wantErrContain: "depth must be greater than or equal to 1",
+		},
+		{
+			name:           "invalid sort unknown",
+			args:           []string{"-s", "unknown"},
+			wantErrCode:    2,
+			wantErrContain: "invalid sort field",
+		},
+		{
+			name:         "invalid workers non-integer",
+			args:         []string{"-W", "abc"},
+			wantParseErr: "invalid argument",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewRootCommand()
+			err := cmd.ParseFlags(tt.args)
+			if tt.wantParseErr != "" {
+				if err == nil {
+					t.Fatalf("ParseFlags(%v) expected error containing %q, got nil", tt.args, tt.wantParseErr)
+				}
+				if !strings.Contains(err.Error(), tt.wantParseErr) {
+					t.Errorf("ParseFlags(%v) error = %q, want substring %q", tt.args, err.Error(), tt.wantParseErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseFlags(%v) unexpected error: %v", tt.args, err)
+			}
+
+			cfg, err := ParseAndValidate(cmd, cmd.Flags().Args())
+			if tt.wantErrCode != 0 {
+				if err == nil {
+					t.Fatalf("ParseAndValidate() expected error with exit code %d, got nil", tt.wantErrCode)
+				}
+				var exitErr *model.ExitCodeError
+				if !errors.As(err, &exitErr) || exitErr.Code != tt.wantErrCode {
+					t.Errorf("expected ExitCodeError with code %d, got %v", tt.wantErrCode, err)
+				}
+				if tt.wantErrContain != "" && !strings.Contains(err.Error(), tt.wantErrContain) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tt.wantErrContain)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseAndValidate() unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(cfg, tt.wantCfg) {
+				t.Errorf("cfg mismatch:\n got: %+v\nwant: %+v", cfg, tt.wantCfg)
+			}
+		})
+	}
+}
+
+func TestParseAndValidate_OptionalFlagsAndTypeErrors(t *testing.T) {
+	newMinimalCmd := func() *cobra.Command {
+		cmd := &cobra.Command{Use: "minimal"}
+		cmd.Flags().IntP("depth", "d", 1, "Depth")
+		cmd.Flags().StringP("sort", "s", "added", "Sort field")
+		return cmd
+	}
+
+	t.Run("minimal command defaults format to table and workers to 1", func(t *testing.T) {
+		cmd := newMinimalCmd()
+		if cmd.Flags().Lookup("format") != nil || cmd.Flags().Lookup("workers") != nil {
+			t.Fatalf("minimal command should not define format or workers flags")
+		}
+
+		cfg, err := ParseAndValidate(cmd, nil)
+		if err != nil {
+			t.Fatalf("ParseAndValidate() unexpected error: %v", err)
+		}
+		if cfg.Format != model.FormatTable {
+			t.Errorf("Format = %q, want %q", cfg.Format, model.FormatTable)
+		}
+		if cfg.Workers != 1 {
+			t.Errorf("Workers = %d, want 1", cfg.Workers)
+		}
+	})
+
+	t.Run("minimal command without format honors tree flag", func(t *testing.T) {
+		cmd := newMinimalCmd()
+		cmd.Flags().Bool("tree", true, "Tree view")
+
+		cfg, err := ParseAndValidate(cmd, nil)
+		if err != nil {
+			t.Fatalf("ParseAndValidate() unexpected error: %v", err)
+		}
+		if cfg.Format != model.FormatTree {
+			t.Errorf("Format = %q, want %q", cfg.Format, model.FormatTree)
+		}
+		if cfg.Workers != 1 {
+			t.Errorf("Workers = %d, want 1", cfg.Workers)
+		}
+	})
+
+	t.Run("wrong-type workers flag returns ExitCode 2 input error", func(t *testing.T) {
+		cmd := newMinimalCmd()
+		cmd.Flags().String("workers", "not-an-int", "Wrong type workers")
+
+		_, err := ParseAndValidate(cmd, nil)
+		if err == nil {
+			t.Fatalf("expected error for wrong-type workers flag, got nil")
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Errorf("expected ExitCodeError with code 2, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "invalid workers flag") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "invalid workers flag")
+		}
+	})
+
+	t.Run("wrong-type format flag returns ExitCode 2 input error", func(t *testing.T) {
+		cmd := newMinimalCmd()
+		cmd.Flags().Int("format", 42, "Wrong type format")
+
+		_, err := ParseAndValidate(cmd, nil)
+		if err == nil {
+			t.Fatalf("expected error for wrong-type format flag, got nil")
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Errorf("expected ExitCodeError with code 2, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "invalid format flag") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "invalid format flag")
+		}
+	})
+}

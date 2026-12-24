@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added `-W` / `--workers` flag to `git-dirstat tui` (`cmd/tui.go`) matching the root command (default `1` for serial execution, `0` for auto-scaling to CPU cores).
+
+### Fixed
+- Fixed `git-dirstat tui` failing with `Error: invalid format flag: flag accessed but not defined: format` by guarding optional `--format` and `--workers` flag lookups in `ParseAndValidate` (`cmd/args.go`) and defaulting `format` to `table` and `workers` to `1` when omitted from a subcommand.
+- Propagated invalid `--workers` flag errors instead of silently ignoring them in `ParseAndValidate` (`cmd/args.go`).
+- Prevented commands without a `--workers` flag (such as `git-dirstat tui` prior to adding `-W`/`--workers`) from silently defaulting `workers` to `0` (auto-parallel mode) instead of `1` (serial).
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

@@ -21,6 +21,7 @@ func NewTUICommand() *cobra.Command {
 	var percentFlag bool
 	var graphFlag bool
 	var statFlag bool
+	var workersFlag int
 
 	tuiCmd := &cobra.Command{
 		Use:           "tui [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
@@ -45,6 +46,7 @@ func NewTUICommand() *cobra.Command {
 	tuiCmd.Flags().BoolVar(&percentFlag, "percent", false, "Show change percentage column")
 	tuiCmd.Flags().BoolVar(&graphFlag, "graph", false, "Show inline change bar graph")
 	tuiCmd.Flags().BoolVar(&statFlag, "stat", false, "Show both percentage and inline bar graph")
+	tuiCmd.Flags().IntVarP(&workersFlag, "workers", "W", 1, "Number of concurrent workers for diff calculation (1 = serial, 0 = auto)")
 
 	return tuiCmd
 }

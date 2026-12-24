@@ -106,3 +106,26 @@ git repack -a -d
 - **回避策**: 相対パスオプションを付けない通常の `git worktree add` を使用する。
 - **備考**: `go-git v5.19.5` 時点でも未対応（ソースコード上に `relativeworktrees` の実装なし）。
 - **将来の恒久対策案**: `go-git` 上流の拡張対応状況に応じてバージョンアップを検討する。
+
+### 2.3 `DiffWorkingTreeStream` の並列実行時（`-W 0` / `-W > 1`）のデータ競合
+
+- **現象**:
+  ワーキングツリー差分取得時（`gitutil.DiffWorkingTreeStream`）に `-W 0`（自動並列）または `-W > 1` を指定すると、`errgroup` ワーカーが共有の `headTree` に対して `headTree.File(normPathCapture)` をミューテックスなしで並列呼び出しするため（[pkg/gitutil/diff.go](../pkg/gitutil/diff.go#L278)）、`go test -race ./...` 等でデータ競合が検出される。
+- **影響範囲**:
+  - デフォルト（`-W 1` / 直列実行）では発生しない。
+  - なお、`git-dirstat tui` では `v0.7.0` 以前、`--workers` 未定義により暗黙に `workers = 0`（並列）になる潜在不具合があったが（実際は `--format` 未定義エラーで先に終了していたため未発症）、`cmd/tui.go` および `cmd/args.go` の修正で既定値 `1` に統一済み。
+- **回避策**: ワーキングツリー差分で競合を回避したい場合はデフォルトの `-W 1`（直列実行）を使用する。
+- **将来の恒久対策案**: `headTree` へのアクセス（`headTree.File` 等）を `sync.Mutex` で保護するか、ワーカー起動前にメインゴルーチン側で対象ファイルの取得・解決を行う設計に変更する。
+
+### 2.4 負の `--workers` 値の扱いとヘルプ表記の不一致
+
+- **現象**:
+  `--workers`（`-W`）のヘルプ表記は `(1 = serial, 0 = auto)` となっているが（[cmd/root.go](../cmd/root.go#L216)、[cmd/tui.go](../cmd/tui.go#L49)）、[cmd/args.go](../cmd/args.go#L52-L58) では負の整数をエラーにせず通過させており、[pkg/gitutil/diff.go](../pkg/gitutil/diff.go#L69-L72) / [L225-L228](../pkg/gitutil/diff.go#L225-L228) が `workers <= 0` をすべて `runtime.GOMAXPROCS(0)`（自動並列）として解釈している。
+- **回避策**: 自動並列を指定する場合は明示的に `-W 0` を使用する。
+- **将来の恒久対策案**: `--depth < 1` と同様に `workers < 0` を終了コード 2 の入力エラーとして拒否するか、ヘルプ表記を `(1 = serial, <= 0 = auto)` に合わせて明確化する。
+
+### 2.5 `docs/git-dirstat-spec.md` への `--workers`（`-W`）記載漏れ
+
+- **現象**:
+  `README.md` には `-W` / `--workers` が記載済みだが、[docs/git-dirstat-spec.md](../docs/git-dirstat-spec.md) のオプション一覧（§4 / §9.2）には未反映となっている。
+- **将来の恒久対策案**: 仕様書の次回更新時に `--workers`（`-W`）の説明とデフォルト値（`1`）・`0`（自動）の挙動を追記する。

@@ -9,6 +9,8 @@ import (
 )
 
 // ParseAndValidate parses positional arguments and flags from a Cobra command.
+// The --depth and --sort flags are required on cmd, while --format and --workers
+// are optional (defaulting to model.FormatTable and 1 when not defined).
 func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) {
 	// 1. Validate flags
 	depth, err := cmd.Flags().GetInt("depth")
@@ -29,22 +31,31 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 		return nil, model.NewInputError("invalid sort field: %q (allowed: files, added, deleted, net, path, percent)", sortField)
 	}
 
-	format, err := cmd.Flags().GetString("format")
-	if err != nil {
-		return nil, model.NewInputError("invalid format flag: %w", err)
-	}
-	switch format {
-	case model.FormatTable, model.FormatJSON, model.FormatCSV, model.FormatTSV, model.FormatMarkdown, "md", model.FormatTree:
-		if format == "md" {
-			format = model.FormatMarkdown
+	format := model.FormatTable
+	if cmd.Flags().Lookup("format") != nil {
+		format, err = cmd.Flags().GetString("format")
+		if err != nil {
+			return nil, model.NewInputError("invalid format flag: %w", err)
 		}
-	default:
-		return nil, model.NewInputError("invalid format: %q (allowed: table, json, csv, tsv, markdown, tree)", format)
+		switch format {
+		case model.FormatTable, model.FormatJSON, model.FormatCSV, model.FormatTSV, model.FormatMarkdown, "md", model.FormatTree:
+			if format == "md" {
+				format = model.FormatMarkdown
+			}
+		default:
+			return nil, model.NewInputError("invalid format: %q (allowed: table, json, csv, tsv, markdown, tree)", format)
+		}
 	}
 
 	tree, _ := cmd.Flags().GetBool("tree")
 	interactive, _ := cmd.Flags().GetBool("interactive")
-	workers, _ := cmd.Flags().GetInt("workers")
+	workers := 1
+	if cmd.Flags().Lookup("workers") != nil {
+		workers, err = cmd.Flags().GetInt("workers")
+		if err != nil {
+			return nil, model.NewInputError("invalid workers flag: %w", err)
+		}
+	}
 	if tree {
 		format = model.FormatTree
 	}
