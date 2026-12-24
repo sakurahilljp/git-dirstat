@@ -247,6 +247,10 @@ func DiffWorkingTreeStream(
 	}()
 
 	for filePath, fileStatus := range status {
+		if ctx.Err() != nil {
+			break
+		}
+
 		// Untracked files are excluded
 		if fileStatus.Staging == git.Untracked && fileStatus.Worktree == git.Untracked {
 			continue
@@ -268,17 +272,21 @@ func DiffWorkingTreeStream(
 
 		normPathCapture := normPath
 
+		// Resolve HEAD file on the producer goroutine before spawning workers:
+		// go-git's (*Tree).FindEntry mutates its internal cache map without locking.
+		var headFile *object.File
+		headExists := false
+		if f, err := headTree.File(normPath); err == nil && f != nil {
+			headFile = f
+			headExists = true
+		}
+
 		workerG.Go(func() error {
 			fullDiskPath := filepath.Join(repoRoot, filepath.FromSlash(normPathCapture))
 
-			// Check if file exists in HEAD
-			var headFile *object.File
-			headExists := false
 			headIsBinary := false
-			if f, err := headTree.File(normPathCapture); err == nil && f != nil {
-				headFile = f
-				headExists = true
-				isBin, _ := f.IsBinary()
+			if headExists {
+				isBin, _ := headFile.IsBinary()
 				headIsBinary = isBin
 			}
 

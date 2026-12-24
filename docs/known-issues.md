@@ -107,15 +107,14 @@ git repack -a -d
 - **備考**: `go-git v5.19.5` 時点でも未対応（ソースコード上に `relativeworktrees` の実装なし）。
 - **将来の恒久対策案**: `go-git` 上流の拡張対応状況に応じてバージョンアップを検討する。
 
-### 2.3 `DiffWorkingTreeStream` の並列実行時（`-W 0` / `-W > 1`）のデータ競合
+### 2.3 `DiffWorkingTreeStream` の並列実行時（`-W 0` / `-W > 1`）のデータ競合（解消済み）
 
-- **現象**:
-  ワーキングツリー差分取得時（`gitutil.DiffWorkingTreeStream`）に `-W 0`（自動並列）または `-W > 1` を指定すると、`errgroup` ワーカーが共有の `headTree` に対して `headTree.File(normPathCapture)` をミューテックスなしで並列呼び出しするため（[pkg/gitutil/diff.go](../pkg/gitutil/diff.go#L278)）、`go test -race ./...` 等でデータ競合が検出される。
-- **影響範囲**:
-  - デフォルト（`-W 1` / 直列実行）では発生しない。
-  - なお、`git-dirstat tui` では `v0.7.0` 以前、`--workers` 未定義により暗黙に `workers = 0`（並列）になる潜在不具合があったが（実際は `--format` 未定義エラーで先に終了していたため未発症）、`cmd/tui.go` および `cmd/args.go` の修正で既定値 `1` に統一済み。
-- **回避策**: ワーキングツリー差分で競合を回避したい場合はデフォルトの `-W 1`（直列実行）を使用する。
-- **将来の恒久対策案**: `headTree` へのアクセス（`headTree.File` 等）を `sync.Mutex` で保護するか、ワーカー起動前にメインゴルーチン側で対象ファイルの取得・解決を行う設計に変更する。
+- **現象（解消前）**:
+  ワーキングツリー差分取得時（`gitutil.DiffWorkingTreeStream`）に `-W 0`（自動並列）または `-W > 1` を指定すると、`errgroup` ワーカーが共有の `headTree` に対して `headTree.File(normPathCapture)` をミューテックスなしで並列呼び出ししていたため（`go-git` の `(*Tree).FindEntry` が内部キャッシュマップ `t.t` をロックなしで初期化・読み書きする）、`go test -race ./...` 等でデータ競合が検出された。
+- **対応内容**:
+  [pkg/gitutil/diff.go](../pkg/gitutil/diff.go#L275-L291) にて、`headTree.File(normPath)` の呼び出しを `workerG.Go` 起動前の呼び出し元（プロデューサー）ゴルーチン側へ移動し、解決済みの `headFile` と `headExists` を各ワーカーのクロージャにキャプチャするよう修正済み。`headTree` の内部キャッシュマップおよび `GetBlob` 経由のストア参照が並列に走らないようになり、`headFile.IsBinary()` やコンテンツ読み込み・差分計算はワーカー固有の `*object.File` に対して並列実行される。
+- **備考**:
+  `git-dirstat tui` では `v0.7.0` 以前、`--workers` 未定義により暗黙に `workers = 0`（並列）になる潜在不具合があったが（実際は `--format` 未定義エラーで先に終了していたため未発症）、`cmd/tui.go` および `cmd/args.go` の修正で既定値 `1` に統一済み。
 
 ### 2.4 負の `--workers` 値の扱いとヘルプ表記の不一致（解消済み）
 
