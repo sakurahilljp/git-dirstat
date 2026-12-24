@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-24
+
 ### Added
 - Added `-W` / `--workers` flag to `git-dirstat tui` (`cmd/tui.go`) matching the root command (default `1` for serial execution, `0` for auto-scaling to CPU cores).
 
