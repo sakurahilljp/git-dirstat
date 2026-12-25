@@ -233,12 +233,12 @@ git-dirstat -i
 # or via subcommand
 git-dirstat tui
 
-# Compare commits in TUI with commit dates in blame gutter
-git-dirstat tui --blame-date main..feature
+# Compare commits in TUI
+git-dirstat tui main..feature
 ```
 - **Navigation**: `↑`/`↓` (`k`/`j`) to move cursor, `Space`/`Enter`/`→` to toggle/expand directories, `←`/`h` to collapse or step to parent, `Tab` to switch focus between Tree (`60:40`) and Diff/Blame/Log (`30:70`).
 - **Diff / Blame Pane**: When a file is selected, its unified diff is loaded on demand with syntax colors (respecting `--no-color`) and wrapped to pane width. When focused (`Tab`), move the logical line cursor (bold active line, or `>` under `--no-color`, starting at line 1) with `j`/`k`/`↑`/`↓`, `u`/`d`/`PgUp`/`PgDn`, and `g`/`G` (press `Tab` or `Esc` to return to the tree).
-- **Full-File Blame View**: Press `b` (in either pane) to toggle full-file `Blame` (`hash author line │ `), or `B` to toggle `Blame+Date` (`hash YYYY-MM-DD author line │ `). When already in `Blame+Date`, `b` switches to `Blame` (keeping cursor); when in `Blame`, `B` switches to `Blame+Date` (keeping cursor). Passing `--blame-date` opens directly in `Blame+Date` mode. In working-tree mode, uncommitted added/modified lines show `(local)` in green. Matching commit blocks (or `(local)` groups) are highlighted and can be jumped between with `Shift+↑`/`K` and `Shift+↓`/`J` (wrapping around).
+- **Full-File Blame View**: Press `b` (in either pane) to toggle full-file `Blame` (`hash author line │ `), or `B` to toggle `Blame+Date` (`hash YYYY-MM-DD author line │ `). When already in `Blame+Date`, `b` switches to `Blame` (keeping cursor); when in `Blame`, `B` switches to `Blame+Date` (keeping cursor). In working-tree mode, uncommitted added/modified lines show `(local)` in green. Matching commit blocks (or `(local)` groups) are highlighted and can be jumped between with `Shift+↑`/`K` and `Shift+↓`/`J` (wrapping around).
 - **Commit Log View (`l` / `L`)**: Press `l` (in either pane) to toggle one-line commit history (`hash YYYY-MM-DD author subject`) for the selected directory or file, or `L` to toggle detailed commit history (full hash, author, email, date, full message, and commit-wide change stats). In working-tree mode, history starts at `HEAD`; in commit-diff mode, history is limited to commits after the base commit (`FromCommit..ToCommit`, shown as `[from..to]` in the header; latest 100 commits, including merges). Moving in the tree keeps Log mode active; pressing `l`/`L` again returns to normal view (`Diff`/`Files`). When focused on the right pane in one-line log mode, press `Space` to toggle the bottom commit detail panel.
 - **Commit Detail Panel**: When focused on the right pane (in Diff, Blame, or one-line Log mode), press `Space` to toggle a compact commit detail panel at the bottom showing hash, author, date, and commit message for the active line (auto-following cursor movement).
 - **Actions**: `o`/`O` to expand/collapse all, `s` to cycle sort fields, `p` to toggle percent, `g` to toggle graphs (in Tree pane), `b`/`B` to toggle full-file blame/date, `l`/`L` to toggle one-line/detailed commit log, `/` to filter paths, `?` for help, `q` to quit.
@@ -280,7 +280,6 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
 | `--format` | `-f` | `table` | Output format: `table`, `json`, `csv`, `tsv`, `markdown` (alias: `md`), or `tree`. |
 | `--tree` | | `false` | Output hierarchical tree view with Unicode branch lines. |
 | `--interactive` | `-i` | `false` | Launch interactive terminal UI (TUI) to explore directory hierarchy. |
-| `--blame-date` | | `false` | Launch TUI directly in `Blame+Date` mode with `YYYY-MM-DD` commit dates (`tui` / `-i`). |
 | `--percent` | | `false` | Display change percentage column. |
 | `--graph` | | `false` | Display proportional inline change bar graph column. |
 | `--stat` | | `false` | Display both percentage and inline bar graph columns. |

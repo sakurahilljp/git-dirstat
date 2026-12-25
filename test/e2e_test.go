@@ -941,3 +941,37 @@ func TestE2E_GitignoreExcludeSyntax(t *testing.T) {
 		}
 	})
 }
+
+func TestE2E_BlameDateFlagRemoved(t *testing.T) {
+	dir, _ := setupTestRepo(t)
+	defer os.RemoveAll(dir)
+
+	binPath := buildTestBinary(t)
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "root", args: []string{"--blame-date"}},
+		{name: "root interactive", args: []string{"-i", "--blame-date"}},
+		{name: "root explicit true", args: []string{"--blame-date=true"}},
+		{name: "tui", args: []string{"tui", "--blame-date"}},
+		{name: "tui explicit false", args: []string{"tui", "--blame-date=false"}},
+		{name: "churn", args: []string{"churn", "--blame-date"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code := runBinaryInDir(t, binPath, dir, tc.args...)
+			if code != 2 {
+				t.Errorf("args %v: expected exit code 2, got %d (stdout=%q, stderr=%q)", tc.args, code, stdout, stderr)
+			}
+			if stdout != "" {
+				t.Errorf("args %v: expected empty stdout on unknown flag error, got %q", tc.args, stdout)
+			}
+			if !strings.Contains(stderr, "unknown flag: --blame-date") {
+				t.Errorf("args %v: expected stderr to contain %q, got %q", tc.args, "unknown flag: --blame-date", stderr)
+			}
+		})
+	}
+}

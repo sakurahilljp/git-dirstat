@@ -22,7 +22,6 @@ func NewTUICommand() *cobra.Command {
 	var graphFlag bool
 	var statFlag bool
 	var workersFlag int
-	var blameDateFlag bool
 
 	tuiCmd := &cobra.Command{
 		Use:           "tui [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
@@ -47,7 +46,6 @@ func NewTUICommand() *cobra.Command {
 	tuiCmd.Flags().BoolVar(&graphFlag, "graph", false, "Show inline change bar graph")
 	tuiCmd.Flags().BoolVar(&statFlag, "stat", false, "Show both percentage and inline bar graph")
 	tuiCmd.Flags().IntVarP(&workersFlag, "workers", "W", 1, "Number of concurrent workers for diff calculation (1 = serial, 0 = auto)")
-	tuiCmd.Flags().BoolVar(&blameDateFlag, "blame-date", false, "Include commit date (YYYY-MM-DD) in TUI blame gutter")
 
 	return tuiCmd
 }
@@ -136,7 +134,6 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		NoColor:       cfg.NoColor,
 		SortField:     cfg.Sort,
 		Reverse:       cfg.Reverse,
-		ShowBlameDate: cfg.ShowBlameDate,
 		DiffLoader:    diffProvider.Load,
 		BlameLoader:   blameProvider.Load,
 		CommitLoader:  blameProvider.LoadCommit,

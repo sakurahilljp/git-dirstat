@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **BREAKING**: Removed the `--blame-date` CLI flag (and `model.Config.ShowBlameDate`) from `git-dirstat` (`-i`) and `git-dirstat tui` (`cmd/root.go`, `cmd/tui.go`, `cmd/args.go`, `pkg/model/options.go`).
+  - Passing `--blame-date` now fails as an unknown flag with Exit Code `2`.
+  - Commit date display in the blame gutter remains available in the TUI via the `B` key (`Blame+Date` mode).
 - **BREAKING**: Removed the `--exclude-file` alias and unified exclude pattern file loading onto `--exclude-from` across `git-dirstat`, `tui`, and `churn` (`cmd/args.go`, `cmd/churn.go`, `cmd/root.go`, `cmd/tui.go`).
   - Passing `--exclude-file` now fails as an unknown flag with Exit Code `2`.
   - Eliminates the ordering ambiguity when mixing `--exclude-from` and `--exclude-file`.

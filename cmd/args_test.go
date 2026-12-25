@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -1035,82 +1036,67 @@ func TestParseAndValidate_OptionalFlagsAndTypeErrors(t *testing.T) {
 			t.Errorf("error = %q, want substring %q", err.Error(), "invalid format flag")
 		}
 	})
-
-	t.Run("minimal command without blame-date defaults to false", func(t *testing.T) {
-		cmd := newMinimalCmd()
-		if cmd.Flags().Lookup("blame-date") != nil {
-			t.Fatalf("minimal command should not define blame-date flag")
-		}
-
-		cfg, err := ParseAndValidate(cmd, nil)
-		if err != nil {
-			t.Fatalf("ParseAndValidate() unexpected error: %v", err)
-		}
-		if cfg.ShowBlameDate {
-			t.Errorf("ShowBlameDate = true, want false")
-		}
-	})
-
-	t.Run("wrong-type blame-date flag returns ExitCode 2 input error", func(t *testing.T) {
-		cmd := newMinimalCmd()
-		cmd.Flags().String("blame-date", "not-a-bool", "Wrong type blame-date")
-
-		_, err := ParseAndValidate(cmd, nil)
-		if err == nil {
-			t.Fatalf("expected error for wrong-type blame-date flag, got nil")
-		}
-		var exitErr *model.ExitCodeError
-		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
-			t.Errorf("expected ExitCodeError with code 2, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "invalid blame-date flag") {
-			t.Errorf("error = %q, want substring %q", err.Error(), "invalid blame-date flag")
-		}
-	})
 }
 
-func TestParseAndValidate_BlameDateFlag(t *testing.T) {
-	builders := []struct {
-		name string
-		new  func() *cobra.Command
+func TestBlameDateFlagRemoved(t *testing.T) {
+	commands := []struct {
+		name   string
+		new    func() *cobra.Command
+		prefix []string
 	}{
-		{name: "tui", new: NewTUICommand},
 		{name: "root", new: NewRootCommand},
+		{name: "tui", new: NewTUICommand, prefix: []string{"tui"}},
+		{name: "churn", new: NewChurnCommand, prefix: []string{"churn"}},
 	}
+	flagArgs := []string{"--blame-date", "--blame-date=true", "--blame-date=false"}
 
-	for _, b := range builders {
-		t.Run(b.name, func(t *testing.T) {
-			flag := b.new().Flags().Lookup("blame-date")
-			if flag == nil {
-				t.Fatalf("expected %s command to define --blame-date flag", b.name)
+	for _, tc := range commands {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := tc.new()
+			if cmd.Flags().Lookup("blame-date") != nil {
+				t.Errorf("%s command should not register --blame-date flag", tc.name)
 			}
-			if flag.DefValue != "false" {
-				t.Errorf("expected --blame-date default value %q, got %q", "false", flag.DefValue)
-			}
-
-			cases := []struct {
-				name string
-				args []string
-				want bool
-			}{
-				{name: "default false", args: []string{}, want: false},
-				{name: "enabled", args: []string{"--blame-date"}, want: true},
-				{name: "explicit true", args: []string{"--blame-date=true"}, want: true},
-				{name: "explicit false", args: []string{"--blame-date=false"}, want: false},
+			if cmd.PersistentFlags().Lookup("blame-date") != nil {
+				t.Errorf("%s command should not register persistent --blame-date flag", tc.name)
 			}
 
-			for _, tc := range cases {
-				t.Run(tc.name, func(t *testing.T) {
-					cmd := b.new()
-					if err := cmd.ParseFlags(tc.args); err != nil {
-						t.Fatalf("ParseFlags(%v) unexpected error: %v", tc.args, err)
+			var helpBuf bytes.Buffer
+			helpRoot := NewRootCommand()
+			helpRoot.SetOut(&helpBuf)
+			helpRoot.SetErr(&helpBuf)
+			helpArgs := append(append([]string(nil), tc.prefix...), "--help")
+			helpRoot.SetArgs(helpArgs)
+			if err := helpRoot.Execute(); err != nil {
+				t.Fatalf("%s: expected help command %v to succeed, got %v", tc.name, helpArgs, err)
+			}
+			helpOut := helpBuf.String()
+			if !strings.Contains(helpOut, "Usage:") {
+				t.Errorf("%s: expected help output to contain %q, got %q", tc.name, "Usage:", helpOut)
+			}
+			if strings.Contains(helpOut, "--blame-date") {
+				t.Errorf("%s: help output should not mention --blame-date, got:\n%s", tc.name, helpOut)
+			}
+
+			for _, flagArg := range flagArgs {
+				t.Run(flagArg, func(t *testing.T) {
+					c := tc.new()
+					if err := c.ParseFlags([]string{flagArg}); err == nil {
+						t.Fatalf("%s: expected ParseFlags error for %s, got nil", tc.name, flagArg)
+					} else if !strings.Contains(err.Error(), "unknown flag: --blame-date") {
+						t.Errorf("%s: expected unknown flag error for %s, got %q", tc.name, flagArg, err.Error())
 					}
-					cfg, err := ParseAndValidate(cmd, cmd.Flags().Args())
-					if err != nil {
-						t.Fatalf("ParseAndValidate() unexpected error: %v", err)
-					}
-					if cfg.ShowBlameDate != tc.want {
-						t.Errorf("ShowBlameDate = %v, want %v", cfg.ShowBlameDate, tc.want)
+
+					execArgs := append(append([]string(nil), tc.prefix...), flagArg)
+					root := NewRootCommand()
+					root.SilenceUsage = true
+					root.SilenceErrors = true
+					root.SetOut(io.Discard)
+					root.SetErr(io.Discard)
+					root.SetArgs(execArgs)
+					if err := root.Execute(); err == nil {
+						t.Fatalf("%s: expected Execute error for %v, got nil", tc.name, execArgs)
+					} else if !strings.Contains(err.Error(), "unknown flag: --blame-date") {
+						t.Errorf("%s: expected unknown flag error from Execute for %v, got %q", tc.name, execArgs, err.Error())
 					}
 				})
 			}
