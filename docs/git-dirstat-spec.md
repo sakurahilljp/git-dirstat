@@ -69,7 +69,7 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
 | `--stat` | | `false` | bool | Display both percentage and inline bar graph columns |
 | `--workers` | `-W` | `1` | int | Number of concurrent workers for diff calculation (`1` = serial, `0` = auto-scale to CPU cores; must be >= 0) |
 | `--exclude` | `-e` | None | []string | File/path patterns to exclude (doublestar `**` format, multi-value allowed) |
-| `--exclude-from` | | None | []string | Read exclusion patterns from file(s) (one pattern per line, alias: `--exclude-file`) |
+| `--exclude-from` | | None | []string | Read exclusion patterns from file(s) (one pattern per line, alias: `--exclude-file`). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | bool | Suppress ANSI color escapes (auto-disabled if stdout is non-TTY) |
 | `--version` | `-v` | - | - | Print version information and exit |
 | `--help` | `-h` | - | - | Print command usage instructions and exit |
@@ -98,10 +98,13 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
 ### 5.2 Target Filtering & Exclusions
 
 * Evaluate each file path against normalized `--target`. Files outside the base directory boundary are discarded prior to aggregation.
-* Apply exclusions based on provided `--exclude` patterns and/or pattern files passed via `--exclude-from` (alias `--exclude-file`).
+* Apply exclusions based on provided `--exclude` patterns and/or pattern files passed via `--exclude-from` (alias `--exclude-file`), or automatically from `.git-dirstat-ignore` at the repository root.
+  * When neither `--exclude-from` nor `--exclude-file` is explicitly specified, `<repo-root>/.git-dirstat-ignore` is loaded automatically if it exists (across root, `--tree`, `-i` / `tui`, and `churn`). Files named `.git-dirstat-ignore` in subdirectories are ignored.
+  * When `--exclude-from` or `--exclude-file` is explicitly specified, `.git-dirstat-ignore` is **not** loaded; only the specified file(s) are used.
   * Matching is performed using `doublestar` against repository-root-relative paths (e.g. `vendor/**`, `*.lock`).
   * In pattern files, each line contains one pattern. Empty lines and comment lines (starting with `#`) are ignored. Leading and trailing whitespace is stripped.
   * Multiple files and CLI flags can be specified together; their patterns are merged.
+  * If an explicitly specified exclude file or an existing `<repo-root>/.git-dirstat-ignore` is unreadable or is a directory, terminate with Exit Code `2`.
 
 ### 5.3 Relative Pathing & Depth Aggregation
 
@@ -299,7 +302,7 @@ All errors are reported to `stderr`.
 | --- | --- | --- |
 | `0` | Success | Operation completed successfully (including zero diffs) |
 | `1` | Git / Runtime | `.git` repository not found, repository has no commits, broken ref, invalid commit hash, or no common ancestor in `...` range |
-| `2` | User Input | Invalid argument, malformed range notation, combining range syntax with extra commits, `--depth < 1`, `--workers < 0`, unrecognized flag, conflicting `-t` and `-- <path>`, unreadable exclude pattern file specified via `--exclude-from` / `--exclude-file`, or running interactive TUI in a non-terminal environment |
+| `2` | User Input | Invalid argument, malformed range notation, combining range syntax with extra commits, `--depth < 1`, `--workers < 0`, unrecognized flag, conflicting `-t` and `-- <path>`, unreadable exclude pattern file (via `--exclude-from` / `--exclude-file` or `<repo-root>/.git-dirstat-ignore`), or running interactive TUI in a non-terminal environment |
 
 ---
 

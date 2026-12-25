@@ -136,6 +136,7 @@ flowchart TD
     - Prohibits simultaneous specification of `-t / --target` and `-- <target-path>` (Exit Code 2).
     - Parses 0-arg, 1-arg (`<commit>`), 2-arg (`<c1> <c2>`), two-dot (`..`), and three-dot (`...`) ranges. Automatically defaults omitted sides (e.g., `..feature`, `main..`) to `HEAD`.
     - Loads external exclude pattern files specified via `--exclude-from` / `--exclude-file` via `filter.LoadPatternsFromFile`, merging them into `Config.Exclude`. Non-existent or unreadable files fail immediately with Exit Code 2.
+    - Provides `resolveExcludePatterns` (called after `gitutil.OpenRepository` in `cmd/root.go`, `cmd/tui.go`, and `cmd/churn.go`) to automatically load `<repoRoot>/.git-dirstat-ignore` when neither `--exclude-from` nor `--exclude-file` is explicitly specified. Subdirectory ignore files are not loaded; unreadable files or directories fail with Exit Code 2.
     - Enforces `--depth >= 1`, valid sort fields (`files`, `added`, `deleted`, `net`, `path`, `percent`), and supported formats (`table`, `json`, `csv`, `tsv`, `markdown`, `tree`).
   - `cmd/churn.go`: Initializes the `churn` / `hotspot` subcommand. Validates time filters (`--since`, `--until`), walk depth, history count (`-n`), and options (`--fast`, `--no-merges`, `--first-parent`, `--top`).
   - `cmd/tui.go`: Initializes the `tui` subcommand. Enforces active terminal detection via `isatty` before initializing the interactive terminal UI.

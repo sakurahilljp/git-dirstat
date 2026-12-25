@@ -1046,3 +1046,383 @@ func TestParseAndValidate_BlameDateFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveExcludePatterns(t *testing.T) {
+	if DefaultIgnoreFileName != ".git-dirstat-ignore" {
+		t.Fatalf("DefaultIgnoreFileName = %q, want %q", DefaultIgnoreFileName, ".git-dirstat-ignore")
+	}
+
+	assertInputError := func(t *testing.T, err error, wantSubstr string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected ExitCode 2 error containing %q, got nil", wantSubstr)
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError with code 2, got %v", err)
+		}
+		if !strings.Contains(err.Error(), wantSubstr) {
+			t.Errorf("error = %q, want substring %q", err.Error(), wantSubstr)
+		}
+	}
+
+	t.Run("missing default ignore file returns existing exclude unchanged", func(t *testing.T) {
+		repoRoot := t.TempDir()
+
+		cmd := NewRootCommand()
+		gotNil, err := resolveExcludePatterns(cmd, repoRoot, nil)
+		if err != nil {
+			t.Fatalf("unexpected error with nil exclude: %v", err)
+		}
+		if gotNil != nil {
+			t.Errorf("got %v, want nil", gotNil)
+		}
+
+		existing := []string{"*.tmp", "dist/**"}
+		got, err := resolveExcludePatterns(cmd, repoRoot, existing)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(got, existing) {
+			t.Errorf("got %v, want %v", got, existing)
+		}
+	})
+
+	t.Run("loads comments blank lines and whitespace and merges with existing", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		content := "\n# Leading comment\n   \t  vendor/**  \r\n\t*.log\t\n  # Indented comment\n\nbuild/**\n"
+		if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte(content), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+
+		existing := []string{"*.tmp"}
+		got, err := resolveExcludePatterns(NewRootCommand(), repoRoot, existing)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"*.tmp", "vendor/**", "*.log", "build/**"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("loads patterns when existing exclude is nil", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte("vendor/**\n*.gen.go\n"), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+
+		got, err := resolveExcludePatterns(NewRootCommand(), repoRoot, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"vendor/**", "*.gen.go"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("does not mutate caller backing slice when merging", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte("vendor/**\n*.log\n"), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+
+		backing := make([]string, 2, 10)
+		backing[0] = "*.tmp"
+		backing[1] = "*.bak"
+		fullView := backing[:4]
+		fullView[2] = "SENTINEL_2"
+		fullView[3] = "SENTINEL_3"
+
+		got, err := resolveExcludePatterns(NewRootCommand(), repoRoot, backing[:2])
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"*.tmp", "*.bak", "vendor/**", "*.log"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		wantBacking := []string{"*.tmp", "*.bak", "SENTINEL_2", "SENTINEL_3"}
+		if !reflect.DeepEqual(fullView, wantBacking) {
+			t.Errorf("caller backing slice mutated: got %v, want %v", fullView, wantBacking)
+		}
+	})
+
+	t.Run("empty and comments-only files return existing exclude unchanged", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+		}{
+			{name: "empty file", content: ""},
+			{name: "whitespace only", content: "   \n\t\r\n  "},
+			{name: "comments only", content: "# comment 1\n  # comment 2\n\n# comment 3\n"},
+		}
+		existing := []string{"*.tmp"}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repoRoot := t.TempDir()
+				if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte(tc.content), 0644); err != nil {
+					t.Fatalf("failed to write ignore file: %v", err)
+				}
+				got, err := resolveExcludePatterns(NewRootCommand(), repoRoot, existing)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !reflect.DeepEqual(got, existing) {
+					t.Errorf("got %v, want %v", got, existing)
+				}
+			})
+		}
+	})
+
+	t.Run("directory named .git-dirstat-ignore returns ExitCode 2", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		ignorePath := filepath.Join(repoRoot, DefaultIgnoreFileName)
+		if err := os.Mkdir(ignorePath, 0755); err != nil {
+			t.Fatalf("failed to mkdir ignore path: %v", err)
+		}
+
+		_, err := resolveExcludePatterns(NewRootCommand(), repoRoot, []string{"*.tmp"})
+		assertInputError(t, err, "failed to read default exclude file")
+		if !strings.Contains(err.Error(), ignorePath) {
+			t.Errorf("error = %q, expected path %q", err.Error(), ignorePath)
+		}
+	})
+
+	t.Run("unreadable .git-dirstat-ignore returns ExitCode 2", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("skipping permission test when running as root")
+		}
+		repoRoot := t.TempDir()
+		ignorePath := filepath.Join(repoRoot, DefaultIgnoreFileName)
+		if err := os.WriteFile(ignorePath, []byte("vendor/**\n"), 0000); err != nil {
+			t.Fatalf("failed to write unreadable ignore file: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(ignorePath, 0644) })
+
+		_, err := resolveExcludePatterns(NewRootCommand(), repoRoot, []string{"*.tmp"})
+		assertInputError(t, err, "failed to read default exclude file")
+		if !strings.Contains(err.Error(), ignorePath) {
+			t.Errorf("error = %q, expected path %q", err.Error(), ignorePath)
+		}
+	})
+
+	t.Run("dangling symlink .git-dirstat-ignore is silently skipped", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		linkPath := filepath.Join(repoRoot, DefaultIgnoreFileName)
+		if err := os.Symlink(filepath.Join(repoRoot, "does-not-exist"), linkPath); err != nil {
+			t.Fatalf("failed to create dangling symlink: %v", err)
+		}
+
+		existing := []string{"*.tmp"}
+		got, err := resolveExcludePatterns(NewRootCommand(), repoRoot, existing)
+		if err != nil {
+			t.Fatalf("expected dangling symlink to be silently skipped, got error: %v", err)
+		}
+		if !reflect.DeepEqual(got, existing) {
+			t.Errorf("got %v, want %v", got, existing)
+		}
+	})
+
+	t.Run("valid symlink .git-dirstat-ignore loads target patterns", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		targetDir := t.TempDir()
+		targetFile := filepath.Join(targetDir, "shared.ignore")
+		if err := os.WriteFile(targetFile, []byte("# shared\ngenerated/**\n*.pb.go\n"), 0644); err != nil {
+			t.Fatalf("failed to write symlink target: %v", err)
+		}
+		linkPath := filepath.Join(repoRoot, DefaultIgnoreFileName)
+		if err := os.Symlink(targetFile, linkPath); err != nil {
+			t.Fatalf("failed to create symlink: %v", err)
+		}
+
+		got, err := resolveExcludePatterns(NewRootCommand(), repoRoot, []string{"*.tmp"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"*.tmp", "generated/**", "*.pb.go"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("symlink to directory .git-dirstat-ignore returns ExitCode 2", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		targetDir := t.TempDir()
+		linkPath := filepath.Join(repoRoot, DefaultIgnoreFileName)
+		if err := os.Symlink(targetDir, linkPath); err != nil {
+			t.Fatalf("failed to create symlink to dir: %v", err)
+		}
+
+		_, err := resolveExcludePatterns(NewRootCommand(), repoRoot, nil)
+		assertInputError(t, err, "failed to read default exclude file")
+	})
+
+	t.Run("minimal command without exclude flags loads default ignore without panic", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte("vendor/**\n"), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+
+		minimal := &cobra.Command{Use: "minimal"}
+		if minimal.Flags().Lookup("exclude-from") != nil || minimal.Flags().Lookup("exclude-file") != nil {
+			t.Fatalf("minimal command should not define exclude-from or exclude-file flags")
+		}
+
+		got, err := resolveExcludePatterns(minimal, repoRoot, []string{"*.tmp"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"*.tmp", "vendor/**"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("explicit flags suppress auto-loading even for invalid default ignore", func(t *testing.T) {
+		explicitFlags := []string{"--exclude-from", "--exclude-file"}
+		ignoreStates := []struct {
+			name  string
+			setup func(t *testing.T, repoRoot string)
+		}{
+			{
+				name: "valid file",
+				setup: func(t *testing.T, repoRoot string) {
+					if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte("vendor/**\n"), 0644); err != nil {
+						t.Fatalf("failed to write ignore file: %v", err)
+					}
+				},
+			},
+			{
+				name: "directory",
+				setup: func(t *testing.T, repoRoot string) {
+					if err := os.Mkdir(filepath.Join(repoRoot, DefaultIgnoreFileName), 0755); err != nil {
+						t.Fatalf("failed to mkdir ignore path: %v", err)
+					}
+				},
+			},
+			{
+				name: "unreadable file",
+				setup: func(t *testing.T, repoRoot string) {
+					if os.Geteuid() == 0 {
+						t.Skip("skipping permission test when running as root")
+					}
+					p := filepath.Join(repoRoot, DefaultIgnoreFileName)
+					if err := os.WriteFile(p, []byte("vendor/**\n"), 0000); err != nil {
+						t.Fatalf("failed to write unreadable ignore file: %v", err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(p, 0644) })
+				},
+			},
+		}
+
+		for _, flagName := range explicitFlags {
+			for _, state := range ignoreStates {
+				t.Run(flagName+" with "+state.name, func(t *testing.T) {
+					repoRoot := t.TempDir()
+					state.setup(t, repoRoot)
+
+					cmd := NewRootCommand()
+					if err := cmd.ParseFlags([]string{flagName, "explicit.ignore"}); err != nil {
+						t.Fatalf("ParseFlags failed: %v", err)
+					}
+					existing := []string{"*.tmp", "docs/**"}
+					got, err := resolveExcludePatterns(cmd, repoRoot, existing)
+					if err != nil {
+						t.Fatalf("expected explicit %s to bypass default ignore file, got error: %v", flagName, err)
+					}
+					if !reflect.DeepEqual(got, existing) {
+						t.Errorf("got %v, want %v", got, existing)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("production command builders", func(t *testing.T) {
+		builders := []struct {
+			name string
+			new  func() *cobra.Command
+		}{
+			{name: "root", new: NewRootCommand},
+			{name: "tui", new: NewTUICommand},
+			{name: "churn", new: NewChurnCommand},
+		}
+
+		for _, b := range builders {
+			t.Run(b.name, func(t *testing.T) {
+				t.Run("auto-loads and merges with -e", func(t *testing.T) {
+					repoRoot := t.TempDir()
+					if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte("# comment\nvendor/**\n*.log\n"), 0644); err != nil {
+						t.Fatalf("failed to write ignore file: %v", err)
+					}
+
+					cmd := b.new()
+					if err := cmd.ParseFlags([]string{"-e", "*.tmp"}); err != nil {
+						t.Fatalf("ParseFlags failed: %v", err)
+					}
+					exclude, err := cmd.Flags().GetStringArray("exclude")
+					if err != nil {
+						t.Fatalf("GetStringArray(exclude) failed: %v", err)
+					}
+					got, err := resolveExcludePatterns(cmd, repoRoot, exclude)
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					want := []string{"*.tmp", "vendor/**", "*.log"}
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("got %v, want %v", got, want)
+					}
+				})
+
+				for _, flagName := range []string{"--exclude-from", "--exclude-file"} {
+					t.Run("explicit "+flagName+" suppresses default ignore", func(t *testing.T) {
+						repoRoot := t.TempDir()
+						if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte("vendor/**\n"), 0644); err != nil {
+							t.Fatalf("failed to write ignore file: %v", err)
+						}
+
+						cmd := b.new()
+						if err := cmd.ParseFlags([]string{flagName, "custom.ignore", "-e", "*.tmp"}); err != nil {
+							t.Fatalf("ParseFlags failed: %v", err)
+						}
+						exclude, err := cmd.Flags().GetStringArray("exclude")
+						if err != nil {
+							t.Fatalf("GetStringArray(exclude) failed: %v", err)
+						}
+						got, err := resolveExcludePatterns(cmd, repoRoot, exclude)
+						if err != nil {
+							t.Fatalf("unexpected error: %v", err)
+						}
+						want := []string{"*.tmp"}
+						if !reflect.DeepEqual(got, want) {
+							t.Errorf("got %v, want %v", got, want)
+						}
+					})
+				}
+
+				t.Run("directory default ignore returns ExitCode 2", func(t *testing.T) {
+					repoRoot := t.TempDir()
+					if err := os.Mkdir(filepath.Join(repoRoot, DefaultIgnoreFileName), 0755); err != nil {
+						t.Fatalf("failed to mkdir ignore path: %v", err)
+					}
+
+					_, err := resolveExcludePatterns(b.new(), repoRoot, nil)
+					assertInputError(t, err, "failed to read default exclude file")
+				})
+
+				t.Run("empty repoRoot returns exclude unchanged", func(t *testing.T) {
+					existing := []string{"*.tmp"}
+					got, err := resolveExcludePatterns(b.new(), "", existing)
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					if !reflect.DeepEqual(got, existing) {
+						t.Errorf("got %v, want %v", got, existing)
+					}
+				})
+			})
+		}
+	})
+}

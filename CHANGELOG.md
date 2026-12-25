@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Automatically load `.git-dirstat-ignore` from the repository root directory across `git-dirstat` (including `--tree` and `-i`), `tui`, and `churn` when neither `--exclude-from` nor `--exclude-file` is explicitly specified (`cmd/args.go`, `cmd/root.go`, `cmd/tui.go`, `cmd/churn.go`).
+  - Only the repository root `.git-dirstat-ignore` is loaded; files in subdirectories are ignored.
+  - Explicit `--exclude-from` / `--exclude-file` takes precedence over `.git-dirstat-ignore` (when specified, `.git-dirstat-ignore` is not loaded).
+  - Reuses the existing pattern file format (`filter.LoadPatternsFromFile`), merges patterns with `-e` / `--exclude`, silently ignores missing files (including dangling symlinks), and returns Exit Code `2` if the file is unreadable or is a directory.
+
 ## [0.9.0] - 2026-12-25
 
 ### Added

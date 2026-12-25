@@ -108,6 +108,11 @@ func NewRootCommand() *cobra.Command {
 				return err
 			}
 
+			cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
+			if err != nil {
+				return err
+			}
+
 			// 2. Resolve commits
 			resolved, err := gitutil.ResolveCommits(repoCtx.Repo, cfg.CommitOpts)
 			if err != nil {

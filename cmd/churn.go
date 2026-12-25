@@ -67,6 +67,11 @@ Examples:
 				return err
 			}
 
+			cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
+			if err != nil {
+				return err
+			}
+
 			sinceStr := ""
 			if cfg.Since != nil {
 				sinceStr = cfg.Since.Format("2006-01-02")

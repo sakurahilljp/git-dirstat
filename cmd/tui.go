@@ -75,6 +75,11 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
+	if err != nil {
+		return err
+	}
+
 	resolved, err := gitutil.ResolveCommits(repoCtx.Repo, cfg.CommitOpts)
 	if err != nil {
 		return err

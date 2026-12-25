@@ -19,7 +19,7 @@ Built entirely on pure Go ([go-git](https://github.com/go-git/go-git)), `git-dir
 - **Flexible Scoping & Aggregation**:
   - Hierarchical directory depth control (`--depth` / `-d`).
   - Scoped subdirectories (`--target` / `-t` or `-- <target-path>`).
-  - File/directory exclusions using standard glob patterns (`--exclude` / `-e`) or external pattern files (`--exclude-from` / `--exclude-file`).
+  - File/directory exclusions using standard glob patterns (`--exclude` / `-e`), external pattern files (`--exclude-from` / `--exclude-file`), or an automatic `.git-dirstat-ignore` file at the repository root.
   - Direct root file grouping (`(root files)` / `<target>/ (root files)`).
 - **Multiple Output Formats**:
   - **Table**: Formatted ANSI-colored CLI table with thousand separators and automatic TTY detection.
@@ -161,6 +161,8 @@ Exclude test files, generated documentation, or vendor folders using glob patter
 git-dirstat -e "**/*_test.go" -e "docs/**" -e "vendor/**"
 
 # Via pattern file (one pattern per line, ignores blank lines and '#' comments)
+# If .git-dirstat-ignore exists at the repository root, it is loaded automatically
+# unless --exclude-from / --exclude-file is explicitly specified.
 git-dirstat --exclude-from .dirstatignore
 
 # Both can be combined
@@ -284,7 +286,7 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
 | `--stat` | | `false` | Display both percentage and inline bar graph columns. |
 | `--workers` | `-W` | `1` | Number of concurrent workers for diff patch calculation (`1` = serial, `0` = auto-scale to CPU cores; must be $\ge 0$). |
 | `--exclude` | `-e` | `[]` | Exclude paths matching glob patterns (`doublestar` syntax). Repeatable. |
-| `--exclude-from` | | `[]` | Exclude paths matching patterns from file(s). Alias: `--exclude-file`. Repeatable. |
+| `--exclude-from` | | `[]` | Exclude paths matching patterns from file(s). Alias: `--exclude-file`. Repeatable. Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | Suppress ANSI color codes in table output. |
 | `--version` | `-v` | | Print version information and exit. |
 | `--help` | `-h` | | Print help and usage information. |
@@ -303,7 +305,7 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
   - The `--reverse` (`-r`) flag reverses the overall sorted order.
 - **Binary Files**: Modified binary files (e.g. images, PDFs, archives, compiled binaries) are counted as `+1` in `Files`, with `Added: 0`, `Deleted: 0`, and `Net: 0`.
 - **Renames & Moves**: Rename detection is intentionally not performed. Moved files are aggregated as deletions at the source path and additions at the destination path.
-- **Exclude Pattern Files**: When passing `--exclude-from` (or `--exclude-file`), patterns are loaded line by line from the designated files. Empty lines and lines starting with `#` are ignored as comments. Leading/trailing whitespace is trimmed. Patterns from multiple files and command-line `-e / --exclude` flags are merged together.
+- **Exclude Pattern Files**: When `.git-dirstat-ignore` exists at the repository root (top directory only; files in subdirectories are not loaded), its patterns are loaded automatically across `git-dirstat`, `tui`, and `churn`. If `--exclude-from` (or `--exclude-file`) is explicitly specified, `.git-dirstat-ignore` is ignored and only the explicitly specified file(s) are loaded. In pattern files, empty lines and lines starting with `#` are ignored as comments, and leading/trailing whitespace is trimmed. Patterns from pattern files and command-line `-e / --exclude` flags are merged together.
 - **Untracked Files**: When analyzing uncommitted changes in the working tree, untracked files are excluded. Only tracked files with staged or unstaged modifications are included.
 - **Zero-Diff Behavior**: When no changes exist:
   - **Table**: Prints table headers and a `TOTAL` row with all zeroes.
@@ -388,7 +390,7 @@ All error messages are written to standard error (`stderr`).
 | :---: | :--- | :--- |
 | `0` | **Success** | Operation completed successfully (including zero diffs found). |
 | `1` | **Git / Runtime Error** | `.git` repository not found, empty repository without commits, unresolvable commit/branch/tag ref, invalid commit hash, or no common ancestor found in three-dot range (`...`). |
-| `2` | **User Input Error** | Unrecognized flags, `--depth < 1`, `--workers < 0`, invalid `--sort` or `--format` values, conflicting `-t` and `-- <target-path>`, malformed range syntax, combining range notation with extra commit arguments, or unreadable exclude pattern file specified via `--exclude-from` / `--exclude-file`. |
+| `2` | **User Input Error** | Unrecognized flags, `--depth < 1`, `--workers < 0`, invalid `--sort` or `--format` values, conflicting `-t` and `-- <target-path>`, malformed range syntax, combining range notation with extra commit arguments, or unreadable exclude pattern file (via `--exclude-from` / `--exclude-file` or `.git-dirstat-ignore` at the repository root). |
 
 ---
 

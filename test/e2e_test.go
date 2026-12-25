@@ -414,3 +414,275 @@ func TestE2E_Comprehensive(t *testing.T) {
 		}
 	})
 }
+
+func TestE2E_AutoLoadIgnoreFile(t *testing.T) {
+	dir, repo := setupTestRepo(t)
+	defer os.RemoveAll(dir)
+
+	c1 := commitFile(t, repo, dir, "README.md", "# Base\n", "base commit")
+	commitFile(t, repo, dir, "src/app/main.go", "package app\nfunc main() {}\n", "add app")
+	commitFile(t, repo, dir, "src/gen/generated.go", "package gen\nvar x = 1\n", "add gen")
+	commitFile(t, repo, dir, "src/sub/keep.go", "package sub\nfunc keep() {}\n", "add sub keep")
+	commitFile(t, repo, dir, "src/sub/skip.tmp", "temp line 1\n", "add sub tmp")
+	commitFile(t, repo, dir, "vendor/lib/lib.go", "package lib\nfunc lib() {}\n", "add vendor lib")
+	c2 := commitFile(t, repo, dir, "docs/guide/page.md", "# Guide\nline 2\n", "add docs guide")
+
+	rangeArg := c1.String()[:7] + ".." + c2.String()[:7]
+	subDir := filepath.Join(dir, "src", "sub")
+
+	writeTempFile := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatalf("failed to write %s: %v", path, err)
+		}
+		t.Cleanup(func() { _ = os.Remove(path) })
+	}
+
+	writeExternalIgnore := func(t *testing.T, content string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "explicit.ignore")
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatalf("failed to write explicit ignore file: %v", err)
+		}
+		return p
+	}
+
+	parseReportPaths := func(t *testing.T, out string) map[string]int {
+		t.Helper()
+		var rep model.Report
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("failed to parse json: %v\nOutput: %s", err, out)
+		}
+		paths := make(map[string]int, len(rep.Entries))
+		for _, e := range rep.Entries {
+			paths[e.Path] = e.Files
+		}
+		return paths
+	}
+
+	t.Run("default working tree JSON auto-loads repo-root ignore", func(t *testing.T) {
+		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "# Auto ignore\n  vendor/**  \n\nsrc/gen/**\n")
+
+		files := []string{"src/app/main.go", "src/gen/generated.go", "vendor/lib/lib.go"}
+		origContents := make(map[string][]byte, len(files))
+		for _, rel := range files {
+			full := filepath.Join(dir, rel)
+			data, err := os.ReadFile(full)
+			if err != nil {
+				t.Fatalf("failed to read %s: %v", rel, err)
+			}
+			origContents[rel] = data
+		}
+		t.Cleanup(func() {
+			for _, rel := range files {
+				if err := os.WriteFile(filepath.Join(dir, rel), origContents[rel], 0644); err != nil {
+					t.Errorf("failed to restore %s: %v", rel, err)
+				}
+			}
+		})
+		for _, rel := range files {
+			updated := append(append([]byte(nil), origContents[rel]...), []byte("// edit\n")...)
+			if err := os.WriteFile(filepath.Join(dir, rel), updated, 0644); err != nil {
+				t.Fatalf("failed to modify %s: %v", rel, err)
+			}
+		}
+
+		out, err := runCmdInDir(dir, "-d", "2", "-f", "json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		paths := parseReportPaths(t, out)
+		if paths["src/app/"] != 1 {
+			t.Errorf("expected src/app/ with 1 file, got entries: %v", paths)
+		}
+		if _, ok := paths["src/gen/"]; ok {
+			t.Errorf("expected src/gen/ to be excluded, got entries: %v", paths)
+		}
+		if _, ok := paths["vendor/lib/"]; ok {
+			t.Errorf("expected vendor/lib/ to be excluded, got entries: %v", paths)
+		}
+	})
+
+	t.Run("table format auto-loads repo-root ignore", func(t *testing.T) {
+		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "# ignore vendor and gen\nvendor/**\nsrc/gen/**\n")
+
+		out, err := runCmdInDir(dir, rangeArg, "-d", "2", "--no-color")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out, "src/app/") || !strings.Contains(out, "docs/guide/") {
+			t.Errorf("expected src/app/ and docs/guide/ in table output:\n%s", out)
+		}
+		if strings.Contains(out, "vendor/lib/") || strings.Contains(out, "src/gen/") {
+			t.Errorf("expected vendor/lib/ and src/gen/ to be excluded from table output:\n%s", out)
+		}
+	})
+
+	t.Run("tree mode auto-loads repo-root ignore", func(t *testing.T) {
+		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "vendor/**\nsrc/gen/**\n")
+
+		for _, flags := range [][]string{{"--tree"}, {"-f", "tree"}} {
+			args := append([]string{rangeArg, "-d", "2", "--no-color"}, flags...)
+			out, err := runCmdInDir(dir, args...)
+			if err != nil {
+				t.Fatalf("flags %v: unexpected error: %v", flags, err)
+			}
+			if !strings.Contains(out, "app/") || !strings.Contains(out, "guide/") {
+				t.Errorf("flags %v: expected app/ and guide/ in tree output:\n%s", flags, out)
+			}
+			if strings.Contains(out, "vendor/") || strings.Contains(out, "gen/") {
+				t.Errorf("flags %v: expected vendor/ and gen/ to be excluded from tree output:\n%s", flags, out)
+			}
+		}
+	})
+
+	t.Run("subdirectory run applies repo-root ignore only", func(t *testing.T) {
+		t.Run("root ignore applied from subdirectory", func(t *testing.T) {
+			writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "vendor/**\nsrc/gen/**\n")
+
+			out, err := runCmdInDir(subDir, rangeArg, "-t", "../..", "-d", "2", "-f", "json")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			paths := parseReportPaths(t, out)
+			if _, ok := paths["vendor/lib/"]; ok {
+				t.Errorf("expected vendor/lib/ to be excluded by root ignore, got: %v", paths)
+			}
+			if _, ok := paths["src/gen/"]; ok {
+				t.Errorf("expected src/gen/ to be excluded by root ignore, got: %v", paths)
+			}
+			if paths["src/app/"] != 1 || paths["src/sub/"] != 2 {
+				t.Errorf("expected src/app/ (1) and src/sub/ (2), got: %v", paths)
+			}
+		})
+
+		t.Run("subdirectory ignore file alone is not loaded", func(t *testing.T) {
+			writeTempFile(t, filepath.Join(subDir, cmd.DefaultIgnoreFileName), "src/app/**\n*.tmp\nkeep.go\n")
+
+			out, err := runCmdInDir(subDir, rangeArg, "-t", "../..", "-d", "2", "-f", "json")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			paths := parseReportPaths(t, out)
+			if paths["src/app/"] != 1 || paths["src/sub/"] != 2 || paths["vendor/lib/"] != 1 {
+				t.Errorf("expected subdirectory ignore file to be ignored, got: %v", paths)
+			}
+		})
+
+		t.Run("when both root and subdirectory ignore files exist only root is loaded", func(t *testing.T) {
+			writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "vendor/**\n")
+			writeTempFile(t, filepath.Join(subDir, cmd.DefaultIgnoreFileName), "src/app/**\n*.tmp\nsrc/sub/**\n")
+
+			out, err := runCmdInDir(subDir, rangeArg, "-t", "../..", "-d", "2", "-f", "json")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			paths := parseReportPaths(t, out)
+			if _, ok := paths["vendor/lib/"]; ok {
+				t.Errorf("expected vendor/lib/ to be excluded by root ignore, got: %v", paths)
+			}
+			if paths["src/app/"] != 1 || paths["src/sub/"] != 2 {
+				t.Errorf("expected subdirectory ignore to be ignored and src/app/ (1), src/sub/ (2) kept, got: %v", paths)
+			}
+		})
+	})
+
+	t.Run("explicit --exclude-from and --exclude-file suppress repo-root ignore", func(t *testing.T) {
+		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "vendor/**\n")
+		explicitFile := writeExternalIgnore(t, "docs/**\n")
+
+		for _, flagName := range []string{"--exclude-from", "--exclude-file"} {
+			t.Run(flagName, func(t *testing.T) {
+				out, err := runCmdInDir(dir, rangeArg, flagName, explicitFile, "-d", "2", "-f", "json")
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				paths := parseReportPaths(t, out)
+				if paths["vendor/lib/"] != 1 {
+					t.Errorf("expected vendor/lib/ NOT to be excluded when %s is set, got: %v", flagName, paths)
+				}
+				if _, ok := paths["docs/guide/"]; ok {
+					t.Errorf("expected docs/guide/ to be excluded by %s, got: %v", flagName, paths)
+				}
+			})
+		}
+	})
+
+	t.Run("combines -e with auto-loaded repo-root ignore", func(t *testing.T) {
+		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "vendor/**\n")
+
+		out, err := runCmdInDir(dir, rangeArg, "-e", "docs/**", "-d", "2", "-f", "json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		paths := parseReportPaths(t, out)
+		if _, ok := paths["vendor/lib/"]; ok {
+			t.Errorf("expected vendor/lib/ to be excluded by root ignore, got: %v", paths)
+		}
+		if _, ok := paths["docs/guide/"]; ok {
+			t.Errorf("expected docs/guide/ to be excluded by -e, got: %v", paths)
+		}
+		if paths["src/app/"] != 1 || paths["src/gen/"] != 1 || paths["src/sub/"] != 2 {
+			t.Errorf("expected remaining src entries intact, got: %v", paths)
+		}
+	})
+
+	t.Run("directory repo-root ignore fails with exit code 2 unless overridden", func(t *testing.T) {
+		ignorePath := filepath.Join(dir, cmd.DefaultIgnoreFileName)
+		if err := os.Mkdir(ignorePath, 0755); err != nil {
+			t.Fatalf("failed to mkdir %s: %v", ignorePath, err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(ignorePath) })
+
+		_, err := runCmdInDir(dir, rangeArg, "-d", "2", "-f", "json")
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected exit code 2 error for directory ignore file, got %v", err)
+		}
+
+		explicitFile := writeExternalIgnore(t, "docs/**\n")
+		for _, flagName := range []string{"--exclude-from", "--exclude-file"} {
+			out, err := runCmdInDir(dir, rangeArg, flagName, explicitFile, "-d", "2", "-f", "json")
+			if err != nil {
+				t.Fatalf("expected %s to override directory ignore file, got error: %v", flagName, err)
+			}
+			paths := parseReportPaths(t, out)
+			if paths["vendor/lib/"] != 1 {
+				t.Errorf("%s: expected vendor/lib/ to be included, got: %v", flagName, paths)
+			}
+			if _, ok := paths["docs/guide/"]; ok {
+				t.Errorf("%s: expected docs/guide/ to be excluded, got: %v", flagName, paths)
+			}
+		}
+	})
+
+	t.Run("unreadable repo-root ignore fails with exit code 2 unless overridden", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("skipping permission test when running as root")
+		}
+		ignorePath := filepath.Join(dir, cmd.DefaultIgnoreFileName)
+		if err := os.WriteFile(ignorePath, []byte("vendor/**\n"), 0000); err != nil {
+			t.Fatalf("failed to write unreadable ignore file: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(ignorePath, 0644)
+			_ = os.Remove(ignorePath)
+		})
+
+		_, err := runCmdInDir(dir, rangeArg, "-d", "2", "-f", "json")
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected exit code 2 error for unreadable ignore file, got %v", err)
+		}
+
+		explicitFile := writeExternalIgnore(t, "docs/**\n")
+		out, err := runCmdInDir(dir, rangeArg, "--exclude-from", explicitFile, "-d", "2", "-f", "json")
+		if err != nil {
+			t.Fatalf("expected --exclude-from to override unreadable ignore file, got error: %v", err)
+		}
+		paths := parseReportPaths(t, out)
+		if _, ok := paths["docs/guide/"]; ok {
+			t.Errorf("expected docs/guide/ to be excluded, got: %v", paths)
+		}
+	})
+}

@@ -1,12 +1,46 @@
 package cmd
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/filter"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 	"github.com/spf13/cobra"
 )
+
+// DefaultIgnoreFileName is the default exclude pattern file automatically loaded
+// from the repository root when --exclude-from / --exclude-file is not explicitly specified.
+const DefaultIgnoreFileName = ".git-dirstat-ignore"
+
+// resolveExcludePatterns appends patterns from <repoRoot>/.git-dirstat-ignore when
+// neither --exclude-from nor --exclude-file was explicitly specified on cmd.
+// Missing default files (including dangling symlinks) are silently ignored; unreadable
+// files or directories return an Exit Code 2 input error.
+func resolveExcludePatterns(cmd *cobra.Command, repoRoot string, exclude []string) ([]string, error) {
+	if repoRoot == "" || cmd.Flags().Changed("exclude-from") || cmd.Flags().Changed("exclude-file") {
+		return exclude, nil
+	}
+
+	ignorePath := filepath.Join(repoRoot, DefaultIgnoreFileName)
+	patterns, err := filter.LoadPatternsFromFile(ignorePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return exclude, nil
+		}
+		return nil, model.NewInputError("failed to read default exclude file %q: %w", ignorePath, err)
+	}
+
+	if len(patterns) == 0 {
+		return exclude, nil
+	}
+	merged := make([]string, 0, len(exclude)+len(patterns))
+	merged = append(merged, exclude...)
+	merged = append(merged, patterns...)
+	return merged, nil
+}
 
 // ParseAndValidate parses positional arguments and flags from a Cobra command.
 // The --depth and --sort flags are required on cmd, while --format and --workers
