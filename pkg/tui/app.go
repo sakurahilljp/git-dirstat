@@ -1822,9 +1822,9 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case " ":
 		return m, m.toggleCommitDetail()
 	case "b":
-		return m, m.toggleBlame()
-	case "B":
 		return m, m.toggleBlameDate()
+	case "B":
+		return m, m.toggleBlame()
 	case "l":
 		return m, m.toggleLogOneline()
 	case "L":
@@ -1922,10 +1922,10 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.opts.ShowGraph = !m.opts.ShowGraph
 
 	case "b":
-		return m, m.toggleBlame()
+		return m, m.toggleBlameDate()
 
 	case "B":
-		return m, m.toggleBlameDate()
+		return m, m.toggleBlame()
 
 	case "l":
 		return m, m.toggleLogOneline()
@@ -2406,26 +2406,26 @@ func (m *AppModel) renderFooter() string {
 		case logEnabled && m.logMode == logModeOneline:
 			logKeys := "[↑/↓/j/k] Line  [Space] Commit  [l] Log  [L] Detail"
 			if blameSwitchable {
-				logKeys += "  [b] Blame"
+				logKeys += "  [b/B] Blame"
 			}
 			bar = fmt.Sprintf(" Focus: %s  |  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys)
 		case logEnabled && m.logMode == logModeDetail:
 			logKeys := "[↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [l] Log  [L] Detail"
 			if blameSwitchable {
-				logKeys += "  [b] Blame"
+				logKeys += "  [b/B] Blame"
 			}
 			bar = fmt.Sprintf(" Focus: %s  |  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys)
 		case blameEnabled && m.showBlame:
 			if logEnabled {
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame  [B] Blame+Date  [l/L] Log  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
 			} else {
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame  [B] Blame+Date  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame+Date  [B] Blame  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
 			}
 		case blameEnabled:
 			if logEnabled {
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame  [B] Blame+Date  [l/L] Log  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
 			} else {
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame  [B] Blame+Date  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
 			}
 		case logEnabled:
 			bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
@@ -2436,7 +2436,7 @@ func (m *AppModel) renderFooter() string {
 		sortText := fmt.Sprintf("Sort: %s", m.opts.SortField)
 		parts := []string{"[↑/↓/j/k] Move", "[Space/Enter] Toggle", "[Tab] Focus"}
 		if blameEnabled {
-			parts = append(parts, "[b] Blame")
+			parts = append(parts, "[b/B] Blame")
 		}
 		if logEnabled {
 			parts = append(parts, "[l/L] Log")
@@ -2479,8 +2479,8 @@ Focus & Detail Navigation (Diff / Blame / Log Pane):
   Esc           Return focus to Tree pane
 
 Display & Options:
-  b             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)
-  B             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)
+  b             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)
+  B             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)
   l             Toggle one-line commit log (Normal / Blame / Detail ⇄ Log)
   L             Toggle detailed commit log (Normal / Blame / Log ⇄ Detail)
   s             Cycle sort field (added, deleted, net, percent, files, path)

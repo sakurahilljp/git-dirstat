@@ -1161,14 +1161,14 @@ func TestAppModel_BlameToggleInTreeAndDiffFocus(t *testing.T) {
 	// Move detailCursor off 0 first so we verify 'b' resets it.
 	app.detailCursor = 2
 
-	// Toggle blame ON in Tree focus -> switches to Details / Blame [loading...].
+	// Toggle blame+date ON in Tree focus -> switches to Details / Blame [loading...].
 	_, blameCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	if blameCmd == nil {
 		t.Fatalf("expected non-nil blame cmd when toggling 'b' on in Tree focus")
 	}
-	if !app.showBlame || !app.blameLoading || app.blameLoadingPath != "pkg/tree.go" || app.detailCursor != 0 {
-		t.Fatalf("unexpected state after 'b' on: showBlame=%v loading=%v path=%q cursor=%d",
-			app.showBlame, app.blameLoading, app.blameLoadingPath, app.detailCursor)
+	if !app.showBlame || !app.opts.ShowBlameDate || !app.blameLoading || app.blameLoadingPath != "pkg/tree.go" || app.detailCursor != 0 {
+		t.Fatalf("unexpected state after 'b' on: showBlame=%v showDate=%v loading=%v path=%q cursor=%d",
+			app.showBlame, app.opts.ShowBlameDate, app.blameLoading, app.blameLoadingPath, app.detailCursor)
 	}
 	if view := app.View(); !strings.Contains(view, "Details / Blame [loading...]") || !strings.Contains(view, "Loading blame...") {
 		t.Errorf("expected blame loading header/body, got:\n%s", view)
@@ -1180,44 +1180,44 @@ func TestAppModel_BlameToggleInTreeAndDiffFocus(t *testing.T) {
 		t.Fatalf("expected 1 BlameLoader call, got %d", blameCalls)
 	}
 	view := app.View()
-	for _, want := range []string{"Details / Blame", "abc1234", "Alice", " 1 │ line one", blameLocalLabel, " 2 │ line two local"} {
+	for _, want := range []string{"Details / Blame [Date]", "abc1234", "Alice", " 1 │ line one", blameLocalLabel, " 2 │ line two local"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("expected %q in full-file blame view, got:\n%s", want, view)
 		}
 	}
 
-	// Toggle blame OFF in Tree focus -> returns to Details / Diff and resets detailCursor.
+	// Toggle blame+date OFF in Tree focus -> returns to Details / Diff and resets detailCursor.
 	app.detailCursor = 1
 	_, offCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	if offCmd != nil {
 		t.Errorf("expected nil cmd when toggling 'b' off")
 	}
-	if app.showBlame || app.detailCursor != 0 {
-		t.Errorf("expected showBlame=false and cursor=0 after toggle off, got showBlame=%v cursor=%d", app.showBlame, app.detailCursor)
+	if app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 {
+		t.Errorf("expected showBlame=false, showDate=false, and cursor=0 after toggle off, got showBlame=%v showDate=%v cursor=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
 	}
 	if v := app.View(); !strings.Contains(v, "Details / Diff") || strings.Contains(v, "line two local") {
 		t.Errorf("expected diff view restored after toggle off, got:\n%s", v)
 	}
 
-	// Switch to Diff focus and toggle blame ON -> cache hit (no reload) and resets cursor.
+	// Switch to Diff focus and toggle blame+date ON -> cache hit (no reload) and resets cursor.
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 	app.detailCursor = 2
 	_, cachedCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	if cachedCmd != nil {
 		t.Errorf("expected nil cmd on cached blame toggle ON in Diff focus")
 	}
-	if blameCalls != 1 || app.detailCursor != 0 {
-		t.Errorf("expected cache hit and cursor=0, got calls=%d cursor=%d", blameCalls, app.detailCursor)
+	if blameCalls != 1 || !app.showBlame || !app.opts.ShowBlameDate || app.detailCursor != 0 {
+		t.Errorf("expected cache hit, Blame+Date ON, and cursor=0, got calls=%d showBlame=%v showDate=%v cursor=%d", blameCalls, app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
 	}
-	if v := app.View(); !strings.Contains(v, "Details / Blame") || !strings.Contains(v, "line one") {
-		t.Errorf("expected full-file blame view in Diff focus, got:\n%s", v)
+	if v := app.View(); !strings.Contains(v, "Details / Blame [Date]") || !strings.Contains(v, "line one") {
+		t.Errorf("expected full-file blame+date view in Diff focus, got:\n%s", v)
 	}
 
-	// Toggle blame OFF in Diff focus.
+	// Toggle blame+date OFF in Diff focus.
 	app.detailCursor = 1
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
-	if app.showBlame || app.detailCursor != 0 {
-		t.Errorf("expected showBlame=false cursor=0 in Diff focus, got %v %d", app.showBlame, app.detailCursor)
+	if app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 {
+		t.Errorf("expected showBlame=false showDate=false cursor=0 in Diff focus, got %v %v %d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
 	}
 }
 
@@ -1248,10 +1248,10 @@ func TestAppModel_BlameDateToggleAndOptions(t *testing.T) {
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyDown}) // move cursor to line 1 in Diff
 
-	// Diff + 'B' -> jumps straight into Blame+Date, loads blame, resets cursor to 0.
-	_, cmdB := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
+	// Diff + 'b' -> jumps straight into Blame+Date, loads blame, resets cursor to 0.
+	_, cmdB := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	if cmdB == nil || !app.showBlame || !app.opts.ShowBlameDate || app.detailCursor != 0 {
-		t.Fatalf("Diff + 'B' failed: cmd=%v showBlame=%v showDate=%v cursor=%d", cmdB, app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
+		t.Fatalf("Diff + 'b' failed: cmd=%v showBlame=%v showDate=%v cursor=%d", cmdB, app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
 	}
 	_, _ = app.Update(cmdB())
 	if blameCalls != 1 {
@@ -1261,47 +1261,47 @@ func TestAppModel_BlameDateToggleAndOptions(t *testing.T) {
 		t.Errorf("expected [Date] and 2025-06-15 in view, got:\n%s", v)
 	}
 
-	// Move cursor to line 1 in Blame+Date, then 'b' -> Blame (no date), keeping cursor & cache hit.
+	// Move cursor to line 1 in Blame+Date, then 'B' -> Blame (no date), keeping cursor & cache hit.
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyDown})
-	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 	if !app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 1 || blameCalls != 1 {
-		t.Fatalf("Blame+Date + 'b' failed: showBlame=%v showDate=%v cursor=%d calls=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, blameCalls)
+		t.Fatalf("Blame+Date + 'B' failed: showBlame=%v showDate=%v cursor=%d calls=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, blameCalls)
 	}
 	if v := app.View(); strings.Contains(v, "[Date]") || strings.Contains(v, "2025-06-15") {
 		t.Errorf("expected date hidden after Blame+Date -> Blame, got:\n%s", v)
 	}
 
-	// Blame + 'B' -> Blame+Date, keeping cursor & cache hit.
-	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
+	// Blame + 'b' -> Blame+Date, keeping cursor & cache hit.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	if !app.showBlame || !app.opts.ShowBlameDate || app.detailCursor != 1 || blameCalls != 1 {
-		t.Fatalf("Blame + 'B' failed: showBlame=%v showDate=%v cursor=%d calls=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, blameCalls)
+		t.Fatalf("Blame + 'b' failed: showBlame=%v showDate=%v cursor=%d calls=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, blameCalls)
 	}
 	if !strings.Contains(app.View(), "2025-06-15") {
 		t.Errorf("expected date restored on Blame -> Blame+Date")
 	}
 
-	// Blame+Date + 'B' -> Diff, resetting cursor to 0.
-	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
+	// Blame+Date + 'b' -> Diff, resetting cursor to 0.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	if app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 || blameCalls != 1 {
-		t.Fatalf("Blame+Date + 'B' failed: showBlame=%v showDate=%v cursor=%d calls=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, blameCalls)
+		t.Fatalf("Blame+Date + 'b' failed: showBlame=%v showDate=%v cursor=%d calls=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, blameCalls)
 	}
 	if !strings.Contains(app.View(), "Details / Diff") {
 		t.Errorf("expected return to Details / Diff")
 	}
 
-	// Diff + 'b' -> Blame (no date), cache hit, cursor 0.
-	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	// Diff + 'B' -> Blame (no date), cache hit, cursor 0.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 	if !app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 || blameCalls != 1 {
-		t.Fatalf("Diff + 'b' failed: showBlame=%v showDate=%v cursor=%d calls=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, blameCalls)
+		t.Fatalf("Diff + 'B' failed: showBlame=%v showDate=%v cursor=%d calls=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, blameCalls)
 	}
 
-	// Blame + 'b' -> Diff.
-	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	// Blame + 'B' -> Diff.
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 	if app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 {
-		t.Fatalf("Blame + 'b' failed: showBlame=%v showDate=%v cursor=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
+		t.Fatalf("Blame + 'B' failed: showBlame=%v showDate=%v cursor=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
 	}
 
-	// Initial Options.ShowBlameDate=true (--blame-date) starts directly in Blame+Date mode.
+	// Initial Options.ShowBlameDate=true starts directly in Blame+Date mode.
 	appInitDate := NewAppModel(createTestTreeReport(), Options{
 		NoColor:       true,
 		ShowBlameDate: true,
@@ -1318,12 +1318,12 @@ func TestAppModel_BlameDateToggleAndOptions(t *testing.T) {
 		},
 	})
 	if !appInitDate.showBlame || !appInitDate.opts.ShowBlameDate {
-		t.Fatalf("expected --blame-date to start in Blame+Date mode, got showBlame=%v showDate=%v", appInitDate.showBlame, appInitDate.opts.ShowBlameDate)
+		t.Fatalf("expected Options.ShowBlameDate=true to start in Blame+Date mode, got showBlame=%v showDate=%v", appInitDate.showBlame, appInitDate.opts.ShowBlameDate)
 	}
 	_, _ = appInitDate.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
 	cmd := moveToFilePath(t, appInitDate, "pkg/tree.go")
 	if cmd == nil {
-		t.Fatalf("expected diff+blame batch cmd on file select in --blame-date mode")
+		t.Fatalf("expected diff+blame batch cmd on file select when Options.ShowBlameDate=true")
 	}
 	msg := cmd()
 	if batch, ok := msg.(tea.BatchMsg); ok {
@@ -1500,15 +1500,25 @@ func TestAppModel_StaleBlameResponseAndToggleOffInvalidation(t *testing.T) {
 
 	// Toggling 'b' OFF while showCommitDetail=true keeps blameLoading active for commit detail lookup.
 	app.showBlame = true
+	app.opts.ShowBlameDate = true
 	app.showCommitDetail = true
 	delete(app.blameCache, "README.md")
 	app.blameLoading = true
 	app.blameLoadingPath = "README.md"
 	keepSeq := app.blameLoadSeq
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
-	if app.showBlame || !app.blameLoading || app.blameLoadSeq != keepSeq {
-		t.Errorf("expected 'b' off while showCommitDetail=true to preserve in-flight blame load: show=%v loading=%v seq=%d (want %d)",
-			app.showBlame, app.blameLoading, app.blameLoadSeq, keepSeq)
+	if app.showBlame || app.opts.ShowBlameDate || !app.blameLoading || app.blameLoadSeq != keepSeq {
+		t.Errorf("expected 'b' off while showCommitDetail=true to preserve in-flight blame load: show=%v showDate=%v loading=%v seq=%d (want %d)",
+			app.showBlame, app.opts.ShowBlameDate, app.blameLoading, app.blameLoadSeq, keepSeq)
+	}
+
+	// Toggling 'B' OFF from compact Blame while showCommitDetail=true likewise keeps blameLoading active.
+	app.showBlame = true
+	app.opts.ShowBlameDate = false
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
+	if app.showBlame || app.opts.ShowBlameDate || !app.blameLoading || app.blameLoadSeq != keepSeq {
+		t.Errorf("expected 'B' off while showCommitDetail=true to preserve in-flight blame load: show=%v showDate=%v loading=%v seq=%d (want %d)",
+			app.showBlame, app.opts.ShowBlameDate, app.blameLoading, app.blameLoadSeq, keepSeq)
 	}
 
 	// Selecting a directory invalidates blameLoadSeq and closes commit detail panel.
@@ -1718,12 +1728,19 @@ func TestAppModel_BlameFullFileSourceLinesAndDynamicLineNumbers(t *testing.T) {
 		_, _ = app.Update(tea.WindowSizeMsg{Width: 150, Height: 25})
 		dCmd := moveToFilePath(t, app, "pkg/tree.go")
 		_, _ = app.Update(dCmd())
-		_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+		_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 		_, _ = app.Update(bCmd())
 
 		v := app.View()
 		if !strings.Contains(v, "Details / Blame [deleted]") || !strings.Contains(v, "former content") {
 			t.Errorf("expected [deleted] badge and fallback source line, got:\n%s", v)
+		}
+
+		// Pressing 'b' switches to Blame+Date retaining [deleted].
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+		vDate := app.View()
+		if !strings.Contains(vDate, "Details / Blame [Date] [deleted]") || !strings.Contains(vDate, "former content") {
+			t.Errorf("expected [Date] [deleted] badge and fallback source line, got:\n%s", vDate)
 		}
 	})
 
@@ -1788,7 +1805,7 @@ func TestAppModel_BlameZeroValuesAndWrapAlignment(t *testing.T) {
 			}
 			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 			if !showDate {
-				_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+				_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 				if bCmd != nil {
 					_, _ = app.Update(bCmd())
 				}
@@ -1873,7 +1890,7 @@ func TestAppModel_BlameNarrowPane(t *testing.T) {
 				}
 			}
 			if !tc.showDate {
-				_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+				_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 				if bCmd != nil {
 					_, _ = app.Update(bCmd())
 				}
@@ -1908,7 +1925,7 @@ func TestAppModel_BlameNarrowPane(t *testing.T) {
 	_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	dCmd := moveToFilePath(t, app, "pkg/tree.go")
 	_, _ = app.Update(dCmd())
-	_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 	_, _ = app.Update(bCmd())
 
 	if v := app.View(); !strings.Contains(v, "Details / Blame [narrow]") {
@@ -2014,7 +2031,7 @@ func TestAppModel_ActiveLineBoldAndNoColorMarker(t *testing.T) {
 		}
 
 		// Switch to Blame+Date mode -> cursor resets to wrapped line 0 (IsLocal).
-		_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
+		_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 		_, _ = app.Update(bCmd())
 		blameRows := strings.Split(app.detailViewport.View(), "\n")
 		bStart, bEnd := app.detailLineRowStart[0], app.detailLineRowEnd[0]
@@ -2077,7 +2094,7 @@ func TestAppModel_ActiveLineBoldAndNoColorMarker(t *testing.T) {
 		}
 
 		// Blame mode wrapped active line + open commit detail panel.
-		_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+		_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 		_, _ = app.Update(bCmd())
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeySpace})
 		blameView := app.View()
@@ -2175,7 +2192,7 @@ func TestAppModel_CommitDetailPanelToggleAndLayout(t *testing.T) {
 	}
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeySpace}) // re-expand pkg/
 
-	// Enter pkg/tree.go, switch to Blame, focus detail pane, toggle commit panel with Space.
+	// Enter pkg/tree.go, switch to Blame+Date, focus detail pane, toggle commit panel with Space.
 	dCmd := moveToFilePath(t, app, "pkg/tree.go")
 	_, _ = app.Update(dCmd())
 	_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
@@ -2446,14 +2463,14 @@ func TestAppModel_BlameHelpAndFooterKeybindings(t *testing.T) {
 
 	// Tree focus footer
 	treeView := app.View()
-	if !strings.Contains(treeView, "[b] Blame") {
-		t.Errorf("Tree focus footer missing '[b] Blame':\n%s", treeView)
+	if !strings.Contains(treeView, "[b/B] Blame") {
+		t.Errorf("Tree focus footer missing '[b/B] Blame':\n%s", treeView)
 	}
 
 	// Diff focus footer
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 	diffView := app.View()
-	for _, want := range []string{"[Space] Commit", "[b] Blame", "[B] Blame+Date"} {
+	for _, want := range []string{"[Space] Commit", "[b] Blame+Date", "[B] Blame"} {
 		if !strings.Contains(diffView, want) {
 			t.Errorf("Diff focus footer missing %q:\n%s", want, diffView)
 		}
@@ -2470,8 +2487,8 @@ func TestAppModel_BlameHelpAndFooterKeybindings(t *testing.T) {
 	// Without BlameLoader, blame bindings are omitted from footer.
 	appNoBlame := NewAppModel(createTestTreeReport(), Options{NoColor: true})
 	_, _ = appNoBlame.Update(tea.WindowSizeMsg{Width: 160, Height: 35})
-	if strings.Contains(appNoBlame.renderFooter(), "[b] Blame") {
-		t.Errorf("expected '[b] Blame' omitted when BlameLoader==nil")
+	if f := appNoBlame.renderFooter(); strings.Contains(f, "[b/B] Blame") || strings.Contains(f, "[b] Blame") || strings.Contains(f, "[B] Blame") {
+		t.Errorf("expected blame bindings omitted when BlameLoader==nil: %q", f)
 	}
 
 	// Help modal
@@ -2480,8 +2497,8 @@ func TestAppModel_BlameHelpAndFooterKeybindings(t *testing.T) {
 	for _, want := range []string{
 		"→             Expand directory",
 		"Toggle commit detail panel (Diff / Blame / Oneline Log)",
-		"Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)",
-		"Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)",
+		"b             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)",
+		"B             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)",
 	} {
 		if !strings.Contains(helpView, want) {
 			t.Errorf("Help modal missing %q:\n%s", want, helpView)
@@ -2693,7 +2710,7 @@ func TestAppModel_JumpSameCommitBlock(t *testing.T) {
 		t.Fatalf("expected Shift+Down to be no-op in Diff mode, got cursor=%d", app.detailCursor)
 	}
 
-	// Switch to Blame mode (cursor starts at 0, inside block [0,1]).
+	// Switch to Blame+Date mode (cursor starts at 0, inside block [0,1]).
 	_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 	_, _ = app.Update(bCmd())
 
@@ -3117,11 +3134,11 @@ func TestAppModel_SymmetricBlameModeStateMachine(t *testing.T) {
 		_, _ = app.Update(dCmd())
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 
-		// Diff -> b -> Blame (resets cursor to 0)
+		// Diff -> b -> Blame+Date (resets cursor to 0)
 		app.detailCursor = 2
 		_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 		_, _ = app.Update(bCmd())
-		if !app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 {
+		if !app.showBlame || !app.opts.ShowBlameDate || app.detailCursor != 0 {
 			t.Fatalf("Diff+b: got showBlame=%v date=%v cursor=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
 		}
 
@@ -3130,36 +3147,36 @@ func TestAppModel_SymmetricBlameModeStateMachine(t *testing.T) {
 		_, _ = app.Update(cCmd())
 		_ = app.setDetailCursor(2)
 
-		// Blame -> B -> Blame+Date (preserves cursor & keeps commit detail open)
+		// Blame+Date -> B -> Blame (preserves cursor & keeps commit detail open)
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
-		if !app.showBlame || !app.opts.ShowBlameDate || app.detailCursor != 2 || !app.showCommitDetail {
-			t.Fatalf("Blame+B: got showBlame=%v date=%v cursor=%d commit=%v", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, app.showCommitDetail)
-		}
-
-		// Blame+Date -> b -> Blame (preserves cursor & keeps commit detail open)
-		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 		if !app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 2 || !app.showCommitDetail {
-			t.Fatalf("Blame+Date+b: got showBlame=%v date=%v cursor=%d commit=%v", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, app.showCommitDetail)
+			t.Fatalf("Blame+Date+B: got showBlame=%v date=%v cursor=%d commit=%v", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, app.showCommitDetail)
 		}
 
-		// Blame -> b -> Diff (resets cursor to 0, keeps commit detail open)
+		// Blame -> b -> Blame+Date (preserves cursor & keeps commit detail open)
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
-		if app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 || !app.showCommitDetail {
+		if !app.showBlame || !app.opts.ShowBlameDate || app.detailCursor != 2 || !app.showCommitDetail {
 			t.Fatalf("Blame+b: got showBlame=%v date=%v cursor=%d commit=%v", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, app.showCommitDetail)
 		}
 
-		// Diff -> B -> Blame+Date (resets cursor to 0)
+		// Blame+Date -> b -> Diff (resets cursor to 0, keeps commit detail open)
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+		if app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 || !app.showCommitDetail {
+			t.Fatalf("Blame+Date+b: got showBlame=%v date=%v cursor=%d commit=%v", app.showBlame, app.opts.ShowBlameDate, app.detailCursor, app.showCommitDetail)
+		}
+
+		// Diff -> B -> Blame (resets cursor to 0)
 		app.detailCursor = 2
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
-		if !app.showBlame || !app.opts.ShowBlameDate || app.detailCursor != 0 {
+		if !app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 {
 			t.Fatalf("Diff+B: got showBlame=%v date=%v cursor=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
 		}
 
-		// Blame+Date -> B -> Diff (resets cursor to 0)
+		// Blame -> B -> Diff (resets cursor to 0)
 		app.detailCursor = 2
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
 		if app.showBlame || app.opts.ShowBlameDate || app.detailCursor != 0 {
-			t.Fatalf("Blame+Date+B: got showBlame=%v date=%v cursor=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
+			t.Fatalf("Blame+B: got showBlame=%v date=%v cursor=%d", app.showBlame, app.opts.ShowBlameDate, app.detailCursor)
 		}
 
 		// setBlameMode Blame -> Diff while blameLoading & showCommitDetail=true preserves blameLoadSeq.
@@ -3504,8 +3521,8 @@ func TestAppModel_LogToggleOffAndBlameInteractions(t *testing.T) {
 			blameKey rune
 			logKey   rune
 		}{
-			{"blame_then_oneline", 'b', 'l'},
-			{"blameDate_then_detail", 'B', 'L'},
+			{"blameDate_then_oneline", 'b', 'l'},
+			{"blame_then_detail", 'B', 'L'},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				app := newApp()
@@ -3544,17 +3561,17 @@ func TestAppModel_LogToggleOffAndBlameInteractions(t *testing.T) {
 		}
 	})
 
-	t.Run("b/B on file exits log mode into Blame/Blame+Date", func(t *testing.T) {
+	t.Run("b/B on file exits log mode into Blame+Date/Blame", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
 			logKey   rune
 			blameKey rune
 			wantDate bool
 		}{
-			{"oneline_to_blame", 'l', 'b', false},
-			{"oneline_to_blameDate", 'l', 'B', true},
-			{"detail_to_blame", 'L', 'b', false},
-			{"detail_to_blameDate", 'L', 'B', true},
+			{"oneline_to_blameDate", 'l', 'b', true},
+			{"oneline_to_blame", 'l', 'B', false},
+			{"detail_to_blameDate", 'L', 'b', true},
+			{"detail_to_blame", 'L', 'B', false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				app := newApp()
@@ -4081,12 +4098,12 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 	t.Run("footer with LogLoader only (no BlameLoader)", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{NoColor: true, LogLoader: logLoader})
 		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
-		if f := app.renderFooter(); !strings.Contains(f, "[l/L] Log") || strings.Contains(f, "[b] Blame") {
+		if f := app.renderFooter(); !strings.Contains(f, "[l/L] Log") || strings.Contains(f, "[b/B] Blame") || strings.Contains(f, "[b] Blame") || strings.Contains(f, "[B] Blame") {
 			t.Errorf("unexpected tree footer: %q", f)
 		}
 
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
-		if f := app.renderFooter(); !strings.Contains(f, "Focus: Diff") || !strings.Contains(f, "[l] Log") || !strings.Contains(f, "[L] Detail") || strings.Contains(f, "[b] Blame") {
+		if f := app.renderFooter(); !strings.Contains(f, "Focus: Diff") || !strings.Contains(f, "[l] Log") || !strings.Contains(f, "[L] Detail") || strings.Contains(f, "[b/B] Blame") || strings.Contains(f, "[b] Blame") || strings.Contains(f, "[B] Blame") {
 			t.Errorf("unexpected detail diff footer: %q", f)
 		}
 
@@ -4098,8 +4115,8 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 				t.Errorf("oneline log footer missing %q: %q", want, fOneline)
 			}
 		}
-		if strings.Contains(fOneline, "[b] Blame") {
-			t.Errorf("oneline log footer unexpectedly showed [b] Blame: %q", fOneline)
+		if strings.Contains(fOneline, "[b/B] Blame") || strings.Contains(fOneline, "[b] Blame") || strings.Contains(fOneline, "[B] Blame") {
+			t.Errorf("oneline log footer unexpectedly showed blame binding: %q", fOneline)
 		}
 
 		_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
@@ -4110,7 +4127,7 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 				t.Errorf("detail log footer missing %q: %q", want, fDetail)
 			}
 		}
-		if strings.Contains(fDetail, "[Space] Commit") || strings.Contains(fDetail, "[b] Blame") {
+		if strings.Contains(fDetail, "[Space] Commit") || strings.Contains(fDetail, "[b/B] Blame") || strings.Contains(fDetail, "[b] Blame") || strings.Contains(fDetail, "[B] Blame") {
 			t.Errorf("detail log footer unexpectedly contained disabled bindings: %q", fDetail)
 		}
 	})
@@ -4126,31 +4143,31 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 		deliverLogTestCmd(app, moveToFilePath(t, app, "pkg/tree.go"))
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 
-		// Diff mode footer includes [l/L] Log.
-		if f := app.renderFooter(); !strings.Contains(f, "[l/L] Log") || !strings.Contains(f, "[b] Blame") {
-			t.Errorf("diff footer with both loaders missing bindings: %q", f)
+		// Diff mode footer includes [l/L] Log, [b] Blame+Date, and [B] Blame.
+		if f := app.renderFooter(); !strings.Contains(f, "[l/L] Log") || !strings.Contains(f, "[b] Blame+Date") || !strings.Contains(f, "[B] Blame") || strings.Contains(f, "[b/B] Blame") {
+			t.Errorf("diff footer with both loaders missing/unexpected bindings: %q", f)
 		}
 
-		// Blame mode footer also includes [l/L] Log.
+		// Blame+Date mode footer also includes [l/L] Log, [b] Blame+Date, and [B] Blame.
 		_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
 		deliverLogTestCmd(app, bCmd)
-		if f := app.renderFooter(); !strings.Contains(f, "Focus: Blame") || !strings.Contains(f, "[l/L] Log") {
-			t.Errorf("blame footer with both loaders missing bindings: %q", f)
+		if f := app.renderFooter(); !strings.Contains(f, "Focus: Blame") || !strings.Contains(f, "[l/L] Log") || !strings.Contains(f, "[b] Blame+Date") || !strings.Contains(f, "[B] Blame") || strings.Contains(f, "[b/B] Blame") {
+			t.Errorf("blame footer with both loaders missing/unexpected bindings: %q", f)
 		}
 
-		// Oneline log footer includes [b] Blame and fits single line <= width.
+		// Oneline log footer includes [b/B] Blame and fits single line <= width.
 		_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
 		deliverLogTestCmd(app, cmd)
 		fOneline := app.renderFooter()
-		if !strings.Contains(fOneline, "[b] Blame") || strings.Contains(fOneline, "\n") || lipgloss.Width(fOneline) > 160 {
+		if !strings.Contains(fOneline, "[b/B] Blame") || strings.Contains(fOneline, "\n") || lipgloss.Width(fOneline) > 160 {
 			t.Errorf("unexpected oneline log color footer (w=%d): %q", lipgloss.Width(fOneline), fOneline)
 		}
 
-		// Detail log footer includes [b] Blame and fits single line <= width.
+		// Detail log footer includes [b/B] Blame and fits single line <= width.
 		_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
 		deliverLogTestCmd(app, cmd)
 		fDetail := app.renderFooter()
-		if !strings.Contains(fDetail, "[b] Blame") || strings.Contains(fDetail, "\n") || lipgloss.Width(fDetail) > 160 {
+		if !strings.Contains(fDetail, "[b/B] Blame") || strings.Contains(fDetail, "\n") || lipgloss.Width(fDetail) > 160 {
 			t.Errorf("unexpected detail log color footer (w=%d): %q", lipgloss.Width(fDetail), fDetail)
 		}
 
@@ -4168,14 +4185,299 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 			}
 		}
 
-		// Close help and move back to a directory: [b] Blame hint should be hidden in Log mode on directories.
+		// Close help and move back to a directory: [b/B] Blame hint should be hidden in Log mode on directories.
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 		app.cursor = 0
 		deliverLogTestCmd(app, app.onSelectionChanged())
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
-		if fDir := app.renderFooter(); strings.Contains(fDir, "[b] Blame") {
-			t.Errorf("expected log footer on directory to hide [b] Blame: %q", fDir)
+		if fDir := app.renderFooter(); strings.Contains(fDir, "[b/B] Blame") || strings.Contains(fDir, "[b] Blame") || strings.Contains(fDir, "[B] Blame") {
+			t.Errorf("expected log footer on directory to hide blame binding: %q", fDir)
+		}
+	})
+}
+
+func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+
+	date := time.Date(2025, 6, 15, 9, 30, 0, 0, time.UTC)
+	newBothLoadersApp := func(noColor bool) *AppModel {
+		return NewAppModel(createTestTreeReport(), Options{
+			NoColor:   noColor,
+			SortField: model.SortAdded,
+			DiffLoader: func(path string) (model.FilePatch, error) {
+				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
+			},
+			BlameLoader: func(path string) (model.FileBlame, error) {
+				return model.FileBlame{
+					Path: path,
+					SourceLines: []model.SourceBlameLine{
+						{LineNo: 1, Text: "alpha", Blame: model.BlameLine{Hash: "1122334", FullHash: "1122334455667788990011223344556677889900", AuthorName: "Alice", Date: date}},
+					},
+				}, nil
+			},
+			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
+			},
+		})
+	}
+
+	t.Run("tree focus footer with both loaders", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			noColor      bool
+			width        int
+			wantComplete bool
+			wantTrunc    bool
+		}{
+			{name: "nocolor_90", noColor: true, width: 90, wantTrunc: true},
+			{name: "color_90", noColor: false, width: 90, wantTrunc: true},
+			{name: "nocolor_160", noColor: true, width: 160, wantTrunc: true},
+			{name: "color_160", noColor: false, width: 160, wantTrunc: true},
+			{name: "nocolor_180", noColor: true, width: 180, wantComplete: true},
+			{name: "color_180", noColor: false, width: 180, wantComplete: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app := newBothLoadersApp(tc.noColor)
+				_, _ = app.Update(tea.WindowSizeMsg{Width: tc.width, Height: 30})
+				f := app.renderFooter()
+				if strings.Contains(f, "\n") {
+					t.Errorf("expected single-line footer, got: %q", f)
+				}
+				if w := lipgloss.Width(f); w > tc.width {
+					t.Errorf("footer width = %d, want <= %d: %q", w, tc.width, f)
+				}
+				if !strings.Contains(f, "[b/B] Blame") {
+					t.Errorf("tree footer missing '[b/B] Blame': %q", f)
+				}
+				if strings.Contains(f, "[b] Blame") || strings.Contains(f, "[B] Blame") {
+					t.Errorf("tree footer contained obsolete blame label: %q", f)
+				}
+				if tc.wantTrunc && !strings.Contains(f, "…") {
+					t.Errorf("expected truncated footer with ellipsis at width %d: %q", tc.width, f)
+				}
+				if tc.wantComplete {
+					for _, want := range []string{"[l/L] Log", "[q] Quit"} {
+						if !strings.Contains(f, want) {
+							t.Errorf("wide tree footer missing %q: %q", want, f)
+						}
+					}
+					if strings.Contains(f, "…") {
+						t.Errorf("wide tree footer unexpectedly truncated at width %d: %q", tc.width, f)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("log footers on file with both loaders", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			logKey    rune
+			noColor   bool
+			width     int
+			wantFull  bool
+			wantTrunc bool
+		}{
+			{name: "oneline_nocolor_90", logKey: 'l', noColor: true, width: 90, wantTrunc: true},
+			{name: "oneline_color_90", logKey: 'l', noColor: false, width: 90, wantTrunc: true},
+			{name: "oneline_nocolor_160", logKey: 'l', noColor: true, width: 160, wantFull: true},
+			{name: "oneline_color_160", logKey: 'l', noColor: false, width: 160, wantFull: true},
+			{name: "detail_nocolor_90", logKey: 'L', noColor: true, width: 90, wantTrunc: true},
+			{name: "detail_color_90", logKey: 'L', noColor: false, width: 90, wantTrunc: true},
+			{name: "detail_nocolor_160", logKey: 'L', noColor: true, width: 160, wantFull: true},
+			{name: "detail_color_160", logKey: 'L', noColor: false, width: 160, wantFull: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app := newBothLoadersApp(tc.noColor)
+				_, _ = app.Update(tea.WindowSizeMsg{Width: tc.width, Height: 30})
+				deliverLogTestCmd(app, moveToFilePath(t, app, "pkg/tree.go"))
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+				_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.logKey}})
+				deliverLogTestCmd(app, cmd)
+
+				f := app.renderFooter()
+				if strings.Contains(f, "\n") {
+					t.Errorf("expected single-line log footer, got: %q", f)
+				}
+				if w := lipgloss.Width(f); w > tc.width {
+					t.Errorf("log footer width = %d, want <= %d: %q", w, tc.width, f)
+				}
+				if !strings.Contains(f, "Focus: Log") {
+					t.Errorf("log footer missing 'Focus: Log': %q", f)
+				}
+				if strings.Contains(f, "[b] Blame") || strings.Contains(f, "[B] Blame") {
+					t.Errorf("log footer contained obsolete blame label: %q", f)
+				}
+				if tc.wantTrunc && !strings.Contains(f, "…") {
+					t.Errorf("expected truncated log footer with ellipsis at width %d: %q", tc.width, f)
+				}
+				if tc.wantFull {
+					if !strings.Contains(f, "[b/B] Blame") || !strings.Contains(f, "[q] Quit") || strings.Contains(f, "…") {
+						t.Errorf("expected untruncated log footer with '[b/B] Blame' at width %d: %q", tc.width, f)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("pressing b/B enters Blame+Date/Blame from tree and log modes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			focusDetail bool
+			logKey      rune
+			blameKey    rune
+			wantDate    bool
+			wantHeader  string
+			forbidHdr   string
+			wantFocus   paneFocus
+			wantFooter  []string
+			forbid      []string
+		}{
+			{
+				name:       "b_from_tree_focus",
+				blameKey:   'b',
+				wantDate:   true,
+				wantHeader: "Details / Blame [Date]",
+				wantFocus:  focusTree,
+				wantFooter: []string{"[b/B] Blame"},
+				forbid:     []string{"[b] Blame", "[B] Blame"},
+			},
+			{
+				name:       "B_from_tree_focus",
+				blameKey:   'B',
+				wantDate:   false,
+				wantHeader: "Details / Blame",
+				forbidHdr:  "[Date]",
+				wantFocus:  focusTree,
+				wantFooter: []string{"[b/B] Blame"},
+				forbid:     []string{"[b] Blame", "[B] Blame"},
+			},
+			{
+				name:        "b_from_oneline_log",
+				focusDetail: true,
+				logKey:      'l',
+				blameKey:    'b',
+				wantDate:    true,
+				wantHeader:  "Details / Blame [Date]",
+				wantFocus:   focusDetail,
+				wantFooter:  []string{"Focus: Blame", "[b] Blame+Date", "[B] Blame"},
+				forbid:      []string{"[b/B] Blame"},
+			},
+			{
+				name:        "B_from_oneline_log",
+				focusDetail: true,
+				logKey:      'l',
+				blameKey:    'B',
+				wantDate:    false,
+				wantHeader:  "Details / Blame",
+				forbidHdr:   "[Date]",
+				wantFocus:   focusDetail,
+				wantFooter:  []string{"Focus: Blame", "[b] Blame+Date", "[B] Blame"},
+				forbid:      []string{"[b/B] Blame"},
+			},
+			{
+				name:        "b_from_detail_log",
+				focusDetail: true,
+				logKey:      'L',
+				blameKey:    'b',
+				wantDate:    true,
+				wantHeader:  "Details / Blame [Date]",
+				wantFocus:   focusDetail,
+				wantFooter:  []string{"Focus: Blame", "[b] Blame+Date", "[B] Blame"},
+				forbid:      []string{"[b/B] Blame"},
+			},
+			{
+				name:        "B_from_detail_log",
+				focusDetail: true,
+				logKey:      'L',
+				blameKey:    'B',
+				wantDate:    false,
+				wantHeader:  "Details / Blame",
+				forbidHdr:   "[Date]",
+				wantFocus:   focusDetail,
+				wantFooter:  []string{"Focus: Blame", "[b] Blame+Date", "[B] Blame"},
+				forbid:      []string{"[b/B] Blame"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app := newBothLoadersApp(true)
+				_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+				deliverLogTestCmd(app, moveToFilePath(t, app, "pkg/tree.go"))
+				if tc.focusDetail {
+					_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+				}
+				if tc.logKey != 0 {
+					_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.logKey}})
+					deliverLogTestCmd(app, cmd)
+				}
+
+				_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.blameKey}})
+				deliverLogTestCmd(app, cmd)
+
+				if !app.showBlame || app.opts.ShowBlameDate != tc.wantDate || app.logMode != logModeNone || app.focus != tc.wantFocus {
+					t.Fatalf("after %q: showBlame=%v showDate=%v logMode=%v focus=%v, want true/%v/%v/%v",
+						string(tc.blameKey), app.showBlame, app.opts.ShowBlameDate, app.logMode, app.focus, tc.wantDate, logModeNone, tc.wantFocus)
+				}
+				hdr := app.detailHeaderTitle(app.currentNode(), 100)
+				if !strings.Contains(hdr, tc.wantHeader) || (tc.forbidHdr != "" && strings.Contains(hdr, tc.forbidHdr)) {
+					t.Errorf("header = %q, want %q (forbid %q)", hdr, tc.wantHeader, tc.forbidHdr)
+				}
+				if view := app.View(); !strings.Contains(view, tc.wantHeader) || (tc.forbidHdr != "" && strings.Contains(view, tc.wantHeader+" "+tc.forbidHdr)) {
+					t.Errorf("expected rendered view header to contain %q without %q, got:\n%s", tc.wantHeader, tc.forbidHdr, view)
+				}
+				f := app.renderFooter()
+				for _, want := range tc.wantFooter {
+					if !strings.Contains(f, want) {
+						t.Errorf("footer missing %q: %q", want, f)
+					}
+				}
+				for _, bad := range tc.forbid {
+					if strings.Contains(f, bad) {
+						t.Errorf("footer unexpectedly contained %q: %q", bad, f)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("pressing b/B on directory in log mode leaves log mode unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			logKey   rune
+			blameKey rune
+			wantMode logMode
+		}{
+			{name: "b_oneline_log_dir", logKey: 'l', blameKey: 'b', wantMode: logModeOneline},
+			{name: "B_oneline_log_dir", logKey: 'l', blameKey: 'B', wantMode: logModeOneline},
+			{name: "b_detail_log_dir", logKey: 'L', blameKey: 'b', wantMode: logModeDetail},
+			{name: "B_detail_log_dir", logKey: 'L', blameKey: 'B', wantMode: logModeDetail},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app := newBothLoadersApp(true)
+				_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+				deliverLogTestCmd(app, moveToFilePath(t, app, "pkg/"))
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+				_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.logKey}})
+				deliverLogTestCmd(app, cmd)
+
+				_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.blameKey}})
+				if bCmd != nil {
+					t.Errorf("expected nil cmd pressing %q on directory in log mode", string(tc.blameKey))
+				}
+				if app.logMode != tc.wantMode || app.showBlame || app.opts.ShowBlameDate {
+					t.Errorf("got logMode=%v showBlame=%v showDate=%v, want %v/false/false",
+						app.logMode, app.showBlame, app.opts.ShowBlameDate, tc.wantMode)
+				}
+				if hdr := app.detailHeaderTitle(app.currentNode(), 100); !strings.Contains(hdr, "Details / Log") {
+					t.Errorf("expected header to remain in Log mode, got %q", hdr)
+				}
+				if f := app.renderFooter(); strings.Contains(f, "[b/B] Blame") || strings.Contains(f, "[b] Blame") || strings.Contains(f, "[B] Blame") {
+					t.Errorf("expected directory log footer to hide blame bindings: %q", f)
+				}
+			})
 		}
 	})
 }

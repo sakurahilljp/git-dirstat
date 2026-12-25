@@ -148,8 +148,8 @@ sequenceDiagram
 
 - **独立リポジトリハンドル**: `go-git` の `storage/filesystem.ObjectStorage` は `index` / `packfiles` map にロックを持たないため、`pkg/gitutil/blame.go` の `FileBlameProvider` は `OpenRepository(repoRoot)` で別個の `*git.Repository` を開き、専用の `sync.Mutex` で直列化します（`Load` / `LoadCommit` / `Close`）。これにより diff プレビューをブロックせず、並列実行しても data race を起こしません。
 - **操作・表示**:
-  - `b`: `Blame`（日付なし）モードトグル（`Diff`/`Blame+Date` ⇄ `Blame`）。`Diff` からの遷移時はカーソルを文頭リセット、`Blame+Date` からの遷移時はカーソル維持。
-  - `B`: `Blame+Date`（日付あり）モードトグル（`Diff`/`Blame` ⇄ `Blame+Date`）。`Diff` からの遷移時はカーソルを文頭リセット、`Blame` からの遷移時はカーソル維持。
+  - `b`: `Blame+Date`（日付あり）モードトグル（`Diff`/`Blame` ⇄ `Blame+Date`）。`Diff` からの遷移時はカーソルを文頭リセット、`Blame` からの遷移時はカーソル維持。
+  - `B`: `Blame`（日付なし）モードトグル（`Diff`/`Blame+Date` ⇄ `Blame`）。`Diff` からの遷移時はカーソルを文頭リセット、`Blame+Date` からの遷移時はカーソル維持。
   - ガター形式は動的桁幅の行番号付き（`hash:7 author:8 line │ `、日時付き時は `hash:7 YYYY-MM-DD author:8 line │ `）。
   - Working Tree 比較時は実ファイル（ディスク）全体を表示し、`HEAD` との差分で未変更行に `HEAD` blame、追加・未コミット変更行に `(local)`＋控えめな緑色テキストを適用（削除ファイルは `HEAD` にフォールバックし `[deleted]`）。コミット間比較時は `ToCommit` 全体を表示（削除ファイルは `FromCommit` にフォールバックし `[deleted]`）。
   - Blame 表示かつ右ペインフォーカス時は、現在行と同じコミット ID（および `(local)` 同士）を持つ全行を控えめな青系背景（`colorSameCommit` / `24`、行幅全体）＋明るい太字ハッシュで強調（`--no-color` 時は行頭に `*` マーカー）。`Shift+↑`/`K` および `Shift+↓`/`J` で同一コミット（または `(local)`）の連続ブロック先頭へ前後ジャンプ（先頭／末尾でラップアラウンド、ブロックが 1 つだけの時は移動しない）。
