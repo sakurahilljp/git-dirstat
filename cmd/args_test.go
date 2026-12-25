@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sakurahilljp/git-dirstat/pkg/filter"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 	"github.com/spf13/cobra"
 )
@@ -312,9 +313,33 @@ func TestParseAndValidate_ExcludeFile(t *testing.T) {
 		t.Fatalf("ParseAndValidate failed: %v", err)
 	}
 
-	expectedExclude := []string{"*.tmp", "vendor/**", "*.log", "node_modules/**"}
+	expectedExclude := []string{"vendor/**", "*.log", "node_modules/**", "*.tmp"}
 	if !reflect.DeepEqual(cfg.Exclude, expectedExclude) {
 		t.Errorf("got Exclude %v, want %v", cfg.Exclude, expectedExclude)
+	}
+
+	// Verify CLI -e '!...' overrides file-based exclusion in PathFilter (last match wins)
+	overrideCmd := newTestCmd()
+	overrideArgs := []string{"--exclude-from", file1, "-e", "!vendor/keep.go", "-e", "!app.log"}
+	if err := overrideCmd.ParseFlags(overrideArgs); err != nil {
+		t.Fatalf("failed to parse flags: %v", err)
+	}
+	overrideCfg, err := ParseAndValidate(overrideCmd, []string{})
+	if err != nil {
+		t.Fatalf("ParseAndValidate failed: %v", err)
+	}
+	pf := filter.NewPathFilter("", overrideCfg.Exclude)
+	if pf.IsExcluded("vendor/keep.go") {
+		t.Errorf("expected CLI -e '!vendor/keep.go' to override file exclusion")
+	}
+	if !pf.IsExcluded("vendor/drop.go") {
+		t.Errorf("expected vendor/drop.go to remain excluded by file pattern")
+	}
+	if pf.IsExcluded("app.log") {
+		t.Errorf("expected CLI -e '!app.log' to override file exclusion")
+	}
+	if !pf.IsExcluded("debug.log") {
+		t.Errorf("expected debug.log to remain excluded by file pattern")
 	}
 
 	// Test non-existent file gives ExitCode 2
@@ -1100,9 +1125,9 @@ func TestResolveExcludePatterns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := []string{"*.tmp", "vendor/**", "*.log", "build/**"}
+		want := []string{"   \t  vendor/**", "\t*.log\t", "  # Indented comment", "build/**", "*.tmp"}
 		if !reflect.DeepEqual(got, want) {
-			t.Errorf("got %v, want %v", got, want)
+			t.Errorf("got %q, want %q", got, want)
 		}
 	})
 
@@ -1139,7 +1164,7 @@ func TestResolveExcludePatterns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := []string{"*.tmp", "*.bak", "vendor/**", "*.log"}
+		want := []string{"vendor/**", "*.log", "*.tmp", "*.bak"}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("got %v, want %v", got, want)
 		}
@@ -1155,8 +1180,8 @@ func TestResolveExcludePatterns(t *testing.T) {
 			content string
 		}{
 			{name: "empty file", content: ""},
-			{name: "whitespace only", content: "   \n\t\r\n  "},
-			{name: "comments only", content: "# comment 1\n  # comment 2\n\n# comment 3\n"},
+			{name: "ascii spaces only", content: "   \n  \r\n"},
+			{name: "column-0 comments only", content: "# comment 1\n\n# comment 3\n"},
 		}
 		existing := []string{"*.tmp"}
 		for _, tc := range cases {
@@ -1171,6 +1196,33 @@ func TestResolveExcludePatterns(t *testing.T) {
 				}
 				if !reflect.DeepEqual(got, existing) {
 					t.Errorf("got %v, want %v", got, existing)
+				}
+			})
+		}
+	})
+
+	t.Run("tab-only and indented hash lines are preserved per gitignore rules", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			want    []string
+		}{
+			{name: "tab line preserved", content: "   \n\t\r\n  ", want: []string{"\t", "*.tmp"}},
+			{name: "indented comment preserved", content: "# comment 1\n  # comment 2\n\n# comment 3\n", want: []string{"  # comment 2", "*.tmp"}},
+		}
+		existing := []string{"*.tmp"}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repoRoot := t.TempDir()
+				if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte(tc.content), 0644); err != nil {
+					t.Fatalf("failed to write ignore file: %v", err)
+				}
+				got, err := resolveExcludePatterns(NewRootCommand(), repoRoot, existing)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("got %q, want %q", got, tc.want)
 				}
 			})
 		}
@@ -1241,7 +1293,7 @@ func TestResolveExcludePatterns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := []string{"*.tmp", "generated/**", "*.pb.go"}
+		want := []string{"generated/**", "*.pb.go", "*.tmp"}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("got %v, want %v", got, want)
 		}
@@ -1274,7 +1326,7 @@ func TestResolveExcludePatterns(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := []string{"*.tmp", "vendor/**"}
+		want := []string{"vendor/**", "*.tmp"}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("got %v, want %v", got, want)
 		}
@@ -1370,7 +1422,7 @@ func TestResolveExcludePatterns(t *testing.T) {
 					if err != nil {
 						t.Fatalf("unexpected error: %v", err)
 					}
-					want := []string{"*.tmp", "vendor/**", "*.log"}
+					want := []string{"vendor/**", "*.log", "*.tmp"}
 					if !reflect.DeepEqual(got, want) {
 						t.Errorf("got %v, want %v", got, want)
 					}
@@ -1423,6 +1475,65 @@ func TestResolveExcludePatterns(t *testing.T) {
 					}
 				})
 			})
+		}
+	})
+}
+
+func TestParseAndValidateChurn_ExcludeOrdering(t *testing.T) {
+	tempDir := t.TempDir()
+	file1 := filepath.Join(tempDir, ".ignore1")
+	file2 := filepath.Join(tempDir, ".ignore2")
+
+	if err := os.WriteFile(file1, []byte("# from file1\nvendor/\n*.log\n"), 0644); err != nil {
+		t.Fatalf("failed to write file1: %v", err)
+	}
+	if err := os.WriteFile(file2, []byte("build/\n"), 0644); err != nil {
+		t.Fatalf("failed to write file2: %v", err)
+	}
+
+	churnCmd := NewChurnCommand()
+	args := []string{
+		"--exclude-from", file1,
+		"--exclude-file", file2,
+		"-e", "!vendor/keep.go",
+		"-e", "*.tmp",
+	}
+	if err := churnCmd.ParseFlags(args); err != nil {
+		t.Fatalf("ParseFlags failed: %v", err)
+	}
+
+	cfg, err := parseAndValidateChurn(churnCmd, churnCmd.Flags().Args())
+	if err != nil {
+		t.Fatalf("parseAndValidateChurn failed: %v", err)
+	}
+
+	want := []string{"vendor/", "*.log", "build/", "!vendor/keep.go", "*.tmp"}
+	if !reflect.DeepEqual(cfg.Exclude, want) {
+		t.Errorf("got Exclude %v, want %v", cfg.Exclude, want)
+	}
+
+	pf := filter.NewPathFilter("", cfg.Exclude)
+	if pf.IsExcluded("vendor/keep.go") {
+		t.Errorf("expected CLI -e '!vendor/keep.go' to override file-based vendor/ exclusion")
+	}
+	if !pf.IsExcluded("vendor/drop.go") {
+		t.Errorf("expected vendor/drop.go to stay excluded")
+	}
+	if !pf.IsExcluded("build/out.js") {
+		t.Errorf("expected build/out.js to be excluded by --exclude-file")
+	}
+	if !pf.IsExcluded("cache.tmp") {
+		t.Errorf("expected cache.tmp to be excluded by CLI -e")
+	}
+
+	t.Run("default empty exclude slice is non-nil", func(t *testing.T) {
+		emptyCmd := NewChurnCommand()
+		emptyCfg, err := parseAndValidateChurn(emptyCmd, nil)
+		if err != nil {
+			t.Fatalf("parseAndValidateChurn failed: %v", err)
+		}
+		if emptyCfg.Exclude == nil || len(emptyCfg.Exclude) != 0 {
+			t.Errorf("got Exclude %#v, want empty non-nil slice", emptyCfg.Exclude)
 		}
 	})
 }

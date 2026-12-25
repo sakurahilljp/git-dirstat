@@ -36,9 +36,9 @@ func resolveExcludePatterns(cmd *cobra.Command, repoRoot string, exclude []strin
 	if len(patterns) == 0 {
 		return exclude, nil
 	}
-	merged := make([]string, 0, len(exclude)+len(patterns))
-	merged = append(merged, exclude...)
+	merged := make([]string, 0, len(patterns)+len(exclude))
 	merged = append(merged, patterns...)
+	merged = append(merged, exclude...)
 	return merged, nil
 }
 
@@ -113,11 +113,12 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 		percent = true
 		graph = true
 	}
-	exclude, _ := cmd.Flags().GetStringArray("exclude")
+	cliExclude, _ := cmd.Flags().GetStringArray("exclude")
 	excludeFrom, _ := cmd.Flags().GetStringArray("exclude-from")
 	excludeFile, _ := cmd.Flags().GetStringArray("exclude-file")
 
 	allExcludeFiles := append(excludeFrom, excludeFile...)
+	exclude := make([]string, 0, len(cliExclude))
 	for _, ef := range allExcludeFiles {
 		patterns, err := filter.LoadPatternsFromFile(ef)
 		if err != nil {
@@ -125,6 +126,7 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 		}
 		exclude = append(exclude, patterns...)
 	}
+	exclude = append(exclude, cliExclude...)
 
 	flagTarget, _ := cmd.Flags().GetString("target")
 	targetChanged := cmd.Flags().Changed("target")

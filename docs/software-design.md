@@ -135,10 +135,10 @@ flowchart TD
     - Separates commit arguments from `-- <target-path>` using `cmd.ArgsLenAtDash()`.
     - Prohibits simultaneous specification of `-t / --target` and `-- <target-path>` (Exit Code 2).
     - Parses 0-arg, 1-arg (`<commit>`), 2-arg (`<c1> <c2>`), two-dot (`..`), and three-dot (`...`) ranges. Automatically defaults omitted sides (e.g., `..feature`, `main..`) to `HEAD`.
-    - Loads external exclude pattern files specified via `--exclude-from` / `--exclude-file` via `filter.LoadPatternsFromFile`, merging them into `Config.Exclude`. Non-existent or unreadable files fail immediately with Exit Code 2.
-    - Provides `resolveExcludePatterns` (called after `gitutil.OpenRepository` in `cmd/root.go`, `cmd/tui.go`, and `cmd/churn.go`) to automatically load `<repoRoot>/.git-dirstat-ignore` when neither `--exclude-from` nor `--exclude-file` is explicitly specified. Subdirectory ignore files are not loaded; unreadable files or directories fail with Exit Code 2.
+    - Loads external exclude pattern files specified via `--exclude-from` / `--exclude-file` via `filter.LoadPatternsFromFile`, placing file-based patterns before CLI `-e` / `--exclude` patterns in `Config.Exclude`. Non-existent or unreadable files fail immediately with Exit Code 2.
+    - Provides `resolveExcludePatterns` (called after `gitutil.OpenRepository` in `cmd/root.go`, `cmd/tui.go`, and `cmd/churn.go`) to automatically load `<repoRoot>/.git-dirstat-ignore` when neither `--exclude-from` nor `--exclude-file` is explicitly specified (prepending default-file patterns ahead of CLI `-e` patterns). Subdirectory ignore files are not loaded; unreadable files or directories fail with Exit Code 2.
     - Enforces `--depth >= 1`, valid sort fields (`files`, `added`, `deleted`, `net`, `path`, `percent`), and supported formats (`table`, `json`, `csv`, `tsv`, `markdown`, `tree`).
-  - `cmd/churn.go`: Initializes the `churn` / `hotspot` subcommand. Validates time filters (`--since`, `--until`), walk depth, history count (`-n`), and options (`--fast`, `--no-merges`, `--first-parent`, `--top`).
+  - `cmd/churn.go`: Initializes the `churn` / `hotspot` subcommand. Validates time filters (`--since`, `--until`), walk depth, history count (`-n`), and options (`--fast`, `--no-merges`, `--first-parent`, `--top`). Mirrors `cmd/args.go` file-before-CLI exclude pattern precedence.
   - `cmd/tui.go`: Initializes the `tui` subcommand. Enforces active terminal detection via `isatty` before initializing the interactive terminal UI.
 
 ### 3.2 `pkg/model` Package (Domain Entities)
@@ -155,13 +155,13 @@ flowchart TD
   - `ExitCodeError`: Carries integer exit codes (`1` or `2`) conforming to Go's `error` interface.
 
 ### 3.3 `pkg/filter` Package (Pre-filtering)
-- **Responsibilities**: Provides fast target boundary matching and `doublestar/v4` glob exclusion checks used by the git engine to skip unneeded diff computations, as well as pattern file loading.
+- **Responsibilities**: Provides fast target boundary matching and `.gitignore`-compatible exclusion checks (powered by `doublestar/v4` with brace expansion disabled and per-file last-match-wins negation) used by the git engine to skip unneeded diff computations, as well as pattern file loading.
 - **Key Modules**:
   - `filter.go`:
-    - `PathFilter`: Evaluates target directory prefix and exclusion patterns.
+    - `PathFilter`: Pre-compiles exclude patterns into validated `ignoreRule` entries (`doublestar.ValidatePattern`) and evaluates target directory prefix (with leading `/` normalization) and exclusion rules using reverse-order short-circuiting (last match wins).
     - `ShouldProcess(path)`: Evaluates single path inclusion.
     - `ShouldProcessChange(from, to)`: Evaluates change pairs, safely handling file moves/renames across target boundaries.
-    - `LoadPatternsFromFile(filePath)`: Reads glob patterns from an external file line-by-line, ignoring whitespace, empty lines, and `#` comments.
+    - `LoadPatternsFromFile(filePath)`: Reads `.gitignore`-compatible patterns from an external file line-by-line, skipping empty lines and column-0 `#` comments and stripping unescaped trailing spaces while preserving escapes (`\#`, `\!`, `\ `).
 
 ### 3.4 `pkg/gitutil` Package (Git Engine)
 - **Responsibilities**: Interacts with Git repositories via `go-git/v5` without spawning external processes.

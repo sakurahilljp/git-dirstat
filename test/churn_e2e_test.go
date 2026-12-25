@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -203,7 +204,7 @@ func TestE2E_ChurnAutoLoadIgnoreFile(t *testing.T) {
 	}
 
 	t.Run("churn json auto-loads repo-root ignore", func(t *testing.T) {
-		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "# Auto ignore\n  vendor/**  \n\nsrc/gen/**\n")
+		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "# Auto ignore\nvendor/**  \n\nsrc/gen/**\n")
 
 		for _, subcmd := range []string{"churn", "hotspot"} {
 			out, err := runChurnCmdInDir(dir, []string{subcmd, "-d", "2", "-f", "json"})
@@ -319,6 +320,161 @@ func TestE2E_ChurnAutoLoadIgnoreFile(t *testing.T) {
 		}
 		if _, ok := paths["docs/guide/"]; ok {
 			t.Errorf("expected docs/guide/ to be excluded, got: %v", paths)
+		}
+	})
+}
+
+func TestE2E_ChurnGitignoreExcludeSyntax(t *testing.T) {
+	dir, repo := setupTestRepo(t)
+	defer os.RemoveAll(dir)
+
+	_ = commitFile(t, repo, dir, "vendor/drop.go", "package vendor\n", "vendor drop")
+	_ = commitFile(t, repo, dir, "vendor/keep.go", "package vendor\n", "vendor keep")
+	_ = commitFile(t, repo, dir, "pkg/vendor/nested.go", "package vendor\n", "nested vendor")
+	_ = commitFile(t, repo, dir, "src/main.go", "package src\n", "src main")
+	_ = commitFile(t, repo, dir, "src/sub/deep.go", "package sub\n", "src sub deep")
+	_ = commitFile(t, repo, dir, "a/b/c/match.go", "package c\n", "b/c match")
+	_ = commitFile(t, repo, dir, "app.js", "console.log(1)\n", "app js")
+	_ = commitFile(t, repo, dir, "app.{js,ts}", "literal\n", "app literal braces")
+	_ = commitFile(t, repo, dir, "#hash.txt", "hash\n", "hash file")
+	_ = commitFile(t, repo, dir, "!bang.txt", "bang\n", "bang file")
+
+	runJSON := func(t *testing.T, extraArgs ...string) model.ChurnReport {
+		t.Helper()
+		args := append([]string{"churn", "-d", "4", "-f", "json"}, extraArgs...)
+		out, err := runChurnCmdInDir(dir, args)
+		if err != nil {
+			t.Fatalf("args %v failed: %v\nOutput: %s", args, err, out)
+		}
+		var rep model.ChurnReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("failed to parse churn JSON: %v\nOutput: %s", err, out)
+		}
+		return rep
+	}
+
+	filesByPath := func(rep model.ChurnReport) map[string]int {
+		m := make(map[string]int, len(rep.Entries))
+		for _, e := range rep.Entries {
+			m[e.Path] = e.Files
+		}
+		return m
+	}
+
+	t.Run("default ignore file with gitignore syntax", func(t *testing.T) {
+		ignorePath := filepath.Join(dir, cmd.DefaultIgnoreFileName)
+		content := "" +
+			"# comment\n" +
+			"vendor/\n" +
+			"!vendor/keep.go\n" +
+			"src/**.go\n" +
+			"**/b/c\n" +
+			"*.{js,ts}\n" +
+			`\#hash.txt` + "\n" +
+			`\!bang.txt` + "\n"
+		if err := os.WriteFile(ignorePath, []byte(content), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(ignorePath) })
+
+		rep := runJSON(t)
+		m := filesByPath(rep)
+		if m["vendor/"] != 1 {
+			t.Errorf("expected vendor/ with 1 file (keep.go), got: %v", m)
+		}
+		if _, ok := m["pkg/vendor/"]; ok {
+			t.Errorf("expected pkg/vendor/ excluded, got: %v", m)
+		}
+		if _, ok := m["src/"]; ok {
+			t.Errorf("expected src/ (main.go) excluded by src/**.go, got: %v", m)
+		}
+		if m["src/sub/"] != 1 {
+			t.Errorf("expected src/sub/deep.go kept, got: %v", m)
+		}
+		if _, ok := m["a/b/c/"]; ok {
+			t.Errorf("expected a/b/c/ excluded by **/b/c, got: %v", m)
+		}
+		if m["."] != 1 {
+			t.Errorf("expected only app.js in root files ('.'), got: %v", m)
+		}
+	})
+
+	t.Run("CLI -e negation overrides .git-dirstat-ignore", func(t *testing.T) {
+		ignorePath := filepath.Join(dir, cmd.DefaultIgnoreFileName)
+		if err := os.WriteFile(ignorePath, []byte("vendor/\n"), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(ignorePath) })
+
+		rep := runJSON(t, "-e", "!vendor/keep.go")
+		m := filesByPath(rep)
+		if m["vendor/"] != 1 {
+			t.Errorf("expected CLI -e '!vendor/keep.go' to override .git-dirstat-ignore, got: %v", m)
+		}
+		if _, ok := m["pkg/vendor/"]; ok {
+			t.Errorf("expected pkg/vendor/ to remain excluded, got: %v", m)
+		}
+	})
+
+	t.Run("CLI -e negation overrides --exclude-from", func(t *testing.T) {
+		ignoreFile := filepath.Join(t.TempDir(), "churn.ignore")
+		if err := os.WriteFile(ignoreFile, []byte("vendor/\n"), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+
+		rep := runJSON(t, "--exclude-from", ignoreFile, "-e", "!vendor/drop.go")
+		m := filesByPath(rep)
+		if m["vendor/"] != 1 {
+			t.Errorf("expected CLI -e '!vendor/drop.go' to override --exclude-from, got: %v", m)
+		}
+		if _, ok := m["pkg/vendor/"]; ok {
+			t.Errorf("expected pkg/vendor/ to remain excluded, got: %v", m)
+		}
+	})
+
+	t.Run("CLI -e /** excludes all except negated path", func(t *testing.T) {
+		rep := runJSON(t, "-e", "/**", "-e", "!src/main.go")
+		m := filesByPath(rep)
+		if len(m) != 1 || m["src/"] != 1 {
+			t.Errorf("expected only src/main.go, got: %v", m)
+		}
+	})
+
+	t.Run("escaped trailing space filename", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces from filenames")
+		}
+		spaceDir, spaceRepo := setupTestRepo(t)
+		defer os.RemoveAll(spaceDir)
+
+		_ = commitFile(t, spaceRepo, spaceDir, "trailing ", "space\n", "trailing space file")
+
+		ignorePath := filepath.Join(spaceDir, cmd.DefaultIgnoreFileName)
+		if err := os.WriteFile(ignorePath, []byte(`trailing\   `+"\n"), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+
+		out, err := runChurnCmdInDir(spaceDir, []string{"churn", "-d", "2", "-f", "json"})
+		if err != nil {
+			t.Fatalf("churn failed: %v\nOutput: %s", err, out)
+		}
+		var rep model.ChurnReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("failed to parse churn JSON: %v\nOutput: %s", err, out)
+		}
+		if len(rep.Entries) != 0 {
+			t.Errorf("expected trailing space file excluded, got: %v", rep.Entries)
+		}
+
+		out, err = runChurnCmdInDir(spaceDir, []string{"churn", "-d", "2", "-f", "json", "-e", `!trailing\ `})
+		if err != nil {
+			t.Fatalf("churn with -e failed: %v\nOutput: %s", err, out)
+		}
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("failed to parse churn JSON: %v\nOutput: %s", err, out)
+		}
+		if len(rep.Entries) != 1 || rep.Entries[0].Files != 1 {
+			t.Errorf("expected trailing space file re-included, got: %v", rep.Entries)
 		}
 	})
 }

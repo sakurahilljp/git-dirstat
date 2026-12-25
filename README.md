@@ -19,7 +19,7 @@ Built entirely on pure Go ([go-git](https://github.com/go-git/go-git)), `git-dir
 - **Flexible Scoping & Aggregation**:
   - Hierarchical directory depth control (`--depth` / `-d`).
   - Scoped subdirectories (`--target` / `-t` or `-- <target-path>`).
-  - File/directory exclusions using standard glob patterns (`--exclude` / `-e`), external pattern files (`--exclude-from` / `--exclude-file`), or an automatic `.git-dirstat-ignore` file at the repository root.
+  - File/directory exclusions using `.gitignore`-compatible patterns (`--exclude` / `-e`), external pattern files (`--exclude-from` / `--exclude-file`), or an automatic `.git-dirstat-ignore` file at the repository root.
   - Direct root file grouping (`(root files)` / `<target>/ (root files)`).
 - **Multiple Output Formats**:
   - **Table**: Formatted ANSI-colored CLI table with thousand separators and automatic TTY detection.
@@ -155,18 +155,18 @@ git-dirstat -d 2
 ```
 
 #### 6. Exclude Patterns
-Exclude test files, generated documentation, or vendor folders using glob patterns or pattern files:
+Exclude test files, generated documentation, or vendor folders using `.gitignore`-compatible patterns (supporting `/`, trailing `/`, `**`, negation `!`, and `\#` / `\!` / `\ ` escapes; brace expansion `{a,b}` is disabled):
 ```bash
-# Via command-line patterns
-git-dirstat -e "**/*_test.go" -e "docs/**" -e "vendor/**"
+# Via command-line patterns (evaluated after file-based patterns, so -e '!...' overrides files)
+git-dirstat -e "**/*_test.go" -e "docs/" -e "vendor/"
 
-# Via pattern file (one pattern per line, ignores blank lines and '#' comments)
+# Via pattern file (one .gitignore pattern per line; comments start with '#' at column 0)
 # If .git-dirstat-ignore exists at the repository root, it is loaded automatically
 # unless --exclude-from / --exclude-file is explicitly specified.
 git-dirstat --exclude-from .dirstatignore
 
-# Both can be combined
-git-dirstat --exclude-file .gitignore -e "tmp/**"
+# Both can be combined (CLI -e patterns take precedence over file patterns)
+git-dirstat --exclude-file .gitignore -e "tmp/" -e '!vendor/keep.go'
 ```
 
 #### 7. Change Sorting
@@ -285,8 +285,8 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
 | `--graph` | | `false` | Display proportional inline change bar graph column. |
 | `--stat` | | `false` | Display both percentage and inline bar graph columns. |
 | `--workers` | `-W` | `1` | Number of concurrent workers for diff patch calculation (`1` = serial, `0` = auto-scale to CPU cores; must be $\ge 0$). |
-| `--exclude` | `-e` | `[]` | Exclude paths matching glob patterns (`doublestar` syntax). Repeatable. |
-| `--exclude-from` | | `[]` | Exclude paths matching patterns from file(s). Alias: `--exclude-file`. Repeatable. Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
+| `--exclude` | `-e` | `[]` | Exclude paths matching `.gitignore`-compatible patterns (evaluated after file-based patterns). Repeatable. |
+| `--exclude-from` | | `[]` | Exclude paths matching `.gitignore`-compatible patterns from file(s). Alias: `--exclude-file`. Repeatable. Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | Suppress ANSI color codes in table output. |
 | `--version` | `-v` | | Print version information and exit. |
 | `--help` | `-h` | | Print help and usage information. |
@@ -305,7 +305,7 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
   - The `--reverse` (`-r`) flag reverses the overall sorted order.
 - **Binary Files**: Modified binary files (e.g. images, PDFs, archives, compiled binaries) are counted as `+1` in `Files`, with `Added: 0`, `Deleted: 0`, and `Net: 0`.
 - **Renames & Moves**: Rename detection is intentionally not performed. Moved files are aggregated as deletions at the source path and additions at the destination path.
-- **Exclude Pattern Files**: When `.git-dirstat-ignore` exists at the repository root (top directory only; files in subdirectories are not loaded), its patterns are loaded automatically across `git-dirstat`, `tui`, and `churn`. If `--exclude-from` (or `--exclude-file`) is explicitly specified, `.git-dirstat-ignore` is ignored and only the explicitly specified file(s) are loaded. In pattern files, empty lines and lines starting with `#` are ignored as comments, and leading/trailing whitespace is trimmed. Patterns from pattern files and command-line `-e / --exclude` flags are merged together.
+- **Exclude Patterns & Files**: Exclude patterns (from `-e` / `--exclude`, `--exclude-from` / `--exclude-file`, or `.git-dirstat-ignore`) use `.gitignore`-compatible syntax powered by `doublestar/v4` with brace expansion (`{a,b}`) disabled. Negation (`!`) uses simple per-file last-match-wins evaluation (even after a parent directory rule such as `build/` followed by `!build/keep.go`). Invalid patterns (e.g., `[abc`) are silently treated as non-matching. When `.git-dirstat-ignore` exists at the repository root (top directory only; files in subdirectories are not loaded), its patterns are loaded automatically across `git-dirstat`, `tui`, and `churn`. If `--exclude-from` (or `--exclude-file`) is explicitly specified, `.git-dirstat-ignore` is ignored and only the explicitly specified file(s) are loaded. In pattern files, lines starting with `#` at column 0 are comments (indented `#` is literal), unescaped trailing spaces are stripped, and `\#` / `\!` / `\ ` escapes are preserved. Patterns are evaluated with file-based patterns first, followed by CLI `-e / --exclude` flags (so `-e '!...'` can override file-based exclusions).
 - **Untracked Files**: When analyzing uncommitted changes in the working tree, untracked files are excluded. Only tracked files with staged or unstaged modifications are included.
 - **Zero-Diff Behavior**: When no changes exist:
   - **Table**: Prints table headers and a `TOTAL` row with all zeroes.
@@ -397,6 +397,7 @@ All error messages are written to standard error (`stderr`).
 ## Documentation
 
 - [Tool Specification](docs/git-dirstat-spec.md): Detailed specification and functional requirements.
+- [Exclude Patterns Reference Guide](docs/exclude-patterns-guide.md): `.gitignore`-compatible syntax, evaluation precedence, escaping rules, and examples (Japanese).
 - [Software Design Document](docs/software-design.md): Architectural design, package structure, and data flow.
 - [TUI Colored Diff Preview](docs/tui-colored-diff.md): Design record and architecture for on-demand colored diffs in the interactive TUI.
 - [Known Issues](docs/known-issues.md): Known limitations and workarounds related to `go-git v5` (e.g. `loose-*.pack` handling, symlinked CWD, `relativeworktrees`).

@@ -68,8 +68,8 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
 | `--graph` | | `false` | bool | Display proportional inline change bar graph column |
 | `--stat` | | `false` | bool | Display both percentage and inline bar graph columns |
 | `--workers` | `-W` | `1` | int | Number of concurrent workers for diff calculation (`1` = serial, `0` = auto-scale to CPU cores; must be >= 0) |
-| `--exclude` | `-e` | None | []string | File/path patterns to exclude (doublestar `**` format, multi-value allowed) |
-| `--exclude-from` | | None | []string | Read exclusion patterns from file(s) (one pattern per line, alias: `--exclude-file`). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
+| `--exclude` | `-e` | None | []string | File/path patterns to exclude (`.gitignore`-compatible syntax, evaluated after file-based patterns; multi-value allowed) |
+| `--exclude-from` | | None | []string | Read `.gitignore`-compatible exclusion patterns from file(s) (one pattern per line, alias: `--exclude-file`). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | bool | Suppress ANSI color escapes (auto-disabled if stdout is non-TTY) |
 | `--version` | `-v` | - | - | Print version information and exit |
 | `--help` | `-h` | - | - | Print command usage instructions and exit |
@@ -101,10 +101,16 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
 * Apply exclusions based on provided `--exclude` patterns and/or pattern files passed via `--exclude-from` (alias `--exclude-file`), or automatically from `.git-dirstat-ignore` at the repository root.
   * When neither `--exclude-from` nor `--exclude-file` is explicitly specified, `<repo-root>/.git-dirstat-ignore` is loaded automatically if it exists (across root, `--tree`, `-i` / `tui`, and `churn`). Files named `.git-dirstat-ignore` in subdirectories are ignored.
   * When `--exclude-from` or `--exclude-file` is explicitly specified, `.git-dirstat-ignore` is **not** loaded; only the specified file(s) are used.
-  * Matching is performed using `doublestar` against repository-root-relative paths (e.g. `vendor/**`, `*.lock`).
-  * In pattern files, each line contains one pattern. Empty lines and comment lines (starting with `#`) are ignored. Leading and trailing whitespace is stripped.
-  * Multiple files and CLI flags can be specified together; their patterns are merged.
+  * Matching uses `.gitignore`-compatible syntax powered by `doublestar/v4` against repository-root-relative paths (e.g., `vendor/`, `/vendor/`, `vendor/**`, `src/**.go`, `**/b/c`, `/**`, `!keep.go`).
+    * Brace expansion (`{a,b}`) is disabled; unescaped `{` and `}` are matched literally.
+    * Negation (`!`) uses simple per-file last-match-wins evaluation (e.g., `build/` followed by `!build/keep.go` re-includes `build/keep.go`).
+    * Trailing `/` matches contents under directories of that name (not a regular file with the same name).
+    * Patterns containing `/` (other than a trailing `/`) are anchored to the repository root; patterns without `/` match at any depth (both files and directory subtrees).
+    * Malformed patterns (e.g., `[abc`) are silently treated as non-matching.
+  * In pattern files, each line contains one pattern: lines starting with `#` at column 0 are comments (indented `#` is literal), unescaped trailing spaces are stripped (leading spaces and `\ ` are preserved), CRLF endings are handled, and empty lines are skipped. Escaped leading `\#` and `\!` match literal `#` and `!`.
+  * Multiple files and CLI flags can be specified together; file-based patterns (`.git-dirstat-ignore` or `--exclude-from` / `--exclude-file`) are evaluated first, followed by CLI `-e` / `--exclude` patterns so CLI rules (including `!`) can override file-based exclusions.
   * If an explicitly specified exclude file or an existing `<repo-root>/.git-dirstat-ignore` is unreadable or is a directory, terminate with Exit Code `2`.
+  * For full syntax details, escaping rules, differences from Git's native `.gitignore`, and examples, see [docs/exclude-patterns-guide.md](exclude-patterns-guide.md).
 
 ### 5.3 Relative Pathing & Depth Aggregation
 
@@ -358,8 +364,8 @@ Alias: `git-dirstat hotspot`
 | `--percent` | | `false` | bool | Display percentage column (commit involvement rate or churn share) |
 | `--graph` | | `false` | bool | Display visual proportional bar graph |
 | `--stat` | | `false` | bool | Enable both `--percent` and `--graph` columns |
-| `--exclude` | `-e` | None | []string | Doublestar exclusion patterns |
-| `--exclude-from` | | None | []string | Read exclusion patterns from file (alias: `--exclude-file`) |
+| `--exclude` | `-e` | None | []string | `.gitignore`-compatible exclusion patterns (evaluated after file-based patterns) |
+| `--exclude-from` | | None | []string | Read `.gitignore`-compatible exclusion patterns from file(s) (alias: `--exclude-file`). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | bool | Suppress ANSI color escapes |
 
 #### Output Example (Table with `--stat`)

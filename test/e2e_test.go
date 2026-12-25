@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -461,7 +462,7 @@ func TestE2E_AutoLoadIgnoreFile(t *testing.T) {
 	}
 
 	t.Run("default working tree JSON auto-loads repo-root ignore", func(t *testing.T) {
-		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "# Auto ignore\n  vendor/**  \n\nsrc/gen/**\n")
+		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "# Auto ignore\nvendor/**  \n\nsrc/gen/**\n")
 
 		files := []string{"src/app/main.go", "src/gen/generated.go", "vendor/lib/lib.go"}
 		origContents := make(map[string][]byte, len(files))
@@ -683,6 +684,209 @@ func TestE2E_AutoLoadIgnoreFile(t *testing.T) {
 		paths := parseReportPaths(t, out)
 		if _, ok := paths["docs/guide/"]; ok {
 			t.Errorf("expected docs/guide/ to be excluded, got: %v", paths)
+		}
+	})
+}
+
+func TestE2E_GitignoreExcludeSyntax(t *testing.T) {
+	dir, repo := setupTestRepo(t)
+	defer os.RemoveAll(dir)
+
+	c1 := commitFile(t, repo, dir, "README.md", "# Base\n", "base commit")
+	commitFile(t, repo, dir, "vendor/drop.go", "package vendor\n", "vendor drop")
+	commitFile(t, repo, dir, "vendor/keep.go", "package vendor\n", "vendor keep")
+	commitFile(t, repo, dir, "pkg/vendor/nested.go", "package vendor\n", "nested vendor")
+	commitFile(t, repo, dir, "src/main.go", "package src\n", "src main")
+	commitFile(t, repo, dir, "src/sub/deep.go", "package sub\n", "src sub deep")
+	commitFile(t, repo, dir, "a/b/c/match1.go", "package c\n", "b/c match 1")
+	commitFile(t, repo, dir, "x/b/y/b/c/match2.go", "package c\n", "b/c match 2")
+	commitFile(t, repo, dir, "app.js", "console.log(1)\n", "app js")
+	commitFile(t, repo, dir, "app.ts", "export {}\n", "app ts")
+	commitFile(t, repo, dir, "app.{js,ts}", "literal\n", "app literal braces")
+	commitFile(t, repo, dir, "#hash.txt", "hash\n", "hash file")
+	c2 := commitFile(t, repo, dir, "!bang.txt", "bang\n", "bang file")
+
+	rangeArg := c1.String()[:7] + ".." + c2.String()[:7]
+
+	runJSON := func(t *testing.T, args ...string) model.Report {
+		t.Helper()
+		fullArgs := append([]string{rangeArg, "-d", "5", "-f", "json"}, args...)
+		out, err := runCmdInDir(dir, fullArgs...)
+		if err != nil {
+			t.Fatalf("args %v failed: %v\nOutput: %s", fullArgs, err, out)
+		}
+		var rep model.Report
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("failed to parse json: %v\nOutput: %s", err, out)
+		}
+		return rep
+	}
+
+	entryMap := func(rep model.Report) map[string]int {
+		m := make(map[string]int, len(rep.Entries))
+		for _, e := range rep.Entries {
+			m[e.Path] = e.Files
+		}
+		return m
+	}
+
+	t.Run("default ignore file supports gitignore syntax", func(t *testing.T) {
+		ignorePath := filepath.Join(dir, cmd.DefaultIgnoreFileName)
+		content := "" +
+			"# gitignore syntax test\n" +
+			"vendor/\n" +
+			"!vendor/keep.go\n" +
+			"src/**.go\n" +
+			"**/b/c\n" +
+			"*.{js,ts}\n" +
+			`\#hash.txt` + "\n" +
+			`\!bang.txt` + "\n"
+		if err := os.WriteFile(ignorePath, []byte(content), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(ignorePath) })
+
+		rep := runJSON(t)
+		m := entryMap(rep)
+
+		// vendor/ excludes pkg/vendor/nested.go; !vendor/keep.go keeps only 1 file in vendor/
+		if m["vendor/"] != 1 {
+			t.Errorf("expected vendor/ to have 1 file (keep.go), got entries: %v", m)
+		}
+		if _, ok := m["pkg/vendor/"]; ok {
+			t.Errorf("expected pkg/vendor/ to be excluded by unanchored vendor/, got: %v", m)
+		}
+		// src/**.go excludes src/main.go (root file in src/) but NOT src/sub/deep.go
+		if _, ok := m["src/"]; ok {
+			t.Errorf("expected src/ (src/main.go) to be excluded by src/**.go, got: %v", m)
+		}
+		if m["src/sub/"] != 1 {
+			t.Errorf("expected src/sub/deep.go to remain included, got: %v", m)
+		}
+		// **/b/c excludes both a/b/c/ and x/b/y/b/c/
+		if _, ok := m["a/b/c/"]; ok {
+			t.Errorf("expected a/b/c/ to be excluded by **/b/c, got: %v", m)
+		}
+		if _, ok := m["x/b/y/b/c/"]; ok {
+			t.Errorf("expected x/b/y/b/c/ to be excluded by **/b/c, got: %v", m)
+		}
+		// Root files remaining: ONLY app.js and app.ts
+		// (app.{js,ts}, #hash.txt, !bang.txt are all excluded!)
+		if m["."] != 2 {
+			t.Errorf("expected 2 root files (app.js, app.ts), got entries: %v", m)
+		}
+		if rep.Summary.TotalFiles != 4 {
+			t.Errorf("expected TotalFiles=4 (vendor/keep.go, src/sub/deep.go, app.js, app.ts), got %d (%v)", rep.Summary.TotalFiles, m)
+		}
+	})
+
+	t.Run("exclude-from supports anchored /vendor/ and literal braces", func(t *testing.T) {
+		ignoreFile := filepath.Join(t.TempDir(), "custom.ignore")
+		if err := os.WriteFile(ignoreFile, []byte("/vendor/\n*.{js,ts}\n"), 0644); err != nil {
+			t.Fatalf("failed to write custom ignore file: %v", err)
+		}
+
+		rep := runJSON(t, "--exclude-from", ignoreFile)
+		m := entryMap(rep)
+		if _, ok := m["vendor/"]; ok {
+			t.Errorf("expected root vendor/ to be excluded by /vendor/, got: %v", m)
+		}
+		if m["pkg/vendor/"] != 1 {
+			t.Errorf("expected pkg/vendor/ to remain included with anchored /vendor/, got: %v", m)
+		}
+		// Root files: app.js, app.ts, #hash.txt, !bang.txt = 4 (app.{js,ts} excluded)
+		if m["."] != 4 {
+			t.Errorf("expected 4 root files (only app.{js,ts} excluded), got: %v", m)
+		}
+	})
+
+	t.Run("CLI -e negation overrides .git-dirstat-ignore", func(t *testing.T) {
+		ignorePath := filepath.Join(dir, cmd.DefaultIgnoreFileName)
+		if err := os.WriteFile(ignorePath, []byte("vendor/\n"), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(ignorePath) })
+
+		rep := runJSON(t, "-e", "!vendor/keep.go")
+		m := entryMap(rep)
+		if m["vendor/"] != 1 {
+			t.Errorf("expected CLI -e '!vendor/keep.go' to override .git-dirstat-ignore, got: %v", m)
+		}
+		if _, ok := m["pkg/vendor/"]; ok {
+			t.Errorf("expected pkg/vendor/ to stay excluded, got: %v", m)
+		}
+	})
+
+	t.Run("CLI -e negation overrides --exclude-from", func(t *testing.T) {
+		ignoreFile := filepath.Join(t.TempDir(), "custom.ignore")
+		if err := os.WriteFile(ignoreFile, []byte("vendor/\nsrc/**.go\n"), 0644); err != nil {
+			t.Fatalf("failed to write custom ignore file: %v", err)
+		}
+
+		rep := runJSON(t, "--exclude-from", ignoreFile, "-e", "!vendor/drop.go", "-e", "!src/main.go")
+		m := entryMap(rep)
+		if m["vendor/"] != 1 {
+			t.Errorf("expected CLI -e '!vendor/drop.go' to override --exclude-from, got: %v", m)
+		}
+		if m["src/"] != 1 {
+			t.Errorf("expected CLI -e '!src/main.go' to override --exclude-from, got: %v", m)
+		}
+		if _, ok := m["pkg/vendor/"]; ok {
+			t.Errorf("expected pkg/vendor/ to remain excluded, got: %v", m)
+		}
+	})
+
+	t.Run("CLI -e /** excludes all except negated path", func(t *testing.T) {
+		rep := runJSON(t, "-e", "/**", "-e", "!src/main.go")
+		m := entryMap(rep)
+		if rep.Summary.TotalFiles != 1 || m["src/"] != 1 {
+			t.Errorf("expected only src/main.go (1 file), got TotalFiles=%d entries=%v", rep.Summary.TotalFiles, m)
+		}
+	})
+
+	t.Run("CLI -e escapes for hash and bang", func(t *testing.T) {
+		// `!\#hash.txt` re-includes `#hash.txt`; `\!bang.txt` matches `!bang.txt` (excluded)
+		rep := runJSON(t, "-e", "/**", "-e", `!\#hash.txt`, "-e", `\!bang.txt`)
+		m := entryMap(rep)
+		if rep.Summary.TotalFiles != 1 || m["."] != 1 {
+			t.Errorf("expected 1 root file (#hash.txt), got TotalFiles=%d entries=%v", rep.Summary.TotalFiles, m)
+		}
+	})
+
+	t.Run("escaped trailing space filename", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces from filenames")
+		}
+		spaceDir, spaceRepo := setupTestRepo(t)
+		defer os.RemoveAll(spaceDir)
+
+		s1 := commitFile(t, spaceRepo, spaceDir, "README.md", "# Base\n", "base commit")
+		s2 := commitFile(t, spaceRepo, spaceDir, "trailing ", "space\n", "trailing space file")
+		spaceRange := s1.String()[:7] + ".." + s2.String()[:7]
+
+		runSpaceJSON := func(args ...string) model.Report {
+			t.Helper()
+			fullArgs := append([]string{spaceRange, "-d", "2", "-f", "json"}, args...)
+			out, err := runCmdInDir(spaceDir, fullArgs...)
+			if err != nil {
+				t.Fatalf("args %v failed: %v\nOutput: %s", fullArgs, err, out)
+			}
+			var rep model.Report
+			if err := json.Unmarshal([]byte(out), &rep); err != nil {
+				t.Fatalf("failed to parse json: %v\nOutput: %s", err, out)
+			}
+			return rep
+		}
+
+		ignorePath := filepath.Join(spaceDir, cmd.DefaultIgnoreFileName)
+		if err := os.WriteFile(ignorePath, []byte(`trailing\   `+"\n"), 0644); err != nil {
+			t.Fatalf("failed to write ignore file: %v", err)
+		}
+		if rep := runSpaceJSON(); rep.Summary.TotalFiles != 0 {
+			t.Errorf("expected trailing space file excluded by ignore file, got TotalFiles=%d (%v)", rep.Summary.TotalFiles, rep.Entries)
+		}
+		if rep := runSpaceJSON("-e", `!trailing\ `); rep.Summary.TotalFiles != 1 {
+			t.Errorf("expected CLI -e '!trailing\\ ' to re-include file, got TotalFiles=%d (%v)", rep.Summary.TotalFiles, rep.Entries)
 		}
 	})
 }

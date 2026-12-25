@@ -171,5 +171,5 @@ GitHub / GitLab PR や Issue、`$GITHUB_STEP_SUMMARY` にそのまま貼り付�
 | `--percent` | - | `false` | 全体に占める比率列を表示 |
 | `--graph` | - | `false` | インライン変更バーグラフを表示 |
 | `--stat` | - | `false` | `--percent` と `--graph` を同時に有効化 |
-| `--exclude` | `-e` | - | 集計から除外する glob パターン |
+| `--exclude` | `-e` | - | 集計から除外する `.gitignore` 互換パターン（ファイル由来パターンより後に評価） |
 | `--no-color` | - | `false` | ANSI カラーコードを無効化 |
