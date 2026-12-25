@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-26
+
 ### Changed
 - In TUI right-pane focus (`focusDetail`), `/` now starts incremental right-pane search on scrollable views (`Diff`, `Blame`/`Blame+Date`, `Log Oneline`, `Log Detail`) and falls back to the tree path filter when viewing directory `Details / Files` (or when `DiffLoader` is `nil` outside Log mode); `Esc` now clears an active right-pane search first before returning focus to the tree (`pkg/tui/app.go`).
 - Swapped TUI `b` and `B` blame keybindings so `b` toggles `Blame+Date` (with `YYYY-MM-DD`) and `B` toggles compact `Blame` (without dates), updated Detail-focus Diff/Blame footers to `[b] Blame+Date  [B] Blame`, and updated Tree-focus and Log-mode footers from `[b] Blame` to `[b/B] Blame` consistently with `[l/L] Log` and `[o/O] All` (`pkg/tui/app.go`).
