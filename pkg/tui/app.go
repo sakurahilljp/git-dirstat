@@ -202,6 +202,7 @@ type AppModel struct {
 	activeIsDir              bool
 	lastDiffWidth            int
 	showBlame                bool
+	highlightSameCommit      bool
 	blameCache               map[string]blameCacheEntry
 	blameLoadSeq             int
 	blameLoading             bool
@@ -277,23 +278,24 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 	}
 
 	m := &AppModel{
-		report:            report,
-		opts:              opts,
-		width:             100,
-		height:            30,
-		cursor:            0,
-		sortIndex:         sortIdx,
-		sortFields:        defaultSortFields,
-		filterInput:       ti,
-		detailSearchInput: dti,
-		showHelp:          false,
-		focus:             focusTree,
-		detailViewport:    viewport.New(30, 18),
-		diffCache:         make(map[string]diffCacheEntry),
-		showBlame:         opts.ShowBlameDate && opts.BlameLoader != nil && opts.DiffLoader != nil,
-		blameCache:        make(map[string]blameCacheEntry),
-		logCache:          make(map[logCacheKey]logCacheEntry),
-		commitCache:       make(map[string]commitCacheEntry),
+		report:              report,
+		opts:                opts,
+		width:               100,
+		height:              30,
+		cursor:              0,
+		sortIndex:           sortIdx,
+		sortFields:          defaultSortFields,
+		filterInput:         ti,
+		detailSearchInput:   dti,
+		showHelp:            false,
+		focus:               focusTree,
+		detailViewport:      viewport.New(30, 18),
+		diffCache:           make(map[string]diffCacheEntry),
+		showBlame:           opts.ShowBlameDate && opts.BlameLoader != nil && opts.DiffLoader != nil,
+		highlightSameCommit: true,
+		blameCache:          make(map[string]blameCacheEntry),
+		logCache:            make(map[logCacheKey]logCacheEntry),
+		commitCache:         make(map[string]commitCacheEntry),
 	}
 
 	m.rebuildVisibleNodes()
@@ -1019,6 +1021,25 @@ func (m *AppModel) jumpSameCommitBlock(dir int) tea.Cmd {
 	return m.setDetailCursor(starts[targetIdx])
 }
 
+func (m *AppModel) isBlameViewActive() bool {
+	if !m.showBlame || m.opts.BlameLoader == nil || m.opts.DiffLoader == nil {
+		return false
+	}
+	if m.logMode != logModeNone && m.opts.LogLoader != nil {
+		return false
+	}
+	curr := m.currentNode()
+	return curr != nil && !curr.IsDir
+}
+
+func (m *AppModel) toggleSameCommitHighlight() {
+	if !m.isBlameViewActive() {
+		return
+	}
+	m.highlightSameCommit = !m.highlightSameCommit
+	m.refreshDetailViewport(false)
+}
+
 func (m *AppModel) ensureDetailCursorVisible() {
 	if len(m.detailLineRowStart) == 0 || m.detailCursor < 0 || m.detailCursor >= len(m.detailLineRowStart) {
 		return
@@ -1581,7 +1602,7 @@ func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 		if m.focus == focusDetail {
 			if i == m.detailCursor {
 				hl = rowHighlightCurrent
-			} else if isSameCommitLine(activeLine, m.detailLines[i]) {
+			} else if m.highlightSameCommit && isSameCommitLine(activeLine, m.detailLines[i]) {
 				hl = rowHighlightSameCommit
 			}
 		}
@@ -2035,6 +2056,9 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.setDetailCursor(len(m.detailLines) - 1)
 	case " ":
 		return m, m.toggleCommitDetail()
+	case "h":
+		m.toggleSameCommitHighlight()
+		return m, nil
 	case "b":
 		return m, m.toggleBlameDate()
 	case "B":
@@ -2658,10 +2682,14 @@ func (m *AppModel) renderFooter() string {
 				}
 				bar = fmt.Sprintf(" Focus: %s  |  %s  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys, searchHint)
 			case blameEnabled && m.showBlame:
+				hlHint := "[h] Highlight"
+				if !m.highlightSameCommit {
+					hlHint = "[h] Highlight:off"
+				}
 				if logEnabled {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  %s  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hlHint, searchHint)
 				} else {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame+Date  [B] Blame  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  %s  [Space] Commit  [b] Blame+Date  [B] Blame  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hlHint, searchHint)
 				}
 			case blameEnabled:
 				if logEnabled {
@@ -2715,6 +2743,7 @@ Focus & Detail Navigation (Diff / Blame / Log Pane):
   Tab           Switch focus between Tree (60:40) and Diff/Blame/Log (30:70)
   ↑, k / ↓, j   Move line cursor up / down (bold active line)
   S-↑, K/S-↓, J Jump to prev / next block with same commit ID (Blame)
+  h             Toggle same-commit highlight (Blame)
   u, d          Move half page up / down
   PgUp, PgDn    Move full page up / down
   g, G          Jump to first / last line

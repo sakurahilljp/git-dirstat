@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Evaluates file-based patterns (`.git-dirstat-ignore` or `--exclude-from`) before CLI `-e` / `--exclude` flags so CLI negation rules can override file-based exclusions.
 
 ### Added
+- Added `h` keybinding in TUI right-pane Blame focus (`Blame` / `Blame+Date`) to toggle same-commit background highlighting ON/OFF (`pkg/tui/app.go`).
+  - Defaults to ON and persists across file switches, view-mode switches, and `Tab` focus toggles within the TUI session (no CLI flag added).
+  - When OFF, suppresses `colorSameCommit` blue background, `sameCommitHashStyle` bold hash emphasis, and `--no-color` `*` markers for matching commit and `(local)` lines while keeping the active line cursor and `Shift+↑/↓` / `K`/`J` block jumping active.
+  - Shows `[h] Highlight` / `[h] Highlight:off` in the Blame focus footer (header unchanged) and documents `h` in the `?` help modal.
 - Added vim/less-style incremental search in the TUI right pane (`/` to search, `n`/`N` to jump forward/backward with wrap-around, 2-stage `Esc` to clear then unfocus) across `Diff`, `Blame`/`Blame+Date`, `Log Oneline`, and `Log Detail` views (`pkg/tui/app.go`, `pkg/tui/styles.go`).
   - Case-insensitive plain substring matching (rune-based via `unicode.ToLower`) with wrap-aware highlighting across wrapped display rows.
   - Searches diff lines, blame source body plus visible gutter metadata (excluding line numbers and `│`, or body only when narrow), oneline log rows including untruncated subjects, and detailed log text lines (excluding `───` commit separators).
