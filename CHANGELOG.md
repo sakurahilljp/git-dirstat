@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- In TUI right-pane focus (`focusDetail`), `/` now starts incremental right-pane search on scrollable views (`Diff`, `Blame`/`Blame+Date`, `Log Oneline`, `Log Detail`) and falls back to the tree path filter when viewing directory `Details / Files` (or when `DiffLoader` is `nil` outside Log mode); `Esc` now clears an active right-pane search first before returning focus to the tree (`pkg/tui/app.go`).
 - Swapped TUI `b` and `B` blame keybindings so `b` toggles `Blame+Date` (with `YYYY-MM-DD`) and `B` toggles compact `Blame` (without dates), updated Detail-focus Diff/Blame footers to `[b] Blame+Date  [B] Blame`, and updated Tree-focus and Log-mode footers from `[b] Blame` to `[b/B] Blame` consistently with `[l/L] Log` and `[o/O] All` (`pkg/tui/app.go`).
 - **BREAKING**: Removed the `--blame-date` CLI flag (and `model.Config.ShowBlameDate`) from `git-dirstat` (`-i`) and `git-dirstat tui` (`cmd/root.go`, `cmd/tui.go`, `cmd/args.go`, `pkg/model/options.go`).
   - Passing `--blame-date` now fails as an unknown flag with Exit Code `2`.
@@ -22,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Evaluates file-based patterns (`.git-dirstat-ignore` or `--exclude-from`) before CLI `-e` / `--exclude` flags so CLI negation rules can override file-based exclusions.
 
 ### Added
+- Added vim/less-style incremental search in the TUI right pane (`/` to search, `n`/`N` to jump forward/backward with wrap-around, 2-stage `Esc` to clear then unfocus) across `Diff`, `Blame`/`Blame+Date`, `Log Oneline`, and `Log Detail` views (`pkg/tui/app.go`, `pkg/tui/styles.go`).
+  - Case-insensitive plain substring matching (rune-based via `unicode.ToLower`) with wrap-aware highlighting across wrapped display rows.
+  - Searches diff lines, blame source body plus visible gutter metadata (excluding line numbers and `│`, or body only when narrow), oneline log rows including untruncated subjects, and detailed log text lines (excluding `───` commit separators).
+  - Previews the first match at or after the starting cursor while typing; `Enter` confirms (empty clears), `Esc` cancels and restores prior query and cursor, and `Ctrl+C` quits cleanly.
+  - Clears query on file/directory switch or exiting Log mode onto `Details / Files`, and preserves query across view-mode switches on the same node (including async loads) and `Tab` focus toggles.
+  - Highlights matched substrings with active amber (`214`) vs inactive yellow (`186`) styles in color mode, suppresses inline ANSI styling under `--no-color`, and prioritizes `/<query> [current/total]  |  [n/N] Match  [Esc] Clear` in the right-pane footer.
 - Automatically load `.git-dirstat-ignore` from the repository root directory across `git-dirstat` (including `--tree` and `-i`), `tui`, and `churn` when `--exclude-from` is not explicitly specified (`cmd/args.go`, `cmd/root.go`, `cmd/tui.go`, `cmd/churn.go`).
   - Only the repository root `.git-dirstat-ignore` is loaded; files in subdirectories are ignored.
   - Explicit `--exclude-from` takes precedence over `.git-dirstat-ignore` (when specified, `.git-dirstat-ignore` is not loaded).

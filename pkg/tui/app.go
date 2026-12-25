@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -146,6 +147,17 @@ type detailLogicalLine struct {
 	commitHash string
 }
 
+type textSpan struct {
+	start int // inclusive rune index
+	end   int // exclusive rune index
+}
+
+type styledSegment struct {
+	text       string
+	style      lipgloss.Style
+	searchable bool
+}
+
 type rowHighlight int
 
 const (
@@ -167,47 +179,55 @@ const (
 
 // AppModel is the Bubbletea model for git-dirstat TUI.
 type AppModel struct {
-	report             *model.TreeReport
-	opts               Options
-	width              int
-	height             int
-	cursor             int
-	visibleNodes       []flatNode
-	sortIndex          int
-	sortFields         []string
-	filterInput        textinput.Model
-	isFiltering        bool
-	filterQuery        string
-	showHelp           bool
-	scrollOffset       int
-	focus              paneFocus
-	detailViewport     viewport.Model
-	diffCache          map[string]diffCacheEntry
-	loadSeq            int
-	diffLoading        bool
-	loadingPath        string
-	activeDiffPath     string
-	activeIsDir        bool
-	lastDiffWidth      int
-	showBlame          bool
-	blameCache         map[string]blameCacheEntry
-	blameLoadSeq       int
-	blameLoading       bool
-	blameLoadingPath   string
-	logMode            logMode
-	logCache           map[logCacheKey]logCacheEntry
-	logLoadSeq         int
-	logLoading         bool
-	logLoadingKey      logCacheKey
-	detailCursor       int
-	detailLines        []detailLogicalLine
-	detailLineRowStart []int
-	detailLineRowEnd   []int
-	showCommitDetail   bool
-	commitCache        map[string]commitCacheEntry
-	commitLoadSeq      int
-	commitLoading      bool
-	commitLoadingHash  string
+	report                   *model.TreeReport
+	opts                     Options
+	width                    int
+	height                   int
+	cursor                   int
+	visibleNodes             []flatNode
+	sortIndex                int
+	sortFields               []string
+	filterInput              textinput.Model
+	isFiltering              bool
+	filterQuery              string
+	showHelp                 bool
+	scrollOffset             int
+	focus                    paneFocus
+	detailViewport           viewport.Model
+	diffCache                map[string]diffCacheEntry
+	loadSeq                  int
+	diffLoading              bool
+	loadingPath              string
+	activeDiffPath           string
+	activeIsDir              bool
+	lastDiffWidth            int
+	showBlame                bool
+	blameCache               map[string]blameCacheEntry
+	blameLoadSeq             int
+	blameLoading             bool
+	blameLoadingPath         string
+	logMode                  logMode
+	logCache                 map[logCacheKey]logCacheEntry
+	logLoadSeq               int
+	logLoading               bool
+	logLoadingKey            logCacheKey
+	detailCursor             int
+	detailLines              []detailLogicalLine
+	detailLineRowStart       []int
+	detailLineRowEnd         []int
+	showCommitDetail         bool
+	commitCache              map[string]commitCacheEntry
+	commitLoadSeq            int
+	commitLoading            bool
+	commitLoadingHash        string
+	detailSearchInput        textinput.Model
+	isDetailSearching        bool
+	detailSearchQuery        string
+	detailSearchMatches      []int
+	detailSearchPrevQuery    string
+	detailSearchPrevCursor   int
+	detailSearchAnchorCursor int
+	detailSearchPendingJump  bool
 }
 
 var defaultSortFields = []string{
@@ -232,6 +252,17 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		ti.Cursor.TextStyle = lipgloss.NewStyle()
 	}
 
+	dti := textinput.New()
+	dti.Placeholder = "search..."
+	dti.Prompt = "/ "
+	if opts.NoColor {
+		dti.PromptStyle = lipgloss.NewStyle()
+		dti.TextStyle = lipgloss.NewStyle()
+		dti.PlaceholderStyle = lipgloss.NewStyle()
+		dti.Cursor.Style = lipgloss.NewStyle()
+		dti.Cursor.TextStyle = lipgloss.NewStyle()
+	}
+
 	initialSortField := opts.SortField
 	if initialSortField == "" {
 		initialSortField = model.SortAdded
@@ -246,22 +277,23 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 	}
 
 	m := &AppModel{
-		report:         report,
-		opts:           opts,
-		width:          100,
-		height:         30,
-		cursor:         0,
-		sortIndex:      sortIdx,
-		sortFields:     defaultSortFields,
-		filterInput:    ti,
-		showHelp:       false,
-		focus:          focusTree,
-		detailViewport: viewport.New(30, 18),
-		diffCache:      make(map[string]diffCacheEntry),
-		showBlame:      opts.ShowBlameDate && opts.BlameLoader != nil && opts.DiffLoader != nil,
-		blameCache:     make(map[string]blameCacheEntry),
-		logCache:       make(map[logCacheKey]logCacheEntry),
-		commitCache:    make(map[string]commitCacheEntry),
+		report:            report,
+		opts:              opts,
+		width:             100,
+		height:            30,
+		cursor:            0,
+		sortIndex:         sortIdx,
+		sortFields:        defaultSortFields,
+		filterInput:       ti,
+		detailSearchInput: dti,
+		showHelp:          false,
+		focus:             focusTree,
+		detailViewport:    viewport.New(30, 18),
+		diffCache:         make(map[string]diffCacheEntry),
+		showBlame:         opts.ShowBlameDate && opts.BlameLoader != nil && opts.DiffLoader != nil,
+		blameCache:        make(map[string]blameCacheEntry),
+		logCache:          make(map[logCacheKey]logCacheEntry),
+		commitCache:       make(map[string]commitCacheEntry),
 	}
 
 	m.rebuildVisibleNodes()
@@ -402,10 +434,32 @@ func (m *AppModel) commitDetailPanelHeight(contentHeight int) int {
 	return avail
 }
 
+func (m *AppModel) syncDetailSearchInputWidth() {
+	const maxBadgeReserve = 12 // len("  [No match]")
+	inputWidth := m.width - lipgloss.Width(m.detailSearchInput.Prompt) - maxBadgeReserve - 2
+	if inputWidth < 1 {
+		inputWidth = 1
+	}
+	m.detailSearchInput.Width = inputWidth
+}
+
 func (m *AppModel) syncDetailLayout() {
 	if m.width < minTwoPaneWidth && m.focus == focusDetail {
 		m.focus = focusTree
+		if m.isDetailSearching {
+			m.isDetailSearching = false
+			m.detailSearchInput.Blur()
+			m.detailSearchQuery = m.detailSearchPrevQuery
+			m.detailSearchInput.SetValue(m.detailSearchPrevQuery)
+			m.detailCursor = m.detailSearchPrevCursor
+			m.detailSearchPrevQuery = ""
+			m.detailSearchPrevCursor = 0
+			m.detailSearchAnchorCursor = 0
+			m.detailSearchPendingJump = false
+			m.clampDetailCursor()
+		}
 	}
+	m.syncDetailSearchInputWidth()
 
 	contentHeight, _, _, rightInnerWidth := m.paneDimensions()
 	if rightInnerWidth <= 0 {
@@ -454,6 +508,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.detailLines = nil
 		m.detailLineRowStart = nil
 		m.detailLineRowEnd = nil
+		m.clearDetailSearch()
 		m.resetCommitDetailState()
 		m.detailViewport.SetContent("")
 		m.detailViewport.SetYOffset(0)
@@ -478,6 +533,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 			m.detailLines = nil
 			m.detailLineRowStart = nil
 			m.detailLineRowEnd = nil
+			m.clearDetailSearch()
 			m.resetCommitDetailState()
 			m.detailViewport.SetYOffset(0)
 		}
@@ -494,6 +550,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 
 	if pathChanged {
 		m.detailCursor = 0
+		m.clearDetailSearch()
 		m.resetCommitDetailState()
 		m.syncDetailLayout()
 	}
@@ -522,6 +579,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 			m.detailLines = nil
 			m.detailLineRowStart = nil
 			m.detailLineRowEnd = nil
+			m.detailSearchMatches = nil
 			m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 			m.detailViewport.SetYOffset(0)
 		}
@@ -637,21 +695,26 @@ func (m *AppModel) setLogMode(next logMode) tea.Cmd {
 		m.logLoadSeq++
 		m.logLoading = false
 		m.logLoadingKey = logCacheKey{}
+		if !m.canSearchDetail() {
+			m.clearDetailSearch()
+		}
 		m.syncDetailLayout()
 		m.refreshDetailViewport(true)
+		jumpCmd := m.applyDetailSearchAfterModeChange(modeChanged, m.diffLoading || (m.showBlame && m.blameLoading))
 		m.ensureDetailCursorVisible()
-		return nil
+		return jumpCmd
 	}
 
 	m.syncDetailLayout()
 	logCmd := m.ensureLogLoaded(curr, next == logModeDetail)
 	m.refreshDetailViewport(modeChanged)
+	jumpCmd := m.applyDetailSearchAfterModeChange(modeChanged, m.logLoading)
 	m.ensureDetailCursorVisible()
 	var commitCmd tea.Cmd
 	if next == logModeOneline && m.showCommitDetail {
 		commitCmd = m.ensureSelectedCommitLoaded()
 	}
-	return batchCmds(logCmd, commitCmd)
+	return batchCmds(logCmd, jumpCmd, commitCmd)
 }
 
 func (m *AppModel) toggleLogOneline() tea.Cmd {
@@ -776,17 +839,20 @@ func (m *AppModel) setBlameMode(showBlame, showDate bool) tea.Cmd {
 			m.blameLoadingPath = ""
 		}
 		m.refreshDetailViewport(true)
+		jumpCmd := m.applyDetailSearchAfterModeChange(modeKindChanged, m.diffLoading)
 		m.ensureDetailCursorVisible()
+		var commitCmd tea.Cmd
 		if m.showCommitDetail {
-			return m.ensureSelectedCommitLoaded()
+			commitCmd = m.ensureSelectedCommitLoaded()
 		}
-		return nil
+		return batchCmds(jumpCmd, commitCmd)
 	}
 	blameCmd := m.ensureBlameLoaded(curr)
 	m.refreshDetailViewport(modeKindChanged)
+	jumpCmd := m.applyDetailSearchAfterModeChange(modeKindChanged, m.blameLoading)
 	m.ensureDetailCursorVisible()
 	commitCmd := m.ensureSelectedCommitLoaded()
-	return batchCmds(blameCmd, commitCmd)
+	return batchCmds(blameCmd, jumpCmd, commitCmd)
 }
 
 func (m *AppModel) toggleBlame() tea.Cmd {
@@ -864,6 +930,7 @@ func (m *AppModel) moveDetailCursor(delta int) tea.Cmd {
 		m.ensureDetailCursorVisible()
 		return nil
 	}
+	m.detailSearchPendingJump = false
 	m.detailCursor = next
 	m.refreshDetailViewport(false)
 	m.ensureDetailCursorVisible()
@@ -882,13 +949,30 @@ func (m *AppModel) setDetailCursor(index int) tea.Cmd {
 		index = len(m.detailLines) - 1
 	}
 	if index == m.detailCursor {
+		m.detailSearchPendingJump = false
 		m.ensureDetailCursorVisible()
 		return nil
 	}
+	m.detailSearchPendingJump = false
 	m.detailCursor = index
 	m.refreshDetailViewport(false)
 	m.ensureDetailCursorVisible()
 	return m.ensureSelectedCommitLoaded()
+}
+
+func (m *AppModel) applyDetailSearchAfterModeChange(modeChanged, loading bool) tea.Cmd {
+	if !modeChanged || m.detailSearchQuery == "" {
+		return nil
+	}
+	if loading {
+		m.detailSearchPendingJump = true
+		return nil
+	}
+	m.detailSearchPendingJump = false
+	if len(m.detailSearchMatches) > 0 {
+		return m.setDetailCursor(m.detailSearchMatches[0])
+	}
+	return nil
 }
 
 func sameCommitBlockStarts(lines []detailLogicalLine, active detailLogicalLine) []int {
@@ -991,6 +1075,7 @@ func (m *AppModel) refreshDetailViewport(resetScroll bool) {
 		m.detailLines = nil
 		m.detailLineRowStart = nil
 		m.detailLineRowEnd = nil
+		m.detailSearchMatches = nil
 		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 		if resetScroll {
 			m.detailViewport.SetYOffset(0)
@@ -1029,6 +1114,7 @@ func (m *AppModel) renderLogOnelineContent(curr *model.TreeNode, resetScroll boo
 	m.detailLines = nil
 	m.detailLineRowStart = nil
 	m.detailLineRowEnd = nil
+	m.detailSearchMatches = nil
 
 	entry, ok := m.lookupCachedLog(curr.Path, curr.IsDir, false)
 	if !ok {
@@ -1091,7 +1177,11 @@ func (m *AppModel) renderLogOnelineContent(curr *model.TreeNode, resetScroll boo
 			hl = rowHighlightCurrent
 		}
 		prefix := m.cursorPrefixForLine(hl, true)
-		row := prefix + m.formatLogOnelineRow(c, bodyWidth, hl)
+		rendered, matched := m.formatLogOnelineRow(c, bodyWidth, hl)
+		if matched {
+			m.detailSearchMatches = append(m.detailSearchMatches, i)
+		}
+		row := prefix + rendered
 		m.detailLineRowStart[i] = len(rows)
 		rows = append(rows, m.padHighlightedRow(row, width, hl))
 		m.detailLineRowEnd[i] = len(rows)
@@ -1108,7 +1198,7 @@ func (m *AppModel) renderLogOnelineContent(curr *model.TreeNode, resetScroll boo
 	}
 }
 
-func (m *AppModel) formatLogOnelineRow(c model.LogEntry, width int, hl rowHighlight) string {
+func (m *AppModel) formatLogOnelineRow(c model.LogEntry, width int, hl rowHighlight) (string, bool) {
 	shortHash := c.ShortHash
 	if shortHash == "" {
 		shortHash = shortDisplayHash(c.Hash)
@@ -1124,21 +1214,41 @@ func (m *AppModel) formatLogOnelineRow(c model.LogEntry, width int, hl rowHighli
 		subjectStr = "(no subject)"
 	}
 
-	hashStyled := m.styled(m.styleForHighlight(diffBlameHashStyle, hl), hashStr)
-	sp := m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), " ")
-	dateStyled := m.styled(m.styleForHighlight(diffBlameDateStyle, hl), dateStr)
-	authorStyled := m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), authorStr)
+	hashStyle := m.styleForHighlight(diffBlameHashStyle, hl)
+	spStyle := m.styleForHighlight(diffBlameAuthorStyle, hl)
+	dateStyle := m.styleForHighlight(diffBlameDateStyle, hl)
+	authorStyle := m.styleForHighlight(diffBlameAuthorStyle, hl)
+	matchStyle := m.searchMatchStyleForHighlight(hl)
 
 	metaPlainWidth := blameHashWidth + 1 + blameDateWidth + 1 + blameAuthorWidth + 1
 	if width <= metaPlainWidth {
 		plain := fmt.Sprintf("%s %s %s %s", hashStr, dateStr, authorStr, subjectStr)
-		return m.styled(m.styleForHighlight(diffContextStyle, hl), truncateToWidth(plain, width))
+		visible := truncateToWidth(plain, width)
+		spans := findCaseInsensitiveRuneSpans(visible, m.detailSearchQuery)
+		matched := len(spans) > 0 || len(findCaseInsensitiveRuneSpans(plain, m.detailSearchQuery)) > 0
+		baseStyle := m.styleForHighlight(diffContextStyle, hl)
+		return renderTextWithSpans(visible, baseStyle, matchStyle, spans, m.opts.NoColor), matched
 	}
 
 	availSubject := width - metaPlainWidth
 	subjTrunc := truncateToWidth(subjectStr, availSubject)
-	subjStyled := m.styled(m.styleForHighlight(diffContextStyle, hl), subjTrunc)
-	return hashStyled + sp + dateStyled + sp + authorStyled + sp + subjStyled
+	subjStyle := m.styleForHighlight(diffContextStyle, hl)
+	segs := []styledSegment{
+		{text: hashStr, style: hashStyle, searchable: true},
+		{text: " ", style: spStyle, searchable: true},
+		{text: dateStr, style: dateStyle, searchable: true},
+		{text: " ", style: spStyle, searchable: true},
+		{text: authorStr, style: authorStyle, searchable: true},
+		{text: " ", style: spStyle, searchable: true},
+		{text: subjTrunc, style: subjStyle, searchable: true},
+	}
+	rendered, segMatched := renderSegmentsWithSearch(segs, matchStyle, m.detailSearchQuery, m.opts.NoColor)
+	matched := segMatched
+	if !matched && subjTrunc != subjectStr {
+		fullPlain := fmt.Sprintf("%s %s %s %s", hashStr, dateStr, authorStr, subjectStr)
+		matched = len(findCaseInsensitiveRuneSpans(fullPlain, m.detailSearchQuery)) > 0
+	}
+	return rendered, matched
 }
 
 func (m *AppModel) renderLogDetailContent(curr *model.TreeNode, resetScroll bool) {
@@ -1150,6 +1260,7 @@ func (m *AppModel) renderLogDetailContent(curr *model.TreeNode, resetScroll bool
 	m.detailLines = nil
 	m.detailLineRowStart = nil
 	m.detailLineRowEnd = nil
+	m.detailSearchMatches = nil
 
 	entry, ok := m.lookupCachedLog(curr.Path, curr.IsDir, true)
 	if !ok {
@@ -1195,38 +1306,35 @@ func (m *AppModel) renderLogDetailContent(curr *model.TreeNode, resetScroll bool
 		bodyWidth = 1
 	}
 
-	type styledDetailRow struct {
+	type detailEntry struct {
 		text         string
 		style        lipgloss.Style
+		isSeparator  bool
 		isStats      bool
 		filesChanged int
 		fileWord     string
 		added        int
 		deleted      int
 	}
-	var logicalRows []styledDetailRow
+	var logicalLines []detailEntry
 	sepLine := strings.Repeat("─", bodyWidth)
 
 	for ci, c := range commits {
 		if ci > 0 {
-			logicalRows = append(logicalRows, styledDetailRow{text: sepLine, style: commitDetailSepStyle})
+			logicalLines = append(logicalLines, detailEntry{text: sepLine, style: commitDetailSepStyle, isSeparator: true})
 		}
 
 		headerText := sanitizeBlameField(c.Hash)
 		if !c.Date.IsZero() {
 			headerText += "  " + c.Date.Format("2006-01-02 15:04")
 		}
-		for _, w := range wrapLine(headerText, bodyWidth) {
-			logicalRows = append(logicalRows, styledDetailRow{text: w, style: commitDetailHeaderStyle})
-		}
+		logicalLines = append(logicalLines, detailEntry{text: headerText, style: commitDetailHeaderStyle})
 
 		authorText := "Author: " + sanitizeBlameField(c.AuthorName)
 		if strings.TrimSpace(c.AuthorEmail) != "" {
 			authorText += " <" + sanitizeBlameField(c.AuthorEmail) + ">"
 		}
-		for _, w := range wrapLine(authorText, bodyWidth) {
-			logicalRows = append(logicalRows, styledDetailRow{text: w, style: commitDetailMetaStyle})
-		}
+		logicalLines = append(logicalLines, detailEntry{text: authorText, style: commitDetailMetaStyle})
 
 		if c.StatsLoaded {
 			fileWord := "files"
@@ -1235,7 +1343,9 @@ func (m *AppModel) renderLogDetailContent(curr *model.TreeNode, resetScroll bool
 			}
 			plainStats := fmt.Sprintf("Stats: %d %s changed, +%d / -%d", c.FilesChanged, fileWord, c.Added, c.Deleted)
 			if lipgloss.Width(plainStats) <= bodyWidth {
-				logicalRows = append(logicalRows, styledDetailRow{
+				logicalLines = append(logicalLines, detailEntry{
+					text:         plainStats,
+					style:        commitDetailMetaStyle,
 					isStats:      true,
 					filesChanged: c.FilesChanged,
 					fileWord:     fileWord,
@@ -1243,51 +1353,72 @@ func (m *AppModel) renderLogDetailContent(curr *model.TreeNode, resetScroll bool
 					deleted:      c.Deleted,
 				})
 			} else {
-				for _, w := range wrapLine(plainStats, bodyWidth) {
-					logicalRows = append(logicalRows, styledDetailRow{text: w, style: commitDetailMetaStyle})
-				}
+				logicalLines = append(logicalLines, detailEntry{text: plainStats, style: commitDetailMetaStyle})
 			}
 		}
 
-		logicalRows = append(logicalRows, styledDetailRow{text: "", style: commitDetailBodyStyle})
+		logicalLines = append(logicalLines, detailEntry{text: "", style: commitDetailBodyStyle})
 
 		normalizedMsg := strings.ReplaceAll(strings.ReplaceAll(c.Message, "\r\n", "\n"), "\r", "\n")
 		trimmed := strings.TrimRight(normalizedMsg, "\n")
 		if strings.TrimSpace(trimmed) == "" {
-			logicalRows = append(logicalRows, styledDetailRow{text: "(empty commit message)", style: commitDetailMetaStyle})
+			logicalLines = append(logicalLines, detailEntry{text: "(empty commit message)", style: commitDetailMetaStyle})
 		} else {
 			for _, rl := range strings.Split(trimmed, "\n") {
 				clean := expandTabs(sanitizeDiffLine(rl))
-				for _, w := range wrapLine(clean, bodyWidth) {
-					logicalRows = append(logicalRows, styledDetailRow{text: w, style: commitDetailBodyStyle})
-				}
+				logicalLines = append(logicalLines, detailEntry{text: clean, style: commitDetailBodyStyle})
 			}
 		}
 	}
 
-	m.detailLines = make([]detailLogicalLine, len(logicalRows))
-	m.detailLineRowStart = make([]int, len(logicalRows))
-	m.detailLineRowEnd = make([]int, len(logicalRows))
+	m.detailLines = make([]detailLogicalLine, len(logicalLines))
+	m.detailLineRowStart = make([]int, len(logicalLines))
+	m.detailLineRowEnd = make([]int, len(logicalLines))
 	m.clampDetailCursor()
 
-	rows := make([]string, 0, len(logicalRows)+1)
-	for i, lr := range logicalRows {
+	rows := make([]string, 0, len(logicalLines)+1)
+	for i, lr := range logicalLines {
 		hl := rowHighlightNone
 		if m.focus == focusDetail && i == m.detailCursor {
 			hl = rowHighlightCurrent
 		}
-		prefix := m.cursorPrefixForLine(hl, true)
-		var rendered string
-		if lr.isStats {
-			rendered = m.styled(m.styleForHighlight(commitDetailMetaStyle, hl), fmt.Sprintf("Stats: %d %s changed, ", lr.filesChanged, lr.fileWord)) +
-				m.styled(m.styleForHighlight(diffAddedStyle, hl), fmt.Sprintf("+%d", lr.added)) +
-				m.styled(m.styleForHighlight(commitDetailMetaStyle, hl), " / ") +
-				m.styled(m.styleForHighlight(diffDeletedStyle, hl), fmt.Sprintf("-%d", lr.deleted))
-		} else {
-			rendered = m.styled(m.styleForHighlight(lr.style, hl), lr.text)
-		}
+		matchStyle := m.searchMatchStyleForHighlight(hl)
 		m.detailLineRowStart[i] = len(rows)
-		rows = append(rows, m.padHighlightedRow(prefix+rendered, width, hl))
+
+		switch {
+		case lr.isSeparator:
+			prefix := m.cursorPrefixForLine(hl, true)
+			rendered := m.styled(m.styleForHighlight(lr.style, hl), lr.text)
+			rows = append(rows, m.padHighlightedRow(prefix+rendered, width, hl))
+		case lr.isStats:
+			metaStyle := m.styleForHighlight(commitDetailMetaStyle, hl)
+			addStyle := m.styleForHighlight(diffAddedStyle, hl)
+			delStyle := m.styleForHighlight(diffDeletedStyle, hl)
+			segs := []styledSegment{
+				{text: fmt.Sprintf("Stats: %d %s changed, ", lr.filesChanged, lr.fileWord), style: metaStyle, searchable: true},
+				{text: fmt.Sprintf("+%d", lr.added), style: addStyle, searchable: true},
+				{text: " / ", style: metaStyle, searchable: true},
+				{text: fmt.Sprintf("-%d", lr.deleted), style: delStyle, searchable: true},
+			}
+			rendered, matched := renderSegmentsWithSearch(segs, matchStyle, m.detailSearchQuery, m.opts.NoColor)
+			if matched {
+				m.detailSearchMatches = append(m.detailSearchMatches, i)
+			}
+			prefix := m.cursorPrefixForLine(hl, true)
+			rows = append(rows, m.padHighlightedRow(prefix+rendered, width, hl))
+		default:
+			spans := findCaseInsensitiveRuneSpans(lr.text, m.detailSearchQuery)
+			if len(spans) > 0 {
+				m.detailSearchMatches = append(m.detailSearchMatches, i)
+			}
+			wrappedLines, wrappedSpans := wrapLineWithSpans(lr.text, bodyWidth, spans)
+			baseStyle := m.styleForHighlight(lr.style, hl)
+			for wi, wrapped := range wrappedLines {
+				prefix := m.cursorPrefixForLine(hl, wi == 0)
+				rendered := renderTextWithSpans(wrapped, baseStyle, matchStyle, wrappedSpans[wi], m.opts.NoColor)
+				rows = append(rows, m.padHighlightedRow(prefix+rendered, width, hl))
+			}
+		}
 		m.detailLineRowEnd[i] = len(rows)
 	}
 
@@ -1350,6 +1481,7 @@ func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 	m.detailLines = nil
 	m.detailLineRowStart = nil
 	m.detailLineRowEnd = nil
+	m.detailSearchMatches = nil
 
 	if m.blameLoading && m.blameLoadingPath == path {
 		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading blame..."))
@@ -1453,27 +1585,30 @@ func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 				hl = rowHighlightSameCommit
 			}
 		}
-		cleanText := sanitizeDiffLine(sl.Text)
-		wrappedLines := wrapLine(expandTabs(cleanText), bodyWidth)
+		expanded := expandTabs(sanitizeDiffLine(sl.Text))
+		bodySpans := findCaseInsensitiveRuneSpans(expanded, m.detailSearchQuery)
+		wrappedLines, wrappedSpans := wrapLineWithSpans(expanded, bodyWidth, bodySpans)
 
 		bodyStyle := diffContextStyle
 		if sl.IsLocal {
 			bodyStyle = diffAddedStyle
 		}
 		bodyStyle = m.styleForHighlight(bodyStyle, hl)
+		matchStyle := m.searchMatchStyleForHighlight(hl)
 
+		gutterMatched := false
 		m.detailLineRowStart[i] = len(rows)
 		for wi, wrapped := range wrappedLines {
 			prefix := m.cursorPrefixForLine(hl, wi == 0)
-			styledBody := m.styled(bodyStyle, wrapped)
+			styledBody := renderTextWithSpans(wrapped, bodyStyle, matchStyle, wrappedSpans[wi], m.opts.NoColor)
 			var row string
 			if useGutter {
 				var gutter string
 				if wi == 0 {
 					if sl.IsLocal {
-						gutter = m.formatSourceBlameLocal(showDate, sl.LineNo, lineNoWidth, hl)
+						gutter, gutterMatched = m.formatSourceBlameLocal(showDate, sl.LineNo, lineNoWidth, hl)
 					} else {
-						gutter = m.formatSourceBlameMeta(sl.Blame, showDate, sl.LineNo, lineNoWidth, hl)
+						gutter, gutterMatched = m.formatSourceBlameMeta(sl.Blame, showDate, sl.LineNo, lineNoWidth, hl)
 					}
 				} else {
 					gutter = m.formatSourceBlameBlank(showDate, lineNoWidth, hl)
@@ -1483,6 +1618,9 @@ func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 				row = prefix + styledBody
 			}
 			rows = append(rows, m.padHighlightedRow(row, width, hl))
+		}
+		if (useGutter && gutterMatched) || len(bodySpans) > 0 {
+			m.detailSearchMatches = append(m.detailSearchMatches, i)
 		}
 		m.detailLineRowEnd[i] = len(rows)
 	}
@@ -1502,6 +1640,7 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 	m.detailLines = nil
 	m.detailLineRowStart = nil
 	m.detailLineRowEnd = nil
+	m.detailSearchMatches = nil
 
 	var rows []string
 	if entry.err != nil {
@@ -1602,11 +1741,17 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 				hl = rowHighlightCurrent
 			}
 			style := m.styleForHighlight(m.styleForDiffLine(kinds[i]), hl)
-			wrappedLines := wrapLine(expandTabs(clean), bodyWidth)
+			matchStyle := m.searchMatchStyleForHighlight(hl)
+			expanded := expandTabs(clean)
+			spans := findCaseInsensitiveRuneSpans(expanded, m.detailSearchQuery)
+			if len(spans) > 0 {
+				m.detailSearchMatches = append(m.detailSearchMatches, i)
+			}
+			wrappedLines, wrappedSpans := wrapLineWithSpans(expanded, bodyWidth, spans)
 			m.detailLineRowStart[i] = len(rows)
 			for wi, wrapped := range wrappedLines {
 				prefix := m.cursorPrefixForLine(hl, wi == 0)
-				row := prefix + m.styled(style, wrapped)
+				row := prefix + renderTextWithSpans(wrapped, style, matchStyle, wrappedSpans[wi], m.opts.NoColor)
 				rows = append(rows, m.padHighlightedRow(row, width, hl))
 			}
 			m.detailLineRowEnd[i] = len(rows)
@@ -1653,8 +1798,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.renderActiveDetail(msg.path, m.diffCache[msg.path], true)
+		jumpCmd := m.applyPendingDetailSearchJump()
 		m.ensureDetailCursorVisible()
-		return m, m.ensureSelectedCommitLoaded()
+		return m, batchCmds(jumpCmd, m.ensureSelectedCommitLoaded())
 
 	case blameLoadedMsg:
 		m.blameCache[msg.path] = blameCacheEntry{
@@ -1673,14 +1819,18 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.logMode != logModeNone {
 			return m, nil
 		}
+		var jumpCmd tea.Cmd
 		if m.showBlame || m.showCommitDetail {
 			m.refreshDetailViewport(false)
+			if m.showBlame {
+				jumpCmd = m.applyPendingDetailSearchJump()
+			}
 			m.ensureDetailCursorVisible()
 		}
 		if m.showCommitDetail {
-			return m, m.ensureSelectedCommitLoaded()
+			return m, batchCmds(jumpCmd, m.ensureSelectedCommitLoaded())
 		}
-		return m, nil
+		return m, jumpCmd
 
 	case commitLoadedMsg:
 		m.commitCache[msg.hash] = commitCacheEntry{
@@ -1710,10 +1860,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.logLoadingKey = logCacheKey{}
 		if m.logMode != logModeNone {
 			m.refreshDetailViewport(true)
+			jumpCmd := m.applyPendingDetailSearchJump()
 			m.ensureDetailCursorVisible()
 			if m.logMode == logModeOneline && m.showCommitDetail {
-				return m, m.ensureSelectedCommitLoaded()
+				return m, batchCmds(jumpCmd, m.ensureSelectedCommitLoaded())
 			}
+			return m, jumpCmd
 		}
 		return m, nil
 
@@ -1732,6 +1884,58 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.filterQuery = m.filterInput.Value()
 				m.rebuildVisibleNodes()
 				return m, tea.Batch(cmd, m.onSelectionChanged())
+			}
+		}
+
+		if m.isDetailSearching {
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+			case "enter":
+				m.isDetailSearching = false
+				m.detailSearchInput.Blur()
+				m.detailSearchQuery = m.detailSearchInput.Value()
+				m.detailSearchPendingJump = false
+				m.refreshDetailViewport(false)
+				m.ensureDetailCursorVisible()
+				return m, m.ensureSelectedCommitLoaded()
+			case "esc":
+				m.isDetailSearching = false
+				m.detailSearchInput.Blur()
+				m.detailSearchQuery = m.detailSearchPrevQuery
+				m.detailSearchInput.SetValue(m.detailSearchPrevQuery)
+				m.detailCursor = m.detailSearchPrevCursor
+				m.detailSearchPendingJump = false
+				m.clampDetailCursor()
+				m.refreshDetailViewport(false)
+				m.ensureDetailCursorVisible()
+				return m, m.ensureSelectedCommitLoaded()
+			default:
+				var cmd tea.Cmd
+				m.syncDetailSearchInputWidth()
+				m.detailSearchInput, cmd = m.detailSearchInput.Update(msg)
+				m.detailSearchQuery = m.detailSearchInput.Value()
+				m.detailSearchPendingJump = false
+				prevCursor := m.detailCursor
+				m.refreshDetailViewport(false)
+				target := m.detailSearchAnchorCursor
+				if m.detailSearchQuery != "" && len(m.detailSearchMatches) > 0 {
+					target = firstMatchAtOrAfter(m.detailSearchMatches, m.detailSearchAnchorCursor)
+				}
+				if target < 0 {
+					target = 0
+				}
+				if len(m.detailLines) > 0 && target >= len(m.detailLines) {
+					target = len(m.detailLines) - 1
+				} else if len(m.detailLines) == 0 {
+					target = 0
+				}
+				m.detailCursor = target
+				if m.detailCursor != prevCursor {
+					m.refreshDetailViewport(false)
+				}
+				m.ensureDetailCursorVisible()
+				return m, batchCmds(cmd, m.ensureSelectedCommitLoaded())
 			}
 		}
 
@@ -1778,10 +1982,20 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
+		if m.detailSearchQuery != "" {
+			m.clearDetailSearch()
+			m.refreshDetailViewport(false)
+			return m, nil
+		}
 		m.focus = focusTree
 		m.syncDetailLayout()
 		m.refreshDetailViewport(false)
 		return m, nil
+
+	case "n":
+		return m, m.jumpDetailSearchMatch(1)
+	case "N":
+		return m, m.jumpDetailSearchMatch(-1)
 
 	case "up", "k":
 		return m, m.moveDetailCursor(-1)
@@ -1830,6 +2044,9 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "L":
 		return m, m.toggleLogDetail()
 	case "/":
+		if m.canSearchDetail() {
+			return m, m.startDetailSearch()
+		}
 		m.focus = focusTree
 		m.syncDetailLayout()
 		m.refreshDetailViewport(false)
@@ -2390,47 +2607,73 @@ func (m *AppModel) renderFooter() string {
 		return view
 	}
 
+	if m.isDetailSearching {
+		badge := m.detailSearchStatusBadge()
+		view := m.detailSearchInput.View()
+		if m.opts.NoColor {
+			view = ansiEscapePattern.ReplaceAllString(view, "")
+		}
+		if badge != "" {
+			badgeText := badge
+			if !m.opts.NoColor {
+				badgeText = diffMetaStyle.Render(badge)
+			}
+			view = view + "  " + badgeText
+		}
+		return view
+	}
+
 	blameEnabled := m.opts.BlameLoader != nil && m.opts.DiffLoader != nil
 	logEnabled := m.opts.LogLoader != nil
 	var bar string
 	if m.focus == focusDetail {
-		focusLabel := "Diff"
-		if logEnabled && m.logMode != logModeNone {
-			focusLabel = "Log"
-		} else if m.showBlame && blameEnabled {
-			focusLabel = "Blame"
-		}
-		curr := m.currentNode()
-		blameSwitchable := blameEnabled && curr != nil && !curr.IsDir
-		switch {
-		case logEnabled && m.logMode == logModeOneline:
-			logKeys := "[↑/↓/j/k] Line  [Space] Commit  [l] Log  [L] Detail"
-			if blameSwitchable {
-				logKeys += "  [b/B] Blame"
+		if m.detailSearchQuery != "" {
+			displayQuery := truncateToWidth(sanitizeBlameField(m.detailSearchQuery), 20)
+			badge := m.detailSearchStatusBadge()
+			bar = fmt.Sprintf(" /%s %s  |  [n/N] Match  [Esc] Clear  [/] Search  [Tab] Tree  [?] Help  [q] Quit", displayQuery, badge)
+		} else {
+			focusLabel := "Diff"
+			if logEnabled && m.logMode != logModeNone {
+				focusLabel = "Log"
+			} else if m.showBlame && blameEnabled {
+				focusLabel = "Blame"
 			}
-			bar = fmt.Sprintf(" Focus: %s  |  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys)
-		case logEnabled && m.logMode == logModeDetail:
-			logKeys := "[↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [l] Log  [L] Detail"
-			if blameSwitchable {
-				logKeys += "  [b/B] Blame"
+			curr := m.currentNode()
+			blameSwitchable := blameEnabled && curr != nil && !curr.IsDir
+			searchHint := "[/] Filter"
+			if m.canSearchDetail() {
+				searchHint = "[/] Search"
 			}
-			bar = fmt.Sprintf(" Focus: %s  |  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys)
-		case blameEnabled && m.showBlame:
-			if logEnabled {
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
-			} else {
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame+Date  [B] Blame  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
+			switch {
+			case logEnabled && m.logMode == logModeOneline:
+				logKeys := "[↑/↓/j/k] Line  [Space] Commit  [l] Log  [L] Detail"
+				if blameSwitchable {
+					logKeys += "  [b/B] Blame"
+				}
+				bar = fmt.Sprintf(" Focus: %s  |  %s  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys, searchHint)
+			case logEnabled && m.logMode == logModeDetail:
+				logKeys := "[↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [l] Log  [L] Detail"
+				if blameSwitchable {
+					logKeys += "  [b/B] Blame"
+				}
+				bar = fmt.Sprintf(" Focus: %s  |  %s  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys, searchHint)
+			case blameEnabled && m.showBlame:
+				if logEnabled {
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, searchHint)
+				} else {
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  [Space] Commit  [b] Blame+Date  [B] Blame  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, searchHint)
+				}
+			case blameEnabled:
+				if logEnabled {
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, searchHint)
+				} else {
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, searchHint)
+				}
+			case logEnabled:
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, searchHint)
+			default:
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, searchHint)
 			}
-		case blameEnabled:
-			if logEnabled {
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel)
-			} else {
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
-			}
-		case logEnabled:
-			bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
-		default:
-			bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  [/] Filter  [?] Help  [q] Quit", focusLabel)
 		}
 	} else {
 		sortText := fmt.Sprintf("Sort: %s", m.opts.SortField)
@@ -2476,7 +2719,9 @@ Focus & Detail Navigation (Diff / Blame / Log Pane):
   PgUp, PgDn    Move full page up / down
   g, G          Jump to first / last line
   Space         Toggle commit detail panel (Diff / Blame / Oneline Log)
-  Esc           Return focus to Tree pane
+  /             Search in Diff / Blame / Log pane
+  n, N          Jump to next / previous search match
+  Esc           Clear search / return focus to Tree pane
 
 Display & Options:
   b             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)
@@ -2486,7 +2731,7 @@ Display & Options:
   s             Cycle sort field (added, deleted, net, percent, files, path)
   p             Toggle percentage column
   g             Toggle bar graph column (in Tree pane)
-  /             Filter tree by path
+  /             Filter tree by path (Tree) / Search content (Detail)
   Esc           Clear filter / close modal
   ?             Toggle this help modal
   q, Ctrl+C     Quit application
@@ -2810,14 +3055,20 @@ func (m *AppModel) padHighlightedRow(row string, width int, hl rowHighlight) str
 	return row
 }
 
-func (m *AppModel) formatSourceBlameMeta(bl model.BlameLine, showDate bool, lineNo, lineNoWidth int, hl rowHighlight) string {
+func (m *AppModel) formatSourceBlameMeta(bl model.BlameLine, showDate bool, lineNo, lineNoWidth int, hl rowHighlight) (string, bool) {
 	lineNoStr := padLeftToWidth(strconv.Itoa(lineNo), lineNoWidth)
-	lineNoStyled := m.styled(m.styleForHighlight(blameLineNoStyle, hl), lineNoStr)
-	sep := m.styled(m.styleForHighlight(diffBlameSepStyle, hl), blameSep)
+	lineNoStyle := m.styleForHighlight(blameLineNoStyle, hl)
+	sepStyle := m.styleForHighlight(diffBlameSepStyle, hl)
+	matchStyle := m.searchMatchStyleForHighlight(hl)
 
 	if bl.Hash == "" {
 		pad := strings.Repeat(" ", blamePrefixWidth(showDate)+1)
-		return m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), pad) + lineNoStyled + sep
+		segs := []styledSegment{
+			{text: pad, style: m.styleForHighlight(diffBlameAuthorStyle, hl), searchable: false},
+			{text: lineNoStr, style: lineNoStyle, searchable: false},
+			{text: blameSep, style: sepStyle, searchable: false},
+		}
+		return renderSegmentsWithSearch(segs, matchStyle, m.detailSearchQuery, m.opts.NoColor)
 	}
 	hashStr := padRightToWidth(sanitizeBlameField(bl.Hash), blameHashWidth)
 	authorStr := padRightToWidth(sanitizeBlameField(bl.AuthorName), blameAuthorWidth)
@@ -2825,30 +3076,43 @@ func (m *AppModel) formatSourceBlameMeta(bl model.BlameLine, showDate bool, line
 	if hl == rowHighlightSameCommit && !m.opts.NoColor {
 		hashStyle = sameCommitHashStyle
 	}
-	hashStyled := m.styled(hashStyle, hashStr)
-	authorStyled := m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), authorStr)
-	sp := m.styled(m.styleForHighlight(diffBlameAuthorStyle, hl), " ")
+	spStyle := m.styleForHighlight(diffBlameAuthorStyle, hl)
+	authorStyle := m.styleForHighlight(diffBlameAuthorStyle, hl)
 
-	if !showDate {
-		return hashStyled + sp + authorStyled + sp + lineNoStyled + sep
+	segs := make([]styledSegment, 0, 8)
+	segs = append(segs, styledSegment{text: hashStr, style: hashStyle, searchable: true})
+	segs = append(segs, styledSegment{text: " ", style: spStyle, searchable: true})
+	if showDate {
+		dateText := strings.Repeat(" ", blameDateWidth)
+		if !bl.Date.IsZero() {
+			dateText = bl.Date.Format("2006-01-02")
+		}
+		segs = append(segs, styledSegment{text: dateText, style: m.styleForHighlight(diffBlameDateStyle, hl), searchable: true})
+		segs = append(segs, styledSegment{text: " ", style: spStyle, searchable: true})
 	}
-
-	dateText := strings.Repeat(" ", blameDateWidth)
-	if !bl.Date.IsZero() {
-		dateText = bl.Date.Format("2006-01-02")
-	}
-	dateStyled := m.styled(m.styleForHighlight(diffBlameDateStyle, hl), dateText)
-	return hashStyled + sp + dateStyled + sp + authorStyled + sp + lineNoStyled + sep
+	segs = append(segs,
+		styledSegment{text: authorStr, style: authorStyle, searchable: true},
+		styledSegment{text: " ", style: spStyle, searchable: false},
+		styledSegment{text: lineNoStr, style: lineNoStyle, searchable: false},
+		styledSegment{text: blameSep, style: sepStyle, searchable: false},
+	)
+	return renderSegmentsWithSearch(segs, matchStyle, m.detailSearchQuery, m.opts.NoColor)
 }
 
-func (m *AppModel) formatSourceBlameLocal(showDate bool, lineNo, lineNoWidth int, hl rowHighlight) string {
+func (m *AppModel) formatSourceBlameLocal(showDate bool, lineNo, lineNoWidth int, hl rowHighlight) (string, bool) {
 	label := padRightToWidth(blameLocalLabel, blamePrefixWidth(showDate))
 	lineNoStr := padLeftToWidth(strconv.Itoa(lineNo), lineNoWidth)
-	localStyled := m.styled(m.styleForHighlight(diffBlameLocalStyle, hl), label)
-	sp := m.styled(m.styleForHighlight(diffBlameLocalStyle, hl), " ")
-	lineNoStyled := m.styled(m.styleForHighlight(blameLineNoStyle, hl), lineNoStr)
-	sep := m.styled(m.styleForHighlight(diffBlameSepStyle, hl), blameSep)
-	return localStyled + sp + lineNoStyled + sep
+	localStyle := m.styleForHighlight(diffBlameLocalStyle, hl)
+	lineNoStyle := m.styleForHighlight(blameLineNoStyle, hl)
+	sepStyle := m.styleForHighlight(diffBlameSepStyle, hl)
+	matchStyle := m.searchMatchStyleForHighlight(hl)
+	segs := []styledSegment{
+		{text: label, style: localStyle, searchable: true},
+		{text: " ", style: localStyle, searchable: false},
+		{text: lineNoStr, style: lineNoStyle, searchable: false},
+		{text: blameSep, style: sepStyle, searchable: false},
+	}
+	return renderSegmentsWithSearch(segs, matchStyle, m.detailSearchQuery, m.opts.NoColor)
 }
 
 func (m *AppModel) formatSourceBlameBlank(showDate bool, lineNoWidth int, hl rowHighlight) string {
@@ -2860,4 +3124,291 @@ func sanitizeBlameField(s string) string {
 	s = sanitizeDiffLine(s)
 	s = strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
 	return expandTabs(s)
+}
+
+func findCaseInsensitiveRuneSpans(text, query string) []textSpan {
+	if query == "" || text == "" {
+		return nil
+	}
+	textRunes := []rune(text)
+	queryRunes := []rune(query)
+	if len(queryRunes) == 0 || len(textRunes) < len(queryRunes) {
+		return nil
+	}
+	lowerText := make([]rune, len(textRunes))
+	for i, r := range textRunes {
+		lowerText[i] = unicode.ToLower(r)
+	}
+	lowerQuery := make([]rune, len(queryRunes))
+	for i, r := range queryRunes {
+		lowerQuery[i] = unicode.ToLower(r)
+	}
+	var spans []textSpan
+	qLen := len(lowerQuery)
+	for i := 0; i <= len(lowerText)-qLen; {
+		matched := true
+		for j := 0; j < qLen; j++ {
+			if lowerText[i+j] != lowerQuery[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			spans = append(spans, textSpan{start: i, end: i + qLen})
+			i += qLen
+		} else {
+			i++
+		}
+	}
+	return spans
+}
+
+func projectSpans(spans []textSpan, chunkStart, chunkEnd int) []textSpan {
+	if len(spans) == 0 || chunkEnd <= chunkStart {
+		return nil
+	}
+	var out []textSpan
+	for _, sp := range spans {
+		if sp.end <= chunkStart {
+			continue
+		}
+		if sp.start >= chunkEnd {
+			break
+		}
+		s := sp.start
+		if s < chunkStart {
+			s = chunkStart
+		}
+		e := sp.end
+		if e > chunkEnd {
+			e = chunkEnd
+		}
+		if e > s {
+			out = append(out, textSpan{start: s - chunkStart, end: e - chunkStart})
+		}
+	}
+	return out
+}
+
+func wrapLineWithSpans(s string, maxWidth int, spans []textSpan) ([]string, [][]textSpan) {
+	if maxWidth <= 0 || s == "" || lipgloss.Width(s) <= maxWidth {
+		if len(spans) > 0 {
+			return []string{s}, [][]textSpan{spans}
+		}
+		return []string{s}, [][]textSpan{nil}
+	}
+
+	runes := []rune(s)
+	var lines []string
+	var lineSpans [][]textSpan
+	chunkStart := 0
+	curWidth := 0
+
+	for i, r := range runes {
+		rw := lipgloss.Width(string(r))
+		if rw <= 0 {
+			continue
+		}
+		if curWidth > 0 && curWidth+rw > maxWidth {
+			lines = append(lines, string(runes[chunkStart:i]))
+			lineSpans = append(lineSpans, projectSpans(spans, chunkStart, i))
+			chunkStart = i
+			curWidth = 0
+		}
+		curWidth += rw
+	}
+
+	if chunkStart < len(runes) || len(lines) == 0 {
+		lines = append(lines, string(runes[chunkStart:]))
+		lineSpans = append(lineSpans, projectSpans(spans, chunkStart, len(runes)))
+	}
+	return lines, lineSpans
+}
+
+func renderTextWithSpans(text string, baseStyle, matchStyle lipgloss.Style, spans []textSpan, noColor bool) string {
+	if noColor {
+		return text
+	}
+	if len(spans) == 0 {
+		return baseStyle.Render(text)
+	}
+	runes := []rune(text)
+	var b strings.Builder
+	pos := 0
+	for _, sp := range spans {
+		start := sp.start
+		end := sp.end
+		if start < pos {
+			start = pos
+		}
+		if end > len(runes) {
+			end = len(runes)
+		}
+		if start >= end {
+			continue
+		}
+		if start > pos {
+			b.WriteString(baseStyle.Render(string(runes[pos:start])))
+		}
+		b.WriteString(matchStyle.Render(string(runes[start:end])))
+		pos = end
+	}
+	if pos < len(runes) {
+		b.WriteString(baseStyle.Render(string(runes[pos:])))
+	}
+	return b.String()
+}
+
+func renderSegmentsWithSearch(segs []styledSegment, matchStyle lipgloss.Style, query string, noColor bool) (string, bool) {
+	var b strings.Builder
+	matched := false
+	for i := 0; i < len(segs); {
+		if !segs[i].searchable {
+			if noColor {
+				b.WriteString(segs[i].text)
+			} else {
+				b.WriteString(segs[i].style.Render(segs[i].text))
+			}
+			i++
+			continue
+		}
+		j := i
+		var joined strings.Builder
+		type segRange struct {
+			start int
+			end   int
+		}
+		ranges := make([]segRange, 0, 4)
+		runeOffset := 0
+		for j < len(segs) && segs[j].searchable {
+			joined.WriteString(segs[j].text)
+			segLen := len([]rune(segs[j].text))
+			ranges = append(ranges, segRange{start: runeOffset, end: runeOffset + segLen})
+			runeOffset += segLen
+			j++
+		}
+		spans := findCaseInsensitiveRuneSpans(joined.String(), query)
+		if len(spans) > 0 {
+			matched = true
+		}
+		for k := i; k < j; k++ {
+			rg := ranges[k-i]
+			segSpans := projectSpans(spans, rg.start, rg.end)
+			b.WriteString(renderTextWithSpans(segs[k].text, segs[k].style, matchStyle, segSpans, noColor))
+		}
+		i = j
+	}
+	return b.String(), matched
+}
+
+func firstMatchAtOrAfter(matches []int, anchor int) int {
+	if len(matches) == 0 {
+		return 0
+	}
+	for _, idx := range matches {
+		if idx >= anchor {
+			return idx
+		}
+	}
+	return matches[0]
+}
+
+func (m *AppModel) searchMatchStyleForHighlight(hl rowHighlight) lipgloss.Style {
+	if hl == rowHighlightCurrent {
+		return searchMatchActiveStyle
+	}
+	return searchMatchStyle
+}
+
+func (m *AppModel) canSearchDetail() bool {
+	curr := m.currentNode()
+	if curr == nil {
+		return false
+	}
+	if m.logMode != logModeNone && m.opts.LogLoader != nil {
+		return true
+	}
+	return !curr.IsDir && m.opts.DiffLoader != nil
+}
+
+func (m *AppModel) clearDetailSearch() {
+	m.isDetailSearching = false
+	m.detailSearchInput.Blur()
+	m.detailSearchInput.SetValue("")
+	m.detailSearchQuery = ""
+	m.detailSearchMatches = nil
+	m.detailSearchPrevQuery = ""
+	m.detailSearchPrevCursor = 0
+	m.detailSearchAnchorCursor = 0
+	m.detailSearchPendingJump = false
+}
+
+func (m *AppModel) startDetailSearch() tea.Cmd {
+	m.detailSearchPrevQuery = m.detailSearchQuery
+	m.detailSearchPrevCursor = m.detailCursor
+	m.detailSearchAnchorCursor = m.detailCursor
+	m.detailSearchPendingJump = false
+	m.isDetailSearching = true
+	m.detailSearchQuery = ""
+	m.syncDetailSearchInputWidth()
+	m.detailSearchInput.SetValue("")
+	m.detailSearchInput.Focus()
+	m.refreshDetailViewport(false)
+	return textinput.Blink
+}
+
+func (m *AppModel) jumpDetailSearchMatch(dir int) tea.Cmd {
+	if m.detailSearchQuery == "" || len(m.detailSearchMatches) == 0 {
+		return nil
+	}
+	m.detailSearchPendingJump = false
+	var target int
+	if dir >= 0 {
+		target = m.detailSearchMatches[0]
+		for _, idx := range m.detailSearchMatches {
+			if idx > m.detailCursor {
+				target = idx
+				break
+			}
+		}
+	} else {
+		target = m.detailSearchMatches[len(m.detailSearchMatches)-1]
+		for i := len(m.detailSearchMatches) - 1; i >= 0; i-- {
+			if m.detailSearchMatches[i] < m.detailCursor {
+				target = m.detailSearchMatches[i]
+				break
+			}
+		}
+	}
+	return m.setDetailCursor(target)
+}
+
+func (m *AppModel) applyPendingDetailSearchJump() tea.Cmd {
+	if !m.detailSearchPendingJump || m.isDetailSearching {
+		return nil
+	}
+	m.detailSearchPendingJump = false
+	if m.detailSearchQuery == "" || len(m.detailSearchMatches) == 0 {
+		return nil
+	}
+	return m.setDetailCursor(m.detailSearchMatches[0])
+}
+
+func (m *AppModel) detailSearchStatusBadge() string {
+	if m.detailSearchQuery == "" {
+		return ""
+	}
+	total := len(m.detailSearchMatches)
+	if total == 0 {
+		if m.isDetailSearching {
+			return "[No match]"
+		}
+		return "[0/0]"
+	}
+	for i, idx := range m.detailSearchMatches {
+		if idx == m.detailCursor {
+			return fmt.Sprintf("[%d/%d]", i+1, total)
+		}
+	}
+	return fmt.Sprintf("[-/%d]", total)
 }

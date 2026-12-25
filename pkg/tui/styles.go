@@ -128,6 +128,16 @@ var (
 				Foreground(lipgloss.Color("221")).
 				Background(colorSameCommit)
 
+	// Detail Search Match Highlight Styles
+	searchMatchActiveStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("16")).
+				Background(lipgloss.Color("214"))
+
+	searchMatchStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("16")).
+				Background(lipgloss.Color("186"))
+
 	// Status / Footer Bar Styles
 	statusBarStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("250")).
