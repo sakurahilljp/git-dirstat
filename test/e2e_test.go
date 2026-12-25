@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -77,6 +78,38 @@ func runCmdInDir(dir string, args ...string) (string, error) {
 
 	err := root.Execute()
 	return outBuf.String(), err
+}
+
+func buildTestBinary(t *testing.T) string {
+	t.Helper()
+	binName := "git-dirstat"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	buildCmd := exec.Command("go", "build", "-o", binPath, "..")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build test binary: %v\nOutput: %s", err, out)
+	}
+	return binPath
+}
+
+func runBinaryInDir(t *testing.T, binPath, dir string, args ...string) (string, string, int) {
+	t.Helper()
+	c := exec.Command(binPath, args...)
+	c.Dir = dir
+	var stdout, stderr bytes.Buffer
+	c.Stdout = &stdout
+	c.Stderr = &stderr
+	err := c.Run()
+	if err == nil {
+		return stdout.String(), stderr.String(), 0
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("failed to execute test binary %s %v: %v", binPath, args, err)
+	}
+	return stdout.String(), stderr.String(), exitErr.ExitCode()
 }
 
 func TestE2E_Comprehensive(t *testing.T) {
@@ -588,24 +621,44 @@ func TestE2E_AutoLoadIgnoreFile(t *testing.T) {
 		})
 	})
 
-	t.Run("explicit --exclude-from and --exclude-file suppress repo-root ignore", func(t *testing.T) {
+	t.Run("explicit --exclude-from suppresses repo-root ignore", func(t *testing.T) {
 		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "vendor/**\n")
 		explicitFile := writeExternalIgnore(t, "docs/**\n")
 
-		for _, flagName := range []string{"--exclude-from", "--exclude-file"} {
-			t.Run(flagName, func(t *testing.T) {
-				out, err := runCmdInDir(dir, rangeArg, flagName, explicitFile, "-d", "2", "-f", "json")
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				paths := parseReportPaths(t, out)
-				if paths["vendor/lib/"] != 1 {
-					t.Errorf("expected vendor/lib/ NOT to be excluded when %s is set, got: %v", flagName, paths)
-				}
-				if _, ok := paths["docs/guide/"]; ok {
-					t.Errorf("expected docs/guide/ to be excluded by %s, got: %v", flagName, paths)
-				}
-			})
+		out, err := runCmdInDir(dir, rangeArg, "--exclude-from", explicitFile, "-d", "2", "-f", "json")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		paths := parseReportPaths(t, out)
+		if paths["vendor/lib/"] != 1 {
+			t.Errorf("expected vendor/lib/ NOT to be excluded when --exclude-from is set, got: %v", paths)
+		}
+		if _, ok := paths["docs/guide/"]; ok {
+			t.Errorf("expected docs/guide/ to be excluded by --exclude-from, got: %v", paths)
+		}
+	})
+
+	t.Run("removed --exclude-file flag fails with exit code 2", func(t *testing.T) {
+		explicitFile := writeExternalIgnore(t, "docs/**\n")
+
+		_, err := runCmdInDir(dir, rangeArg, "--exclude-file", explicitFile, "-d", "2", "-f", "json")
+		if err == nil {
+			t.Fatalf("expected error for removed --exclude-file flag, got nil")
+		}
+		if !strings.Contains(err.Error(), "unknown flag: --exclude-file") {
+			t.Errorf("expected unknown flag error, got: %v", err)
+		}
+
+		binPath := buildTestBinary(t)
+		stdout, stderr, code := runBinaryInDir(t, binPath, dir, rangeArg, "--exclude-file", explicitFile, "-d", "2", "-f", "json")
+		if code != 2 {
+			t.Errorf("expected exit code 2, got %d (stdout=%q, stderr=%q)", code, stdout, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("expected empty stdout on unknown flag error, got %q", stdout)
+		}
+		if !strings.Contains(stderr, "unknown flag: --exclude-file") {
+			t.Errorf("expected stderr to mention unknown flag --exclude-file, got %q", stderr)
 		}
 	})
 
@@ -642,18 +695,16 @@ func TestE2E_AutoLoadIgnoreFile(t *testing.T) {
 		}
 
 		explicitFile := writeExternalIgnore(t, "docs/**\n")
-		for _, flagName := range []string{"--exclude-from", "--exclude-file"} {
-			out, err := runCmdInDir(dir, rangeArg, flagName, explicitFile, "-d", "2", "-f", "json")
-			if err != nil {
-				t.Fatalf("expected %s to override directory ignore file, got error: %v", flagName, err)
-			}
-			paths := parseReportPaths(t, out)
-			if paths["vendor/lib/"] != 1 {
-				t.Errorf("%s: expected vendor/lib/ to be included, got: %v", flagName, paths)
-			}
-			if _, ok := paths["docs/guide/"]; ok {
-				t.Errorf("%s: expected docs/guide/ to be excluded, got: %v", flagName, paths)
-			}
+		out, err := runCmdInDir(dir, rangeArg, "--exclude-from", explicitFile, "-d", "2", "-f", "json")
+		if err != nil {
+			t.Fatalf("expected --exclude-from to override directory ignore file, got error: %v", err)
+		}
+		paths := parseReportPaths(t, out)
+		if paths["vendor/lib/"] != 1 {
+			t.Errorf("expected vendor/lib/ to be included, got: %v", paths)
+		}
+		if _, ok := paths["docs/guide/"]; ok {
+			t.Errorf("expected docs/guide/ to be excluded, got: %v", paths)
 		}
 	})
 

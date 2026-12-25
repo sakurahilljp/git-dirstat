@@ -42,7 +42,6 @@ func NewTUICommand() *cobra.Command {
 	tuiCmd.Flags().BoolVarP(&reverseFlag, "reverse", "r", false, "Sort in ascending order (default: descending)")
 	tuiCmd.Flags().StringArrayP("exclude", "e", []string{}, "File/path patterns to exclude (.gitignore syntax)")
 	tuiCmd.Flags().StringArray("exclude-from", []string{}, "File containing .gitignore-compatible patterns to exclude (one per line)")
-	tuiCmd.Flags().StringArray("exclude-file", []string{}, "Alias for --exclude-from")
 	tuiCmd.Flags().BoolVar(&noColorFlag, "no-color", false, "Suppress ANSI color escapes")
 	tuiCmd.Flags().BoolVar(&percentFlag, "percent", false, "Show change percentage column")
 	tuiCmd.Flags().BoolVar(&graphFlag, "graph", false, "Show inline change bar graph")

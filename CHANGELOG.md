@@ -8,17 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **BREAKING**: Changed exclude pattern syntax across `.git-dirstat-ignore`, `--exclude-from` / `--exclude-file`, and `-e` / `--exclude` to `.gitignore`-compatible rules powered by `doublestar/v4` (`pkg/filter/filter.go`, `cmd/args.go`, `cmd/churn.go`, `cmd/root.go`, `cmd/tui.go`).
+- **BREAKING**: Removed the `--exclude-file` alias and unified exclude pattern file loading onto `--exclude-from` across `git-dirstat`, `tui`, and `churn` (`cmd/args.go`, `cmd/churn.go`, `cmd/root.go`, `cmd/tui.go`).
+  - Passing `--exclude-file` now fails as an unknown flag with Exit Code `2`.
+  - Eliminates the ordering ambiguity when mixing `--exclude-from` and `--exclude-file`.
+- **BREAKING**: Changed exclude pattern syntax across `.git-dirstat-ignore`, `--exclude-from`, and `-e` / `--exclude` to `.gitignore`-compatible rules powered by `doublestar/v4` (`pkg/filter/filter.go`, `cmd/args.go`, `cmd/churn.go`, `cmd/root.go`, `cmd/tui.go`).
   - Supports negation (`!`) with per-file last-match-wins evaluation (e.g., `build/` followed by `!build/keep.go`), trailing `/` directory matching (`vendor/`), leading `/` anchoring (`/vendor/` vs `vendor/`), basename matching across directories (`vendor`, `*.log`), `**` patterns (`/**`, `src/**.go`, `**/b/c`, `vendor/**`), and `\#` / `\!` / `\ ` escapes.
   - Disables `doublestar` brace expansion (`{a,b}` is now treated literally).
   - Treats only unescaped `#` at column 0 as a comment line in pattern files (indented `#` is no longer a comment) and strips only unescaped trailing spaces (preserving leading spaces and `\ `).
-  - Evaluates file-based patterns (`.git-dirstat-ignore` or `--exclude-from` / `--exclude-file`) before CLI `-e` / `--exclude` flags so CLI negation rules can override file-based exclusions.
+  - Evaluates file-based patterns (`.git-dirstat-ignore` or `--exclude-from`) before CLI `-e` / `--exclude` flags so CLI negation rules can override file-based exclusions.
 
 ### Added
-- Automatically load `.git-dirstat-ignore` from the repository root directory across `git-dirstat` (including `--tree` and `-i`), `tui`, and `churn` when neither `--exclude-from` nor `--exclude-file` is explicitly specified (`cmd/args.go`, `cmd/root.go`, `cmd/tui.go`, `cmd/churn.go`).
+- Automatically load `.git-dirstat-ignore` from the repository root directory across `git-dirstat` (including `--tree` and `-i`), `tui`, and `churn` when `--exclude-from` is not explicitly specified (`cmd/args.go`, `cmd/root.go`, `cmd/tui.go`, `cmd/churn.go`).
   - Only the repository root `.git-dirstat-ignore` is loaded; files in subdirectories are ignored.
-  - Explicit `--exclude-from` / `--exclude-file` takes precedence over `.git-dirstat-ignore` (when specified, `.git-dirstat-ignore` is not loaded).
-  - Reuses the existing pattern file format (`filter.LoadPatternsFromFile`), merges patterns with `-e` / `--exclude`, silently ignores missing files (including dangling symlinks), and returns Exit Code `2` if the file is unreadable or is a directory.
+  - Explicit `--exclude-from` takes precedence over `.git-dirstat-ignore` (when specified, `.git-dirstat-ignore` is not loaded).
+  - Merges patterns with `-e` / `--exclude`, silently ignores missing files (including dangling symlinks), and returns Exit Code `2` if the file is unreadable or is a directory.
 
 ## [0.9.0] - 2026-12-25
 

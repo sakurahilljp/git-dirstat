@@ -69,7 +69,7 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
 | `--stat` | | `false` | bool | Display both percentage and inline bar graph columns |
 | `--workers` | `-W` | `1` | int | Number of concurrent workers for diff calculation (`1` = serial, `0` = auto-scale to CPU cores; must be >= 0) |
 | `--exclude` | `-e` | None | []string | File/path patterns to exclude (`.gitignore`-compatible syntax, evaluated after file-based patterns; multi-value allowed) |
-| `--exclude-from` | | None | []string | Read `.gitignore`-compatible exclusion patterns from file(s) (one pattern per line, alias: `--exclude-file`). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
+| `--exclude-from` | | None | []string | Read `.gitignore`-compatible exclusion patterns from file(s) (one pattern per line). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | bool | Suppress ANSI color escapes (auto-disabled if stdout is non-TTY) |
 | `--version` | `-v` | - | - | Print version information and exit |
 | `--help` | `-h` | - | - | Print command usage instructions and exit |
@@ -98,9 +98,9 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
 ### 5.2 Target Filtering & Exclusions
 
 * Evaluate each file path against normalized `--target`. Files outside the base directory boundary are discarded prior to aggregation.
-* Apply exclusions based on provided `--exclude` patterns and/or pattern files passed via `--exclude-from` (alias `--exclude-file`), or automatically from `.git-dirstat-ignore` at the repository root.
-  * When neither `--exclude-from` nor `--exclude-file` is explicitly specified, `<repo-root>/.git-dirstat-ignore` is loaded automatically if it exists (across root, `--tree`, `-i` / `tui`, and `churn`). Files named `.git-dirstat-ignore` in subdirectories are ignored.
-  * When `--exclude-from` or `--exclude-file` is explicitly specified, `.git-dirstat-ignore` is **not** loaded; only the specified file(s) are used.
+* Apply exclusions based on provided `--exclude` patterns and/or pattern files passed via `--exclude-from`, or automatically from `.git-dirstat-ignore` at the repository root.
+  * When `--exclude-from` is not explicitly specified, `<repo-root>/.git-dirstat-ignore` is loaded automatically if it exists (across root, `--tree`, `-i` / `tui`, and `churn`). Files named `.git-dirstat-ignore` in subdirectories are ignored.
+  * When `--exclude-from` is explicitly specified, `.git-dirstat-ignore` is **not** loaded; only the specified file(s) are used.
   * Matching uses `.gitignore`-compatible syntax powered by `doublestar/v4` against repository-root-relative paths (e.g., `vendor/`, `/vendor/`, `vendor/**`, `src/**.go`, `**/b/c`, `/**`, `!keep.go`).
     * Brace expansion (`{a,b}`) is disabled; unescaped `{` and `}` are matched literally.
     * Negation (`!`) uses simple per-file last-match-wins evaluation (e.g., `build/` followed by `!build/keep.go` re-includes `build/keep.go`).
@@ -108,7 +108,7 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
     * Patterns containing `/` (other than a trailing `/`) are anchored to the repository root; patterns without `/` match at any depth (both files and directory subtrees).
     * Malformed patterns (e.g., `[abc`) are silently treated as non-matching.
   * In pattern files, each line contains one pattern: lines starting with `#` at column 0 are comments (indented `#` is literal), unescaped trailing spaces are stripped (leading spaces and `\ ` are preserved), CRLF endings are handled, and empty lines are skipped. Escaped leading `\#` and `\!` match literal `#` and `!`.
-  * Multiple files and CLI flags can be specified together; file-based patterns (`.git-dirstat-ignore` or `--exclude-from` / `--exclude-file`) are evaluated first, followed by CLI `-e` / `--exclude` patterns so CLI rules (including `!`) can override file-based exclusions.
+  * Multiple files and CLI flags can be specified together; file-based patterns (`.git-dirstat-ignore` or `--exclude-from`) are evaluated first, followed by CLI `-e` / `--exclude` patterns so CLI rules (including `!`) can override file-based exclusions.
   * If an explicitly specified exclude file or an existing `<repo-root>/.git-dirstat-ignore` is unreadable or is a directory, terminate with Exit Code `2`.
   * For full syntax details, escaping rules, differences from Git's native `.gitignore`, and examples, see [docs/exclude-patterns-guide.md](exclude-patterns-guide.md).
 
@@ -308,7 +308,7 @@ All errors are reported to `stderr`.
 | --- | --- | --- |
 | `0` | Success | Operation completed successfully (including zero diffs) |
 | `1` | Git / Runtime | `.git` repository not found, repository has no commits, broken ref, invalid commit hash, or no common ancestor in `...` range |
-| `2` | User Input | Invalid argument, malformed range notation, combining range syntax with extra commits, `--depth < 1`, `--workers < 0`, unrecognized flag, conflicting `-t` and `-- <path>`, unreadable exclude pattern file (via `--exclude-from` / `--exclude-file` or `<repo-root>/.git-dirstat-ignore`), or running interactive TUI in a non-terminal environment |
+| `2` | User Input | Invalid argument, malformed range notation, combining range syntax with extra commits, `--depth < 1`, `--workers < 0`, unrecognized flag, conflicting `-t` and `-- <path>`, unreadable exclude pattern file (via `--exclude-from` or `<repo-root>/.git-dirstat-ignore`), or running interactive TUI in a non-terminal environment |
 
 ---
 
@@ -365,7 +365,7 @@ Alias: `git-dirstat hotspot`
 | `--graph` | | `false` | bool | Display visual proportional bar graph |
 | `--stat` | | `false` | bool | Enable both `--percent` and `--graph` columns |
 | `--exclude` | `-e` | None | []string | `.gitignore`-compatible exclusion patterns (evaluated after file-based patterns) |
-| `--exclude-from` | | None | []string | Read `.gitignore`-compatible exclusion patterns from file(s) (alias: `--exclude-file`). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
+| `--exclude-from` | | None | []string | Read `.gitignore`-compatible exclusion patterns from file(s). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | bool | Suppress ANSI color escapes |
 
 #### Output Example (Table with `--stat`)

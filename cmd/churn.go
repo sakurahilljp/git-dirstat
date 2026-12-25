@@ -159,7 +159,6 @@ Examples:
 	flags.BoolVar(&statFlag, "stat", false, "enable both --percent and --graph")
 	flags.StringArrayP("exclude", "e", []string{}, ".gitignore-compatible pattern to exclude (can be specified multiple times)")
 	flags.StringArray("exclude-from", []string{}, "file containing .gitignore-compatible exclude patterns")
-	flags.StringArray("exclude-file", []string{}, "alias for --exclude-from")
 
 	return churnCmd
 }
@@ -240,11 +239,9 @@ func parseAndValidateChurn(cmd *cobra.Command, args []string) (*model.ChurnConfi
 
 	cliExclude, _ := cmd.Flags().GetStringArray("exclude")
 	excludeFrom, _ := cmd.Flags().GetStringArray("exclude-from")
-	excludeFile, _ := cmd.Flags().GetStringArray("exclude-file")
 
-	allExcludeFiles := append(excludeFrom, excludeFile...)
 	exclude := make([]string, 0, len(cliExclude))
-	for _, ef := range allExcludeFiles {
+	for _, ef := range excludeFrom {
 		patterns, err := filter.LoadPatternsFromFile(ef)
 		if err != nil {
 			return nil, model.NewInputError("failed to read exclude file %q: %w", ef, err)

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,7 +25,6 @@ func newTestCmd() *cobra.Command {
 	cmd.Flags().StringP("format", "f", "table", "Format")
 	cmd.Flags().StringArrayP("exclude", "e", []string{}, "Exclude patterns")
 	cmd.Flags().StringArray("exclude-from", []string{}, "Exclude from file")
-	cmd.Flags().StringArray("exclude-file", []string{}, "Exclude file alias")
 	cmd.Flags().Bool("no-color", false, "No color")
 	cmd.Flags().Bool("percent", false, "Show percent")
 	cmd.Flags().Bool("graph", false, "Show graph")
@@ -303,8 +303,9 @@ func TestParseAndValidate_ExcludeFile(t *testing.T) {
 	}
 
 	cmd := newTestCmd()
-	cmd.SetArgs([]string{"--exclude-from", file1, "--exclude-file", file2, "-e", "*.tmp"})
-	if err := cmd.ParseFlags([]string{"--exclude-from", file1, "--exclude-file", file2, "-e", "*.tmp"}); err != nil {
+	args := []string{"--exclude-from", file1, "--exclude-from", file2, "-e", "*.tmp"}
+	cmd.SetArgs(args)
+	if err := cmd.ParseFlags(args); err != nil {
 		t.Fatalf("failed to parse flags: %v", err)
 	}
 
@@ -317,6 +318,51 @@ func TestParseAndValidate_ExcludeFile(t *testing.T) {
 	if !reflect.DeepEqual(cfg.Exclude, expectedExclude) {
 		t.Errorf("got Exclude %v, want %v", cfg.Exclude, expectedExclude)
 	}
+
+	t.Run("repeatable --exclude-from preserves flag order before CLI -e", func(t *testing.T) {
+		revCmd := newTestCmd()
+		revArgs := []string{"--exclude-from", file2, "--exclude-from", file1, "-e", "*.tmp"}
+		if err := revCmd.ParseFlags(revArgs); err != nil {
+			t.Fatalf("failed to parse flags: %v", err)
+		}
+		revCfg, err := ParseAndValidate(revCmd, []string{})
+		if err != nil {
+			t.Fatalf("ParseAndValidate failed: %v", err)
+		}
+		wantRev := []string{"node_modules/**", "vendor/**", "*.log", "*.tmp"}
+		if !reflect.DeepEqual(revCfg.Exclude, wantRev) {
+			t.Errorf("got Exclude %v, want %v", revCfg.Exclude, wantRev)
+		}
+
+		// Second --exclude-from negation overrides first; CLI -e overrides both.
+		overrideFile := filepath.Join(tempDir, ".ignore-override")
+		if err := os.WriteFile(overrideFile, []byte("!vendor/keep.go\nvendor/special.go\n"), 0644); err != nil {
+			t.Fatalf("failed to write overrideFile: %v", err)
+		}
+		negCmd := newTestCmd()
+		negArgs := []string{"--exclude-from", file1, "--exclude-from", overrideFile, "-e", "!vendor/special.go"}
+		if err := negCmd.ParseFlags(negArgs); err != nil {
+			t.Fatalf("failed to parse flags: %v", err)
+		}
+		negCfg, err := ParseAndValidate(negCmd, []string{})
+		if err != nil {
+			t.Fatalf("ParseAndValidate failed: %v", err)
+		}
+		wantNeg := []string{"vendor/**", "*.log", "!vendor/keep.go", "vendor/special.go", "!vendor/special.go"}
+		if !reflect.DeepEqual(negCfg.Exclude, wantNeg) {
+			t.Errorf("got Exclude %v, want %v", negCfg.Exclude, wantNeg)
+		}
+		pf := filter.NewPathFilter("", negCfg.Exclude)
+		if pf.IsExcluded("vendor/keep.go") {
+			t.Errorf("expected second --exclude-from '!vendor/keep.go' to override first file exclusion")
+		}
+		if pf.IsExcluded("vendor/special.go") {
+			t.Errorf("expected CLI -e '!vendor/special.go' to override both files")
+		}
+		if !pf.IsExcluded("vendor/drop.go") {
+			t.Errorf("expected vendor/drop.go to remain excluded")
+		}
+	})
 
 	// Verify CLI -e '!...' overrides file-based exclusion in PathFilter (last match wins)
 	overrideCmd := newTestCmd()
@@ -1318,8 +1364,8 @@ func TestResolveExcludePatterns(t *testing.T) {
 		}
 
 		minimal := &cobra.Command{Use: "minimal"}
-		if minimal.Flags().Lookup("exclude-from") != nil || minimal.Flags().Lookup("exclude-file") != nil {
-			t.Fatalf("minimal command should not define exclude-from or exclude-file flags")
+		if minimal.Flags().Lookup("exclude-from") != nil {
+			t.Fatalf("minimal command should not define exclude-from flag")
 		}
 
 		got, err := resolveExcludePatterns(minimal, repoRoot, []string{"*.tmp"})
@@ -1332,8 +1378,7 @@ func TestResolveExcludePatterns(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit flags suppress auto-loading even for invalid default ignore", func(t *testing.T) {
-		explicitFlags := []string{"--exclude-from", "--exclude-file"}
+	t.Run("explicit --exclude-from suppresses auto-loading even for invalid default ignore", func(t *testing.T) {
 		ignoreStates := []struct {
 			name  string
 			setup func(t *testing.T, repoRoot string)
@@ -1369,26 +1414,24 @@ func TestResolveExcludePatterns(t *testing.T) {
 			},
 		}
 
-		for _, flagName := range explicitFlags {
-			for _, state := range ignoreStates {
-				t.Run(flagName+" with "+state.name, func(t *testing.T) {
-					repoRoot := t.TempDir()
-					state.setup(t, repoRoot)
+		for _, state := range ignoreStates {
+			t.Run(state.name, func(t *testing.T) {
+				repoRoot := t.TempDir()
+				state.setup(t, repoRoot)
 
-					cmd := NewRootCommand()
-					if err := cmd.ParseFlags([]string{flagName, "explicit.ignore"}); err != nil {
-						t.Fatalf("ParseFlags failed: %v", err)
-					}
-					existing := []string{"*.tmp", "docs/**"}
-					got, err := resolveExcludePatterns(cmd, repoRoot, existing)
-					if err != nil {
-						t.Fatalf("expected explicit %s to bypass default ignore file, got error: %v", flagName, err)
-					}
-					if !reflect.DeepEqual(got, existing) {
-						t.Errorf("got %v, want %v", got, existing)
-					}
-				})
-			}
+				cmd := NewRootCommand()
+				if err := cmd.ParseFlags([]string{"--exclude-from", "explicit.ignore"}); err != nil {
+					t.Fatalf("ParseFlags failed: %v", err)
+				}
+				existing := []string{"*.tmp", "docs/**"}
+				got, err := resolveExcludePatterns(cmd, repoRoot, existing)
+				if err != nil {
+					t.Fatalf("expected explicit --exclude-from to bypass default ignore file, got error: %v", err)
+				}
+				if !reflect.DeepEqual(got, existing) {
+					t.Errorf("got %v, want %v", got, existing)
+				}
+			})
 		}
 	})
 
@@ -1428,31 +1471,29 @@ func TestResolveExcludePatterns(t *testing.T) {
 					}
 				})
 
-				for _, flagName := range []string{"--exclude-from", "--exclude-file"} {
-					t.Run("explicit "+flagName+" suppresses default ignore", func(t *testing.T) {
-						repoRoot := t.TempDir()
-						if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte("vendor/**\n"), 0644); err != nil {
-							t.Fatalf("failed to write ignore file: %v", err)
-						}
+				t.Run("explicit --exclude-from suppresses default ignore", func(t *testing.T) {
+					repoRoot := t.TempDir()
+					if err := os.WriteFile(filepath.Join(repoRoot, DefaultIgnoreFileName), []byte("vendor/**\n"), 0644); err != nil {
+						t.Fatalf("failed to write ignore file: %v", err)
+					}
 
-						cmd := b.new()
-						if err := cmd.ParseFlags([]string{flagName, "custom.ignore", "-e", "*.tmp"}); err != nil {
-							t.Fatalf("ParseFlags failed: %v", err)
-						}
-						exclude, err := cmd.Flags().GetStringArray("exclude")
-						if err != nil {
-							t.Fatalf("GetStringArray(exclude) failed: %v", err)
-						}
-						got, err := resolveExcludePatterns(cmd, repoRoot, exclude)
-						if err != nil {
-							t.Fatalf("unexpected error: %v", err)
-						}
-						want := []string{"*.tmp"}
-						if !reflect.DeepEqual(got, want) {
-							t.Errorf("got %v, want %v", got, want)
-						}
-					})
-				}
+					cmd := b.new()
+					if err := cmd.ParseFlags([]string{"--exclude-from", "custom.ignore", "-e", "*.tmp"}); err != nil {
+						t.Fatalf("ParseFlags failed: %v", err)
+					}
+					exclude, err := cmd.Flags().GetStringArray("exclude")
+					if err != nil {
+						t.Fatalf("GetStringArray(exclude) failed: %v", err)
+					}
+					got, err := resolveExcludePatterns(cmd, repoRoot, exclude)
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					want := []string{"*.tmp"}
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("got %v, want %v", got, want)
+					}
+				})
 
 				t.Run("directory default ignore returns ExitCode 2", func(t *testing.T) {
 					repoRoot := t.TempDir()
@@ -1494,7 +1535,7 @@ func TestParseAndValidateChurn_ExcludeOrdering(t *testing.T) {
 	churnCmd := NewChurnCommand()
 	args := []string{
 		"--exclude-from", file1,
-		"--exclude-file", file2,
+		"--exclude-from", file2,
 		"-e", "!vendor/keep.go",
 		"-e", "*.tmp",
 	}
@@ -1520,11 +1561,31 @@ func TestParseAndValidateChurn_ExcludeOrdering(t *testing.T) {
 		t.Errorf("expected vendor/drop.go to stay excluded")
 	}
 	if !pf.IsExcluded("build/out.js") {
-		t.Errorf("expected build/out.js to be excluded by --exclude-file")
+		t.Errorf("expected build/out.js to be excluded by second --exclude-from")
 	}
 	if !pf.IsExcluded("cache.tmp") {
 		t.Errorf("expected cache.tmp to be excluded by CLI -e")
 	}
+
+	t.Run("reversed repeatable --exclude-from preserves flag order before CLI -e", func(t *testing.T) {
+		revCmd := NewChurnCommand()
+		revArgs := []string{
+			"--exclude-from", file2,
+			"--exclude-from", file1,
+			"-e", "*.tmp",
+		}
+		if err := revCmd.ParseFlags(revArgs); err != nil {
+			t.Fatalf("ParseFlags failed: %v", err)
+		}
+		revCfg, err := parseAndValidateChurn(revCmd, revCmd.Flags().Args())
+		if err != nil {
+			t.Fatalf("parseAndValidateChurn failed: %v", err)
+		}
+		wantRev := []string{"build/", "vendor/", "*.log", "*.tmp"}
+		if !reflect.DeepEqual(revCfg.Exclude, wantRev) {
+			t.Errorf("got Exclude %v, want %v", revCfg.Exclude, wantRev)
+		}
+	})
 
 	t.Run("default empty exclude slice is non-nil", func(t *testing.T) {
 		emptyCmd := NewChurnCommand()
@@ -1536,4 +1597,46 @@ func TestParseAndValidateChurn_ExcludeOrdering(t *testing.T) {
 			t.Errorf("got Exclude %#v, want empty non-nil slice", emptyCfg.Exclude)
 		}
 	})
+}
+
+func TestExcludeFileFlagRemoved(t *testing.T) {
+	commands := []struct {
+		name string
+		new  func() *cobra.Command
+		args []string
+	}{
+		{name: "root", new: NewRootCommand, args: []string{"--exclude-file", "ignore.txt"}},
+		{name: "tui", new: NewTUICommand, args: []string{"tui", "--exclude-file", "ignore.txt"}},
+		{name: "churn", new: NewChurnCommand, args: []string{"churn", "--exclude-file", "ignore.txt"}},
+	}
+
+	for _, tc := range commands {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.new()
+			if c.Flags().Lookup("exclude-file") != nil {
+				t.Errorf("%s command should not register --exclude-file flag", tc.name)
+			}
+			if c.Flags().Lookup("exclude-from") == nil {
+				t.Errorf("%s command should register --exclude-from flag", tc.name)
+			}
+
+			if err := c.ParseFlags([]string{"--exclude-file", "ignore.txt"}); err == nil {
+				t.Fatalf("%s: expected ParseFlags error for --exclude-file, got nil", tc.name)
+			} else if !strings.Contains(err.Error(), "unknown flag: --exclude-file") {
+				t.Errorf("%s: expected unknown flag error, got %q", tc.name, err.Error())
+			}
+
+			root := NewRootCommand()
+			root.SilenceUsage = true
+			root.SilenceErrors = true
+			root.SetOut(io.Discard)
+			root.SetErr(io.Discard)
+			root.SetArgs(tc.args)
+			if err := root.Execute(); err == nil {
+				t.Fatalf("%s: expected Execute error for %v, got nil", tc.name, tc.args)
+			} else if !strings.Contains(err.Error(), "unknown flag: --exclude-file") {
+				t.Errorf("%s: expected unknown flag error from Execute, got %q", tc.name, err.Error())
+			}
+		})
+	}
 }

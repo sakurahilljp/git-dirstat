@@ -12,15 +12,15 @@ import (
 )
 
 // DefaultIgnoreFileName is the default exclude pattern file automatically loaded
-// from the repository root when --exclude-from / --exclude-file is not explicitly specified.
+// from the repository root when --exclude-from is not explicitly specified.
 const DefaultIgnoreFileName = ".git-dirstat-ignore"
 
 // resolveExcludePatterns appends patterns from <repoRoot>/.git-dirstat-ignore when
-// neither --exclude-from nor --exclude-file was explicitly specified on cmd.
+// --exclude-from was not explicitly specified on cmd.
 // Missing default files (including dangling symlinks) are silently ignored; unreadable
 // files or directories return an Exit Code 2 input error.
 func resolveExcludePatterns(cmd *cobra.Command, repoRoot string, exclude []string) ([]string, error) {
-	if repoRoot == "" || cmd.Flags().Changed("exclude-from") || cmd.Flags().Changed("exclude-file") {
+	if repoRoot == "" || cmd.Flags().Changed("exclude-from") {
 		return exclude, nil
 	}
 
@@ -115,11 +115,9 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 	}
 	cliExclude, _ := cmd.Flags().GetStringArray("exclude")
 	excludeFrom, _ := cmd.Flags().GetStringArray("exclude-from")
-	excludeFile, _ := cmd.Flags().GetStringArray("exclude-file")
 
-	allExcludeFiles := append(excludeFrom, excludeFile...)
 	exclude := make([]string, 0, len(cliExclude))
-	for _, ef := range allExcludeFiles {
+	for _, ef := range excludeFrom {
 		patterns, err := filter.LoadPatternsFromFile(ef)
 		if err != nil {
 			return nil, model.NewInputError("failed to read exclude file %q: %w", ef, err)

@@ -212,7 +212,6 @@ func NewRootCommand() *cobra.Command {
 	rootCmd.Flags().StringVarP(&formatFlag, "format", "f", "table", "Output format: table, json, csv, tsv, markdown, tree")
 	rootCmd.Flags().StringArrayP("exclude", "e", []string{}, "File/path patterns to exclude (.gitignore syntax)")
 	rootCmd.Flags().StringArray("exclude-from", []string{}, "File containing .gitignore-compatible patterns to exclude (one per line)")
-	rootCmd.Flags().StringArray("exclude-file", []string{}, "Alias for --exclude-from")
 	rootCmd.Flags().BoolVar(&noColorFlag, "no-color", false, "Suppress ANSI color escapes")
 	rootCmd.Flags().BoolVar(&percentFlag, "percent", false, "Show change percentage column")
 	rootCmd.Flags().BoolVar(&graphFlag, "graph", false, "Show inline change bar graph")

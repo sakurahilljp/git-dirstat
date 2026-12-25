@@ -256,22 +256,46 @@ func TestE2E_ChurnAutoLoadIgnoreFile(t *testing.T) {
 		})
 	})
 
-	t.Run("explicit --exclude-from and --exclude-file suppress repo-root ignore", func(t *testing.T) {
+	t.Run("explicit --exclude-from suppresses repo-root ignore", func(t *testing.T) {
 		writeTempFile(t, filepath.Join(dir, cmd.DefaultIgnoreFileName), "vendor/**\n")
 		explicitFile := writeExternalIgnore(t, "docs/**\n")
 
-		for _, flagName := range []string{"--exclude-from", "--exclude-file"} {
-			t.Run(flagName, func(t *testing.T) {
-				out, err := runChurnCmdInDir(dir, []string{"churn", flagName, explicitFile, "-d", "2", "-f", "json"})
-				if err != nil {
-					t.Fatalf("churn failed: %v\nOutput: %s", err, out)
+		out, err := runChurnCmdInDir(dir, []string{"churn", "--exclude-from", explicitFile, "-d", "2", "-f", "json"})
+		if err != nil {
+			t.Fatalf("churn failed: %v\nOutput: %s", err, out)
+		}
+		paths := parseChurnPaths(t, out)
+		if paths["vendor/lib/"] != 1 {
+			t.Errorf("expected vendor/lib/ NOT to be excluded when --exclude-from is set, got: %v", paths)
+		}
+		if _, ok := paths["docs/guide/"]; ok {
+			t.Errorf("expected docs/guide/ to be excluded by --exclude-from, got: %v", paths)
+		}
+	})
+
+	t.Run("removed --exclude-file flag fails with exit code 2", func(t *testing.T) {
+		explicitFile := writeExternalIgnore(t, "docs/**\n")
+		binPath := buildTestBinary(t)
+
+		for _, subcmd := range []string{"churn", "hotspot"} {
+			t.Run(subcmd, func(t *testing.T) {
+				_, err := runChurnCmdInDir(dir, []string{subcmd, "--exclude-file", explicitFile, "-d", "2", "-f", "json"})
+				if err == nil {
+					t.Fatalf("%s: expected error for removed --exclude-file flag, got nil", subcmd)
 				}
-				paths := parseChurnPaths(t, out)
-				if paths["vendor/lib/"] != 1 {
-					t.Errorf("expected vendor/lib/ NOT to be excluded when %s is set, got: %v", flagName, paths)
+				if !strings.Contains(err.Error(), "unknown flag: --exclude-file") {
+					t.Errorf("%s: expected unknown flag error, got: %v", subcmd, err)
 				}
-				if _, ok := paths["docs/guide/"]; ok {
-					t.Errorf("expected docs/guide/ to be excluded by %s, got: %v", flagName, paths)
+
+				stdout, stderr, code := runBinaryInDir(t, binPath, dir, subcmd, "--exclude-file", explicitFile, "-d", "2", "-f", "json")
+				if code != 2 {
+					t.Errorf("%s: expected exit code 2, got %d (stdout=%q, stderr=%q)", subcmd, code, stdout, stderr)
+				}
+				if stdout != "" {
+					t.Errorf("%s: expected empty stdout on unknown flag error, got %q", subcmd, stdout)
+				}
+				if !strings.Contains(stderr, "unknown flag: --exclude-file") {
+					t.Errorf("%s: expected stderr to mention unknown flag --exclude-file, got %q", subcmd, stderr)
 				}
 			})
 		}

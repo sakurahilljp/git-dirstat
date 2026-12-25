@@ -12,16 +12,16 @@
 - `git-dirstat churn`（エイリアス: `hotspot`）
 
 ### 1.2 除外ファイルの自動読み込み
-- `--exclude-from` / `--exclude-file` のいずれも指定しない場合、**リポジトリルート直下の `.git-dirstat-ignore`** が存在すれば自動的に読み込みます。
+- `--exclude-from` を指定しない場合、**リポジトリルート直下の `.git-dirstat-ignore`** が存在すれば自動的に読み込みます。
 - サブディレクトリ内の `.git-dirstat-ignore` は読み込みません（カレントディレクトリがサブディレクトリであっても、リポジトリルート直下のみを参照します）。
-- `--exclude-from` または `--exclude-file` が明示的に指定された場合は、`.git-dirstat-ignore` は**読み込まれず**、指定したファイルのみが使用されます。
+- `--exclude-from` が明示的に指定された場合は、`.git-dirstat-ignore` は**読み込まれず**、指定したファイルのみが使用されます。
 
 ### 1.3 評価順序と優先順位
 すべてのルールは **先頭から順に評価され、最後にマッチしたルールが勝つ（後勝ち）** 仕組みです。
 
 1. 除外ファイル由来のパターン
    - 自動読み込み時は `<repo-root>/.git-dirstat-ignore`
-   - 明示指定時は `--exclude-from` の指定順 → `--exclude-file` の指定順
+   - 明示指定時は `--exclude-from` の指定順
 2. コマンドラインの `-e` / `--exclude` パターン（指定順）
 
 そのため、ファイル内で除外したパスを `-e '!...'` で一時的に再包含できます。
@@ -33,13 +33,11 @@ git-dirstat -e '!vendor/keep.go'
 
 > **Note:** 否定パターン `!` をシェルで指定する場合は、ヒストリ展開を防ぐためシングルクォート（`'!vendor/keep.go'`）で囲んでください。
 
-> **補足:** `--exclude-from` と `--exclude-file` を同一コマンドに混在させて指定した場合は、全 `--exclude-from` ファイルの後に全 `--exclude-file` ファイルが評価されます。順序を厳密に制御したい場合は `--exclude-from`（または `--exclude-file`）のいずれかに統一してください。
-
 ---
 
 ## 2. ファイルの行パースルール
 
-除外ファイル（`.git-dirstat-ignore`、`--exclude-from`、`--exclude-file`）では、各行に対して次のルールを適用します。
+除外ファイル（`.git-dirstat-ignore`、`--exclude-from`）では、各行に対して次のルールを適用します。
 
 | 記述 | 扱い | 備考 |
 | :--- | :--- | :--- |
@@ -152,8 +150,8 @@ important.log
 | 状況 | 挙動 |
 | :--- | :--- |
 | `<repo-root>/.git-dirstat-ignore` が存在しない（リンク切れのシンボリックリンクを含む） | サイレントにスキップ |
-| `<repo-root>/.git-dirstat-ignore` が読み取り不可・ディレクトリ | **Exit Code `2`**（`--exclude-from` / `--exclude-file` 明示時は無視されるためエラーにならない） |
-| `--exclude-from` / `--exclude-file` が存在しない・読み取り不可・ディレクトリ | **Exit Code `2`** |
+| `<repo-root>/.git-dirstat-ignore` が読み取り不可・ディレクトリ | **Exit Code `2`**（`--exclude-from` 明示時は無視されるためエラーにならない） |
+| `--exclude-from` が存在しない・読み取り不可・ディレクトリ | **Exit Code `2`** |
 | パターンが不正（例: `[abc`） | エラーにせず不一致扱い |
 
 ---
