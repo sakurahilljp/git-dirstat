@@ -79,6 +79,8 @@ type internalTreeNode struct {
 	filesSet  map[string]struct{}
 	added     int
 	deleted   int
+	status    model.FileChangeStatus
+	isBinary  bool
 	fileDiffs []model.FileDiff
 	children  map[string]*internalTreeNode
 }
@@ -167,6 +169,12 @@ func (t *TreeAggregator) Result() (*model.TreeReport, error) {
 				child.filesSet[filePath] = struct{}{}
 				child.added += d.Added
 				child.deleted += d.Deleted
+				if d.Status != model.FileStatusUnknown {
+					child.status = d.Status
+				}
+				if d.IsBinary {
+					child.isBinary = true
+				}
 				// Record this diff under the current directory node's fileDiffs
 				curr.fileDiffs = append(curr.fileDiffs, d)
 			}
@@ -204,6 +212,8 @@ func (t *TreeAggregator) convertAndSort(in *internalTreeNode, totalChanges int) 
 		Depth:     in.depth,
 		Expanded:  in.depth < t.opts.Depth, // Expand up to Depth option (Option A)
 		FileDiffs: in.fileDiffs,
+		Status:    in.status,
+		IsBinary:  in.isBinary,
 	}
 
 	if in.depth == 0 {

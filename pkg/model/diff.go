@@ -2,6 +2,20 @@ package model
 
 import "time"
 
+// FileChangeStatus represents the kind of change made to a file.
+type FileChangeStatus string
+
+const (
+	// FileStatusUnknown indicates an unspecified change status.
+	FileStatusUnknown FileChangeStatus = ""
+	// FileStatusAdded indicates a newly added file.
+	FileStatusAdded FileChangeStatus = "A"
+	// FileStatusModified indicates a modified file.
+	FileStatusModified FileChangeStatus = "M"
+	// FileStatusDeleted indicates a deleted file.
+	FileStatusDeleted FileChangeStatus = "D"
+)
+
 // FileDiff represents changes made to a single file.
 type FileDiff struct {
 	// Path is the file path relative to the repository root.
@@ -12,6 +26,8 @@ type FileDiff struct {
 	Deleted int
 	// IsBinary indicates if the file is binary.
 	IsBinary bool
+	// Status indicates whether the file was added ("A"), modified ("M"), or deleted ("D").
+	Status FileChangeStatus
 }
 
 // FilePatch holds the unified diff text and metadata for a single file.
@@ -129,5 +145,23 @@ type PathLog struct {
 	// HasStats indicates whether Entries were loaded with commit-level statistics.
 	HasStats bool
 	// Message provides an informational status message (e.g., empty history notice).
+	Message string
+}
+
+// CommitFilesReport holds repository-wide file changes and metadata for a single commit drill-down.
+type CommitFilesReport struct {
+	// Commit holds the metadata and full message for the inspected commit.
+	Commit CommitInfo
+	// IsMerge indicates whether the commit has two or more parents (diffed against 1st parent).
+	IsMerge bool
+	// ParentCount is the number of parent commits.
+	ParentCount int
+	// Tree holds the hierarchical tree of changed files across the entire repository.
+	Tree *TreeReport
+	// TotalMatched is the total number of changed entries before any truncation cap.
+	TotalMatched int
+	// Truncated indicates whether entries were capped due to the configured file limit.
+	Truncated bool
+	// Message provides an informational status message (e.g., truncation or empty notice).
 	Message string
 }

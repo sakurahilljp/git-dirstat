@@ -19,6 +19,12 @@ var (
 			Background(colorPrimary).
 			Padding(0, 1)
 
+	drillTitleStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("15")).
+			Background(lipgloss.Color("172")).
+			Padding(0, 1)
+
 	headerInfoStyle = lipgloss.NewStyle().
 			Foreground(colorSecondary)
 
@@ -73,6 +79,22 @@ var (
 
 	riskMetricStyle = lipgloss.NewStyle().
 			Foreground(colorSecondary)
+
+	// File Change Status Badge Styles (commit drill-down)
+	statusAddedStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(colorGreen)
+
+	statusModifiedStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("214"))
+
+	statusDeletedStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(colorRed)
+
+	statusBinaryStyle = lipgloss.NewStyle().
+				Foreground(colorSecondary)
 
 	// Detail Pane Styles
 	detailHeaderStyle = lipgloss.NewStyle().

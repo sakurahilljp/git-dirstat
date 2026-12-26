@@ -134,6 +134,12 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 	}
 	defer func() { _ = riskProvider.Close() }()
 
+	commitDiffProvider, err := gitutil.NewCommitDiffProvider(repoCtx.RepoRoot, gitutil.CommitDiffOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = commitDiffProvider.Close() }()
+
 	fileChanges := collectTreeFileChanges(report.Root)
 
 	return tui.Run(report, tui.Options{
@@ -151,6 +157,8 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		RiskLoader: func() (model.RiskReport, error) {
 			return riskProvider.Load(fileChanges)
 		},
+		CommitFilesLoader: commitDiffProvider.LoadCommitFiles,
+		CommitPatchLoader: commitDiffProvider.LoadCommitFilePatch,
 	})
 }
 

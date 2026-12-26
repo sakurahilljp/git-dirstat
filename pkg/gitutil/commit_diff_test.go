@@ -1,0 +1,1060 @@
+package gitutil
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/sakurahilljp/git-dirstat/pkg/model"
+)
+
+func initTempRepoClean(t *testing.T) (string, *git.Repository) {
+	t.Helper()
+	dir := t.TempDir()
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatalf("failed to init git repo: %v", err)
+	}
+	return dir, repo
+}
+
+func writeRepoFile(t *testing.T, repoRoot, relPath string, content []byte) {
+	t.Helper()
+	fullPath := filepath.Join(repoRoot, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatalf("failed to mkdir %s: %v", filepath.Dir(fullPath), err)
+	}
+	if err := os.WriteFile(fullPath, content, 0o644); err != nil {
+		t.Fatalf("failed to write %s: %v", fullPath, err)
+	}
+}
+
+func commitFiles(
+	t *testing.T,
+	repo *git.Repository,
+	repoRoot string,
+	adds map[string][]byte,
+	deletes []string,
+	msg string,
+	author object.Signature,
+	allowEmpty bool,
+) plumbing.Hash {
+	t.Helper()
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("failed to get worktree: %v", err)
+	}
+	for rel, content := range adds {
+		writeRepoFile(t, repoRoot, rel, content)
+		if _, err := wt.Add(filepath.FromSlash(rel)); err != nil {
+			t.Fatalf("failed to stage %s: %v", rel, err)
+		}
+	}
+	for _, rel := range deletes {
+		if _, err := wt.Remove(filepath.FromSlash(rel)); err != nil {
+			t.Fatalf("failed to remove %s: %v", rel, err)
+		}
+	}
+	hash, err := wt.Commit(msg, &git.CommitOptions{
+		Author:            &author,
+		Committer:         &author,
+		AllowEmptyCommits: allowEmpty,
+	})
+	if err != nil {
+		t.Fatalf("failed to commit %q: %v", msg, err)
+	}
+	return hash
+}
+
+func collectLeafNodes(root *model.TreeNode) map[string]*model.TreeNode {
+	leaves := make(map[string]*model.TreeNode)
+	var walk func(n *model.TreeNode)
+	walk = func(n *model.TreeNode) {
+		if n == nil {
+			return
+		}
+		if !n.IsDir {
+			leaves[n.Path] = n
+			return
+		}
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+	}
+	walk(root)
+	return leaves
+}
+
+func assertAllDirsExpanded(t *testing.T, n *model.TreeNode) {
+	t.Helper()
+	if n == nil {
+		return
+	}
+	if n.IsDir {
+		if !n.Expanded {
+			t.Errorf("expected directory %q (depth %d) to be expanded", n.Path, n.Depth)
+		}
+		if n.Status != model.FileStatusUnknown {
+			t.Errorf("expected directory %q status to be empty, got %q", n.Path, n.Status)
+		}
+		if n.IsBinary {
+			t.Errorf("expected directory %q IsBinary to be false", n.Path)
+		}
+	}
+	for _, ch := range n.Children {
+		assertAllDirsExpanded(t, ch)
+	}
+}
+
+func assertRuntimeErrorContains(t *testing.T, err error, wantSub string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected runtime error containing %q, got nil", wantSub)
+	}
+	var exitErr *model.ExitCodeError
+	if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+		t.Errorf("expected ExitCodeError(1), got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), wantSub) {
+		t.Errorf("expected error containing %q, got %q", wantSub, err.Error())
+	}
+}
+
+func TestNewCommitDiffProvider_ValidationAndLazyOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		repoRoot string
+	}{
+		{name: "empty path", repoRoot: ""},
+		{name: "whitespace path", repoRoot: "   \t  "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := NewCommitDiffProvider(tc.repoRoot, CommitDiffOptions{})
+			if p != nil {
+				t.Errorf("expected nil provider, got %+v", p)
+			}
+			assertRuntimeErrorContains(t, err, "repository root is required")
+		})
+	}
+
+	t.Run("lazy open defers repository access and applies defaults", func(t *testing.T) {
+		nonRepo := filepath.Join(t.TempDir(), "does-not-exist")
+		p, err := NewCommitDiffProvider(nonRepo, CommitDiffOptions{
+			MaxFiles: -1,
+			DiffOpts: FileDiffOptions{
+				ContextLines: 0,
+				MaxFileBytes: -10,
+				MaxDiffLines: 0,
+			},
+		})
+		if err != nil {
+			t.Fatalf("expected lazy constructor to succeed on non-repo path, got %v", err)
+		}
+		if p.repo != nil {
+			t.Fatalf("expected repo handle to remain nil until first Load call")
+		}
+		if p.opts.MaxFiles != DefaultMaxCommitDrillFiles {
+			t.Errorf("expected default MaxFiles %d, got %d", DefaultMaxCommitDrillFiles, p.opts.MaxFiles)
+		}
+		if p.opts.DiffOpts.ContextLines != DefaultDiffContextLines {
+			t.Errorf("expected default ContextLines %d, got %d", DefaultDiffContextLines, p.opts.DiffOpts.ContextLines)
+		}
+		if p.opts.DiffOpts.MaxFileBytes != DefaultMaxDiffFileBytes {
+			t.Errorf("expected default MaxFileBytes %d, got %d", DefaultMaxDiffFileBytes, p.opts.DiffOpts.MaxFileBytes)
+		}
+		if p.opts.DiffOpts.MaxDiffLines != DefaultMaxDiffLines {
+			t.Errorf("expected default MaxDiffLines %d, got %d", DefaultMaxDiffLines, p.opts.DiffOpts.MaxDiffLines)
+		}
+
+		dummyHash := strings.Repeat("a", 40)
+		_, err = p.LoadCommitFiles(dummyHash)
+		if err == nil {
+			t.Fatalf("expected LoadCommitFiles to fail on non-repo path")
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Errorf("expected ExitCodeError(1), got %T: %v", err, err)
+		}
+
+		_, err = p.LoadCommitFilePatch(dummyHash, "README.md")
+		if err == nil {
+			t.Fatalf("expected LoadCommitFilePatch to fail on non-repo path")
+		}
+	})
+}
+
+func TestCommitDiffProvider_NormalCommit(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	t1 := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 3, 2, 15, 30, 0, 0, time.UTC)
+	author1 := object.Signature{Name: "Alice", Email: "alice@example.com", When: t1}
+	author2 := object.Signature{Name: "Bob", Email: "bob@example.com", When: t2}
+
+	commitFiles(t, repo, dir, map[string][]byte{
+		"README.md":        []byte("line1\nline2\n"),
+		"unchanged.txt":    []byte("stay\n"),
+		"pkg/a/mod.go":     []byte("package a\nvar x = 1\n"),
+		"pkg/b/del.go":     []byte("package b\n// remove me\n// line 3\n"),
+		"pkg/bin/keep.bin": {0x00, 0x01, 0x02, 0x03},
+	}, nil, "initial commit", author1, false)
+
+	c2Msg := "feat: update files\n\nDetailed body line 1.\nDetailed body line 2.\n"
+	c2 := commitFiles(t, repo, dir, map[string][]byte{
+		"README.md":       []byte("line1\nline2-mod\nline3\n"),
+		"pkg/a/mod.go":    []byte("package a\nvar x = 2\n"),
+		"pkg/a/add.go":    []byte("package a\nfunc New() {}\n"),
+		"pkg/bin/new.bin": {0x89, 'P', 'N', 'G', 0x00, 0x0d, 0x0a},
+	}, []string{"pkg/b/del.go"}, c2Msg, author2, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	report, err := p.LoadCommitFiles(c2.String())
+	if err != nil {
+		t.Fatalf("LoadCommitFiles failed: %v", err)
+	}
+
+	if report.IsMerge {
+		t.Errorf("expected IsMerge=false")
+	}
+	if report.ParentCount != 1 {
+		t.Errorf("expected ParentCount=1, got %d", report.ParentCount)
+	}
+	if report.Truncated {
+		t.Errorf("expected Truncated=false")
+	}
+	if report.TotalMatched != 5 {
+		t.Errorf("expected TotalMatched=5, got %d", report.TotalMatched)
+	}
+	if report.Message != "" {
+		t.Errorf("expected empty message, got %q", report.Message)
+	}
+	if report.Commit.Hash != c2.String() {
+		t.Errorf("expected Hash %s, got %s", c2.String(), report.Commit.Hash)
+	}
+	if report.Commit.ShortHash != c2.String()[:7] {
+		t.Errorf("expected ShortHash %s, got %s", c2.String()[:7], report.Commit.ShortHash)
+	}
+	if report.Commit.AuthorName != "Bob" || report.Commit.AuthorEmail != "bob@example.com" {
+		t.Errorf("unexpected author: %+v", report.Commit)
+	}
+	if !report.Commit.Date.Equal(t2) {
+		t.Errorf("expected date %v, got %v", t2, report.Commit.Date)
+	}
+	if report.Commit.Message != c2Msg {
+		t.Errorf("expected message %q, got %q", c2Msg, report.Commit.Message)
+	}
+
+	if report.Tree == nil || report.Tree.Root == nil {
+		t.Fatalf("expected non-nil tree report")
+	}
+	assertAllDirsExpanded(t, report.Tree.Root)
+
+	leaves := collectLeafNodes(report.Tree.Root)
+	wantLeaves := map[string]struct {
+		status   model.FileChangeStatus
+		isBinary bool
+		added    int
+		deleted  int
+	}{
+		"README.md":       {status: model.FileStatusModified, added: 2, deleted: 1},
+		"pkg/a/mod.go":    {status: model.FileStatusModified, added: 1, deleted: 1},
+		"pkg/a/add.go":    {status: model.FileStatusAdded, added: 2, deleted: 0},
+		"pkg/b/del.go":    {status: model.FileStatusDeleted, added: 0, deleted: 3},
+		"pkg/bin/new.bin": {status: model.FileStatusAdded, isBinary: true, added: 0, deleted: 0},
+	}
+	if len(leaves) != len(wantLeaves) {
+		t.Fatalf("expected %d leaves, got %d (%v)", len(wantLeaves), len(leaves), leaves)
+	}
+	for path, want := range wantLeaves {
+		got, ok := leaves[path]
+		if !ok {
+			t.Errorf("missing leaf %q", path)
+			continue
+		}
+		if got.Status != want.status || got.IsBinary != want.isBinary || got.Added != want.added || got.Deleted != want.deleted {
+			t.Errorf("leaf %q = {Status:%q IsBinary:%v Added:%d Deleted:%d}, want %+v",
+				path, got.Status, got.IsBinary, got.Added, got.Deleted, want)
+		}
+	}
+
+	// Verify LoadCommitFilePatch for added, modified, deleted, unchanged files.
+	addPatch, err := p.LoadCommitFilePatch(c2.String(), "pkg/a/add.go")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch add failed: %v", err)
+	}
+	if !strings.Contains(addPatch.Diff, "+func New() {}") || !strings.Contains(addPatch.Diff, "--- /dev/null") {
+		t.Errorf("unexpected add patch: %q", addPatch.Diff)
+	}
+
+	modPatch, err := p.LoadCommitFilePatch(c2.String(), "pkg/a/mod.go")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch mod failed: %v", err)
+	}
+	if !strings.Contains(modPatch.Diff, "-var x = 1") || !strings.Contains(modPatch.Diff, "+var x = 2") || !strings.Contains(modPatch.Diff, "@@") {
+		t.Errorf("unexpected mod patch: %q", modPatch.Diff)
+	}
+
+	delPatch, err := p.LoadCommitFilePatch(c2.String(), "pkg/b/del.go")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch del failed: %v", err)
+	}
+	if !strings.Contains(delPatch.Diff, "-// remove me") || !strings.Contains(delPatch.Diff, "+++ /dev/null") {
+		t.Errorf("unexpected del patch: %q", delPatch.Diff)
+	}
+
+	unchangedPatch, err := p.LoadCommitFilePatch(c2.String(), "unchanged.txt")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch unchanged failed: %v", err)
+	}
+	if unchangedPatch.Diff != "" || unchangedPatch.Message != "No textual changes" {
+		t.Errorf("unexpected unchanged patch: %+v", unchangedPatch)
+	}
+}
+
+func TestCommitDiffProvider_RootCommit(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	author := object.Signature{Name: "Rooter", Email: "root@example.com", When: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	rootHash := commitFiles(t, repo, dir, map[string][]byte{
+		"README.md":       []byte("hello\nworld\n"),
+		"src/app/main.go": []byte("package main\nfunc main() {}\n// end"),
+		"assets/logo.bin": {0x00, 0xff, 0x10, 0x00},
+	}, nil, "root commit", author, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	report, err := p.LoadCommitFiles(rootHash.String())
+	if err != nil {
+		t.Fatalf("LoadCommitFiles(root) failed: %v", err)
+	}
+	if report.IsMerge {
+		t.Errorf("expected IsMerge=false for root commit")
+	}
+	if report.ParentCount != 0 {
+		t.Errorf("expected ParentCount=0 for root commit, got %d", report.ParentCount)
+	}
+	if report.TotalMatched != 3 {
+		t.Errorf("expected TotalMatched=3, got %d", report.TotalMatched)
+	}
+	assertAllDirsExpanded(t, report.Tree.Root)
+
+	leaves := collectLeafNodes(report.Tree.Root)
+	for path, node := range leaves {
+		if node.Status != model.FileStatusAdded {
+			t.Errorf("root commit leaf %q expected status A, got %q", path, node.Status)
+		}
+		if node.Deleted != 0 {
+			t.Errorf("root commit leaf %q expected Deleted=0, got %d", path, node.Deleted)
+		}
+	}
+	if leaves["README.md"].Added != 2 {
+		t.Errorf("README.md Added = %d, want 2", leaves["README.md"].Added)
+	}
+	if leaves["src/app/main.go"].Added != 3 {
+		t.Errorf("src/app/main.go Added = %d, want 3", leaves["src/app/main.go"].Added)
+	}
+	if !leaves["assets/logo.bin"].IsBinary || leaves["assets/logo.bin"].Added != 0 {
+		t.Errorf("assets/logo.bin unexpected: %+v", leaves["assets/logo.bin"])
+	}
+
+	patch, err := p.LoadCommitFilePatch(rootHash.String(), "src/app/main.go")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch(root, src/app/main.go) failed: %v", err)
+	}
+	if !strings.Contains(patch.Diff, "--- /dev/null") || !strings.Contains(patch.Diff, "+package main") || !strings.Contains(patch.Diff, "+// end") {
+		t.Errorf("unexpected root patch: %q", patch.Diff)
+	}
+
+	binPatch, err := p.LoadCommitFilePatch(rootHash.String(), "assets/logo.bin")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch(root, bin) failed: %v", err)
+	}
+	if !binPatch.IsBinary || binPatch.Diff != "" || !strings.Contains(binPatch.Message, "Binary") {
+		t.Errorf("unexpected root binary patch: %+v", binPatch)
+	}
+}
+
+func storeCommitDiffBlob(t *testing.T, repo *git.Repository, data []byte) plumbing.Hash {
+	t.Helper()
+	obj := repo.Storer.NewEncodedObject()
+	obj.SetType(plumbing.BlobObject)
+	obj.SetSize(int64(len(data)))
+	w, err := obj.Writer()
+	if err != nil {
+		t.Fatalf("blob writer: %v", err)
+	}
+	if _, err := w.Write(data); err != nil {
+		_ = w.Close()
+		t.Fatalf("blob write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("blob close: %v", err)
+	}
+	h, err := repo.Storer.SetEncodedObject(obj)
+	if err != nil {
+		t.Fatalf("store blob: %v", err)
+	}
+	return h
+}
+
+func storeFlatTree(t *testing.T, repo *git.Repository, entries []object.TreeEntry) plumbing.Hash {
+	t.Helper()
+	tree := &object.Tree{Entries: entries}
+	obj := repo.Storer.NewEncodedObject()
+	if err := tree.Encode(obj); err != nil {
+		t.Fatalf("encode tree: %v", err)
+	}
+	h, err := repo.Storer.SetEncodedObject(obj)
+	if err != nil {
+		t.Fatalf("store tree: %v", err)
+	}
+	return h
+}
+
+func storeCommit(t *testing.T, repo *git.Repository, treeHash plumbing.Hash, parents []plumbing.Hash, msg string, sig object.Signature) plumbing.Hash {
+	t.Helper()
+	c := &object.Commit{
+		Author:       sig,
+		Committer:    sig,
+		Message:      msg,
+		TreeHash:     treeHash,
+		ParentHashes: parents,
+	}
+	obj := repo.Storer.NewEncodedObject()
+	if err := c.Encode(obj); err != nil {
+		t.Fatalf("encode commit: %v", err)
+	}
+	h, err := repo.Storer.SetEncodedObject(obj)
+	if err != nil {
+		t.Fatalf("store commit: %v", err)
+	}
+	return h
+}
+
+func TestCommitDiffProvider_MergeCommit(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Merger", Email: "merge@example.com", When: time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)}
+
+	baseBlob := storeCommitDiffBlob(t, repo, []byte("base\n"))
+	mainBlob := storeCommitDiffBlob(t, repo, []byte("main line\n"))
+	sideBlob := storeCommitDiffBlob(t, repo, []byte("side line 1\nside line 2\n"))
+	baseModBlob := storeCommitDiffBlob(t, repo, []byte("base\nmodified on side\n"))
+
+	baseTree := storeFlatTree(t, repo, []object.TreeEntry{
+		{Name: "base.txt", Mode: filemode.Regular, Hash: baseBlob},
+	})
+	mainTree := storeFlatTree(t, repo, []object.TreeEntry{
+		{Name: "base.txt", Mode: filemode.Regular, Hash: baseBlob},
+		{Name: "main.txt", Mode: filemode.Regular, Hash: mainBlob},
+	})
+	sideTree := storeFlatTree(t, repo, []object.TreeEntry{
+		{Name: "base.txt", Mode: filemode.Regular, Hash: baseModBlob},
+		{Name: "side.txt", Mode: filemode.Regular, Hash: sideBlob},
+	})
+	mergeTree := storeFlatTree(t, repo, []object.TreeEntry{
+		{Name: "base.txt", Mode: filemode.Regular, Hash: baseModBlob},
+		{Name: "main.txt", Mode: filemode.Regular, Hash: mainBlob},
+		{Name: "side.txt", Mode: filemode.Regular, Hash: sideBlob},
+	})
+
+	baseHash := storeCommit(t, repo, baseTree, nil, "base", sig)
+	mainHash := storeCommit(t, repo, mainTree, []plumbing.Hash{baseHash}, "main commit", sig)
+	sideHash := storeCommit(t, repo, sideTree, []plumbing.Hash{baseHash}, "side commit", sig)
+	mergeHash := storeCommit(t, repo, mergeTree, []plumbing.Hash{mainHash, sideHash}, "merge side into main\n", sig)
+
+	// Point HEAD to mergeHash so OpenRepository detects a non-empty repository.
+	headRef := plumbing.NewHashReference(plumbing.ReferenceName("refs/heads/master"), mergeHash)
+	if err := repo.Storer.SetReference(headRef); err != nil {
+		t.Fatalf("SetReference branch: %v", err)
+	}
+	if err := repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, headRef.Name())); err != nil {
+		t.Fatalf("SetReference HEAD: %v", err)
+	}
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	report, err := p.LoadCommitFiles(mergeHash.String())
+	if err != nil {
+		t.Fatalf("LoadCommitFiles(merge) failed: %v", err)
+	}
+	if !report.IsMerge {
+		t.Errorf("expected IsMerge=true")
+	}
+	if report.ParentCount != 2 {
+		t.Errorf("expected ParentCount=2, got %d", report.ParentCount)
+	}
+	if report.TotalMatched != 2 {
+		t.Errorf("expected 2 entries diffed vs 1st parent (main), got %d", report.TotalMatched)
+	}
+
+	leaves := collectLeafNodes(report.Tree.Root)
+	if _, exists := leaves["main.txt"]; exists {
+		t.Errorf("did not expect main.txt in merge diff against 1st parent")
+	}
+	if side, ok := leaves["side.txt"]; !ok || side.Status != model.FileStatusAdded || side.Added != 2 {
+		t.Errorf("unexpected side.txt leaf: %+v (ok=%v)", side, ok)
+	}
+	if base, ok := leaves["base.txt"]; !ok || base.Status != model.FileStatusModified || base.Added != 1 {
+		t.Errorf("unexpected base.txt leaf: %+v (ok=%v)", base, ok)
+	}
+
+	sidePatch, err := p.LoadCommitFilePatch(mergeHash.String(), "side.txt")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch(merge, side.txt) failed: %v", err)
+	}
+	if !strings.Contains(sidePatch.Diff, "+side line 1") {
+		t.Errorf("unexpected side patch: %q", sidePatch.Diff)
+	}
+
+	mainPatch, err := p.LoadCommitFilePatch(mergeHash.String(), "main.txt")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch(merge, main.txt) failed: %v", err)
+	}
+	if mainPatch.Diff != "" || mainPatch.Message != "No textual changes" {
+		t.Errorf("unexpected main patch on merge commit: %+v", mainPatch)
+	}
+}
+
+func TestCommitDiffProvider_BinaryFiles(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Bin", Email: "bin@example.com", When: time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)}
+
+	commitFiles(t, repo, dir, map[string][]byte{
+		"bin_mod.dat": {0x00, 0x01, 0x02, 0x03},
+		"bin_del.dat": {0x00, 0x09, 0x08, 0x07},
+	}, nil, "add initial binaries", sig, false)
+
+	c2 := commitFiles(t, repo, dir, map[string][]byte{
+		"bin_mod.dat": {0x00, 0xaa, 0xbb, 0xcc, 0xdd},
+		"bin_add.dat": {0x89, 0x50, 0x4e, 0x47, 0x00, 0x00},
+	}, []string{"bin_del.dat"}, "add/mod/del binaries", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	report, err := p.LoadCommitFiles(c2.String())
+	if err != nil {
+		t.Fatalf("LoadCommitFiles failed: %v", err)
+	}
+
+	leaves := collectLeafNodes(report.Tree.Root)
+	want := map[string]model.FileChangeStatus{
+		"bin_add.dat": model.FileStatusAdded,
+		"bin_mod.dat": model.FileStatusModified,
+		"bin_del.dat": model.FileStatusDeleted,
+	}
+	for path, wantStatus := range want {
+		leaf, ok := leaves[path]
+		if !ok {
+			t.Fatalf("missing binary leaf %q", path)
+		}
+		if !leaf.IsBinary || leaf.Status != wantStatus || leaf.Added != 0 || leaf.Deleted != 0 {
+			t.Errorf("leaf %q = %+v, want IsBinary=true Status=%q Added=0 Deleted=0", path, leaf, wantStatus)
+		}
+
+		patch, err := p.LoadCommitFilePatch(c2.String(), path)
+		if err != nil {
+			t.Fatalf("LoadCommitFilePatch(%q) failed: %v", path, err)
+		}
+		if !patch.IsBinary || patch.Diff != "" || patch.Message != "Binary file (diff unavailable)" {
+			t.Errorf("patch %q = %+v, want binary unavailable", path, patch)
+		}
+	}
+}
+
+func TestCommitDiffProvider_RenameMoveSplit(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Mover", Email: "mover@example.com", When: time.Date(2026, 4, 3, 10, 0, 0, 0, time.UTC)}
+	content := []byte("alpha\nbeta\ngamma\n")
+
+	c1Hash := commitFiles(t, repo, dir, map[string][]byte{
+		"old/moved.txt": content,
+	}, nil, "add old file", sig, false)
+
+	c2Hash := commitFiles(t, repo, dir, map[string][]byte{
+		"new/moved.txt": content,
+	}, []string{"old/moved.txt"}, "move file", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	report, err := p.LoadCommitFiles(c2Hash.String())
+	if err != nil {
+		t.Fatalf("LoadCommitFiles failed: %v", err)
+	}
+	leaves := collectLeafNodes(report.Tree.Root)
+	if oldNode, ok := leaves["old/moved.txt"]; !ok || oldNode.Status != model.FileStatusDeleted || oldNode.Deleted != 3 || oldNode.Added != 0 {
+		t.Errorf("unexpected old/moved.txt leaf: %+v (ok=%v)", oldNode, ok)
+	}
+	if newNode, ok := leaves["new/moved.txt"]; !ok || newNode.Status != model.FileStatusAdded || newNode.Added != 3 || newNode.Deleted != 0 {
+		t.Errorf("unexpected new/moved.txt leaf: %+v (ok=%v)", newNode, ok)
+	}
+
+	// Also exercise the explicit from.Path() != to.Path() rename-split branch in commitChangeToFileDiffs.
+	c1, err := repo.CommitObject(c1Hash)
+	if err != nil {
+		t.Fatalf("CommitObject c1: %v", err)
+	}
+	c2, err := repo.CommitObject(c2Hash)
+	if err != nil {
+		t.Fatalf("CommitObject c2: %v", err)
+	}
+	t1, err := c1.Tree()
+	if err != nil {
+		t.Fatalf("Tree c1: %v", err)
+	}
+	t2, err := c2.Tree()
+	if err != nil {
+		t.Fatalf("Tree c2: %v", err)
+	}
+	oldEntry, err := t1.FindEntry("old/moved.txt")
+	if err != nil {
+		t.Fatalf("FindEntry old: %v", err)
+	}
+	newEntry, err := t2.FindEntry("new/moved.txt")
+	if err != nil {
+		t.Fatalf("FindEntry new: %v", err)
+	}
+	modifiedContent := []byte("alpha\nbeta-changed\ngamma\ndelta\n")
+	newModHash := storeCommitDiffBlob(t, repo, modifiedContent)
+	_ = newEntry
+	synthTree := storeFlatTree(t, repo, []object.TreeEntry{
+		{Name: "renamed.txt", Mode: filemode.Regular, Hash: newModHash},
+	})
+	synthTreeObj, err := repo.TreeObject(synthTree)
+	if err != nil {
+		t.Fatalf("TreeObject synth: %v", err)
+	}
+	renameChange := &object.Change{
+		From: object.ChangeEntry{
+			Name:      "old/moved.txt",
+			Tree:      t1,
+			TreeEntry: *oldEntry,
+		},
+		To: object.ChangeEntry{
+			Name:      "renamed.txt",
+			Tree:      synthTreeObj,
+			TreeEntry: object.TreeEntry{Name: "renamed.txt", Mode: filemode.Regular, Hash: newModHash},
+		},
+	}
+	diffs, err := commitChangeToFileDiffs(renameChange, t1, synthTreeObj)
+	if err != nil {
+		t.Fatalf("commitChangeToFileDiffs(rename) failed: %v", err)
+	}
+	if len(diffs) != 2 {
+		t.Fatalf("expected 2 split diffs for rename, got %d: %+v", len(diffs), diffs)
+	}
+	if diffs[0].Path != "old/moved.txt" || diffs[0].Status != model.FileStatusDeleted || diffs[0].Added != 0 || diffs[0].Deleted != 1 {
+		t.Errorf("unexpected deleted split diff: %+v", diffs[0])
+	}
+	if diffs[1].Path != "renamed.txt" || diffs[1].Status != model.FileStatusAdded || diffs[1].Added != 2 || diffs[1].Deleted != 0 {
+		t.Errorf("unexpected added split diff: %+v", diffs[1])
+	}
+}
+
+func TestCommitDiffProvider_MaxFilesTruncation(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Cap", Email: "cap@example.com", When: time.Date(2026, 4, 4, 10, 0, 0, 0, time.UTC)}
+
+	adds := make(map[string][]byte)
+	for i := 0; i < 5; i++ {
+		adds[fmt.Sprintf("file_%d.txt", i)] = []byte("line\n")
+	}
+	h := commitFiles(t, repo, dir, adds, nil, "five files", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{MaxFiles: 2})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	report, err := p.LoadCommitFiles(h.String())
+	if err != nil {
+		t.Fatalf("LoadCommitFiles failed: %v", err)
+	}
+	if !report.Truncated {
+		t.Errorf("expected Truncated=true")
+	}
+	if report.TotalMatched != 5 {
+		t.Errorf("expected TotalMatched=5, got %d", report.TotalMatched)
+	}
+	if report.Tree.Summary.TotalFiles != 2 {
+		t.Errorf("expected 2 files in truncated tree, got %d", report.Tree.Summary.TotalFiles)
+	}
+	wantMsg := "Showing first 2 of 5 changed entries"
+	if report.Message != wantMsg {
+		t.Errorf("expected Message %q, got %q", wantMsg, report.Message)
+	}
+}
+
+func TestCommitDiffProvider_EmptyCommit(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Empty", Email: "empty@example.com", When: time.Date(2026, 4, 5, 10, 0, 0, 0, time.UTC)}
+	commitFiles(t, repo, dir, map[string][]byte{"a.txt": []byte("a\n")}, nil, "init", sig, false)
+	emptyHash := commitFiles(t, repo, dir, nil, nil, "empty commit", sig, true)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	report, err := p.LoadCommitFiles(emptyHash.String())
+	if err != nil {
+		t.Fatalf("LoadCommitFiles(empty) failed: %v", err)
+	}
+	if report.TotalMatched != 0 || report.Truncated {
+		t.Errorf("unexpected empty commit report: TotalMatched=%d Truncated=%v", report.TotalMatched, report.Truncated)
+	}
+	if report.Message != "No file changes in this commit" {
+		t.Errorf("unexpected empty commit message: %q", report.Message)
+	}
+	if report.Tree.Summary.TotalFiles != 0 {
+		t.Errorf("expected 0 files, got %d", report.Tree.Summary.TotalFiles)
+	}
+}
+
+func TestDiffCommitsStream_StatusPropagation(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Stream", Email: "stream@example.com", When: time.Date(2026, 4, 6, 10, 0, 0, 0, time.UTC)}
+
+	c1Hash := commitFiles(t, repo, dir, map[string][]byte{
+		"mod.txt":     []byte("one\ntwo\n"),
+		"del.txt":     []byte("bye\n"),
+		"old/move.go": []byte("package p\nvar M = 1\n"),
+		"bin_mod.bin": {0x00, 0x01, 0x02},
+	}, nil, "base", sig, false)
+
+	c2Hash := commitFiles(t, repo, dir, map[string][]byte{
+		"mod.txt":     []byte("one\ntwo-changed\nthree\n"),
+		"add.txt":     []byte("new\n"),
+		"new/move.go": []byte("package p\nvar M = 1\n"),
+		"bin_mod.bin": {0x00, 0x09, 0x08, 0x07},
+	}, []string{"del.txt", "old/move.go"}, "changes", sig, false)
+
+	c1, err := repo.CommitObject(c1Hash)
+	if err != nil {
+		t.Fatalf("CommitObject c1: %v", err)
+	}
+	c2, err := repo.CommitObject(c2Hash)
+	if err != nil {
+		t.Fatalf("CommitObject c2: %v", err)
+	}
+
+	got := make(map[string]model.FileDiff)
+	err = DiffCommitsStream(c1, c2, DiffOptions{Workers: 2}, func(d model.FileDiff) error {
+		got[d.Path] = d
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DiffCommitsStream failed: %v", err)
+	}
+
+	want := map[string]model.FileDiff{
+		"add.txt":     {Path: "add.txt", Added: 1, Deleted: 0, Status: model.FileStatusAdded},
+		"mod.txt":     {Path: "mod.txt", Added: 2, Deleted: 1, Status: model.FileStatusModified},
+		"del.txt":     {Path: "del.txt", Added: 0, Deleted: 1, Status: model.FileStatusDeleted},
+		"old/move.go": {Path: "old/move.go", Added: 0, Deleted: 2, Status: model.FileStatusDeleted},
+		"new/move.go": {Path: "new/move.go", Added: 2, Deleted: 0, Status: model.FileStatusAdded},
+		"bin_mod.bin": {Path: "bin_mod.bin", IsBinary: true, Status: model.FileStatusModified},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d diffs, got %d: %+v", len(want), len(got), got)
+	}
+	for path, w := range want {
+		g, ok := got[path]
+		if !ok {
+			t.Errorf("missing diff for %q", path)
+			continue
+		}
+		if g != w {
+			t.Errorf("diff %q = %+v, want %+v", path, g, w)
+		}
+	}
+}
+
+func TestCommitDiffProvider_ErrorCasesAndClose(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Err", Email: "err@example.com", When: time.Date(2026, 4, 7, 10, 0, 0, 0, time.UTC)}
+	h := commitFiles(t, repo, dir, map[string][]byte{
+		"pkg/file.go": []byte("package pkg\n"),
+	}, nil, "init", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+
+	// Invalid hashes
+	for _, badHash := range []string{"", "   ", "not-a-hash", h.String()[:7]} {
+		t.Run("invalid_hash_"+badHash, func(t *testing.T) {
+			_, err := p.LoadCommitFiles(badHash)
+			assertRuntimeErrorContains(t, err, "invalid commit hash")
+			_, err = p.LoadCommitFilePatch(badHash, "pkg/file.go")
+			assertRuntimeErrorContains(t, err, "invalid commit hash")
+		})
+	}
+
+	// Unknown valid SHA-1 hash
+	unknownHash := strings.Repeat("f", 40)
+	_, err = p.LoadCommitFiles(unknownHash)
+	assertRuntimeErrorContains(t, err, "failed to load commit")
+	_, err = p.LoadCommitFilePatch(unknownHash, "pkg/file.go")
+	assertRuntimeErrorContains(t, err, "failed to load commit")
+
+	// Empty / root / missing / directory paths in LoadCommitFilePatch
+	for _, emptyPath := range []string{"", "   ", ".", "./", "/"} {
+		patch, err := p.LoadCommitFilePatch(h.String(), emptyPath)
+		if err != nil {
+			t.Fatalf("LoadCommitFilePatch(%q) unexpected err: %v", emptyPath, err)
+		}
+		if patch.Diff != "" || patch.Message != "No diff available for this path" {
+			t.Errorf("LoadCommitFilePatch(%q) = %+v, want unavailable", emptyPath, patch)
+		}
+	}
+
+	// Directory path in LoadCommitFilePatch
+	for _, dirPath := range []string{"pkg", "pkg/"} {
+		patch, err := p.LoadCommitFilePatch(h.String(), dirPath)
+		if err != nil {
+			t.Fatalf("LoadCommitFilePatch(dir=%q) unexpected err: %v", dirPath, err)
+		}
+		if patch.Diff != "" || patch.Message != "No diff available for this path" {
+			t.Errorf("LoadCommitFilePatch(dir=%q) = %+v, want unavailable", dirPath, patch)
+		}
+	}
+
+	// Path traversal attempt never leaves the git tree
+	outsidePath := filepath.Join(filepath.Dir(dir), "secret.txt")
+	if err := os.WriteFile(outsidePath, []byte("secret"), 0o644); err == nil {
+		t.Cleanup(func() { _ = os.Remove(outsidePath) })
+	}
+	traversalPatch, err := p.LoadCommitFilePatch(h.String(), "../secret.txt")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch(traversal) unexpected err: %v", err)
+	}
+	if traversalPatch.Diff != "" || traversalPatch.Message != "No diff available for this path" {
+		t.Errorf("expected traversal path to be unavailable, got %+v", traversalPatch)
+	}
+
+	// Close is idempotent and rejects subsequent calls
+	if err := p.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	_, err = p.LoadCommitFiles(h.String())
+	assertRuntimeErrorContains(t, err, "commit diff provider is closed")
+	_, err = p.LoadCommitFilePatch(h.String(), "pkg/file.go")
+	assertRuntimeErrorContains(t, err, "commit diff provider is closed")
+
+	// Close before ever opening is also idempotent and rejects subsequent loads
+	pUnopened, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider unopened failed: %v", err)
+	}
+	if err := pUnopened.Close(); err != nil {
+		t.Fatalf("unopened first Close failed: %v", err)
+	}
+	if err := pUnopened.Close(); err != nil {
+		t.Fatalf("unopened second Close failed: %v", err)
+	}
+	_, err = pUnopened.LoadCommitFiles(h.String())
+	assertRuntimeErrorContains(t, err, "commit diff provider is closed")
+}
+
+func TestCommitDiffProvider_DiffOptsForwarding(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Opt", Email: "opt@example.com", When: time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)}
+
+	var baseLines, modLines []string
+	for i := 1; i <= 20; i++ {
+		baseLines = append(baseLines, fmt.Sprintf("line %02d", i))
+		if i == 10 {
+			modLines = append(modLines, "line 10 modified")
+		} else {
+			modLines = append(modLines, fmt.Sprintf("line %02d", i))
+		}
+	}
+	largeContent := bytes.Repeat([]byte("abcdefghij\n"), 200) // 2200 bytes
+
+	commitFiles(t, repo, dir, map[string][]byte{
+		"context.txt": []byte(strings.Join(baseLines, "\n") + "\n"),
+		"large.txt":   []byte("small\n"),
+		"long.txt":    []byte("seed\n"),
+	}, nil, "base", sig, false)
+
+	c2 := commitFiles(t, repo, dir, map[string][]byte{
+		"context.txt": []byte(strings.Join(modLines, "\n") + "\n"),
+		"large.txt":   largeContent,
+		"long.txt":    bytes.Repeat([]byte("added line\n"), 50),
+	}, nil, "modify", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{
+		DiffOpts: FileDiffOptions{
+			ContextLines: 1,
+			MaxFileBytes: 1024,
+			MaxDiffLines: 10,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	// MaxFileBytes
+	largePatch, err := p.LoadCommitFilePatch(c2.String(), "large.txt")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch(large) failed: %v", err)
+	}
+	if !largePatch.Truncated || largePatch.Diff != "" || !strings.Contains(largePatch.Message, "File too large") {
+		t.Errorf("unexpected large patch: %+v", largePatch)
+	}
+
+	// MaxDiffLines
+	longPatch, err := p.LoadCommitFilePatch(c2.String(), "long.txt")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch(long) failed: %v", err)
+	}
+	if !longPatch.Truncated || !strings.Contains(longPatch.Message, "diff truncated at 10 lines") {
+		t.Errorf("unexpected long patch: %+v", longPatch)
+	}
+	if gotLines := len(strings.Split(longPatch.Diff, "\n")); gotLines != 10 {
+		t.Errorf("expected 10 diff lines, got %d", gotLines)
+	}
+
+	// ContextLines = 1
+	ctxPatch, err := p.LoadCommitFilePatch(c2.String(), "context.txt")
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch(context) failed: %v", err)
+	}
+	// Note: go-git's unified encoder places the preceding line on the @@ header itself,
+	// so verify the context lines inside the hunk body strictly match 1 before / 1 after.
+	if !strings.Contains(ctxPatch.Diff, "\n line 09\n") || strings.Contains(ctxPatch.Diff, "\n line 08\n") {
+		t.Errorf("expected 1 context line before change, got:\n%s", ctxPatch.Diff)
+	}
+	if !strings.Contains(ctxPatch.Diff, "\n line 11") || strings.Contains(ctxPatch.Diff, "\n line 12") {
+		t.Errorf("expected 1 context line after change, got:\n%s", ctxPatch.Diff)
+	}
+}
+
+func TestCommitDiffProvider_SpacesAndUnicodePaths(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "日本語", Email: "uni@example.com", When: time.Date(2026, 4, 9, 10, 0, 0, 0, time.UTC)}
+	uniPath := "docs/日本語 ファイル.md"
+	h := commitFiles(t, repo, dir, map[string][]byte{
+		uniPath: []byte("こんにちは\n世界\n"),
+	}, nil, "add unicode path", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	report, err := p.LoadCommitFiles(h.String())
+	if err != nil {
+		t.Fatalf("LoadCommitFiles failed: %v", err)
+	}
+	leaves := collectLeafNodes(report.Tree.Root)
+	leaf, ok := leaves[uniPath]
+	if !ok {
+		t.Fatalf("missing unicode leaf %q in %v", uniPath, leaves)
+	}
+	if leaf.Status != model.FileStatusAdded || leaf.Added != 2 {
+		t.Errorf("unexpected unicode leaf: %+v", leaf)
+	}
+
+	patch, err := p.LoadCommitFilePatch(h.String(), uniPath)
+	if err != nil {
+		t.Fatalf("LoadCommitFilePatch failed: %v", err)
+	}
+	if !strings.Contains(patch.Diff, "+こんにちは") {
+		t.Errorf("unexpected unicode patch: %q", patch.Diff)
+	}
+}
+
+func TestCommitDiffProvider_ConcurrentRaceSafety(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Race", Email: "race@example.com", When: time.Date(2026, 4, 10, 10, 0, 0, 0, time.UTC)}
+
+	rootHash := commitFiles(t, repo, dir, map[string][]byte{
+		"a.txt":     []byte("line 1\nline 2\n"),
+		"dir/b.txt": []byte("b1\nb2\n"),
+	}, nil, "root", sig, false)
+
+	c2Hash := commitFiles(t, repo, dir, map[string][]byte{
+		"a.txt":     []byte("line 1\nline 2 mod\nline 3\n"),
+		"dir/c.txt": []byte("c1\n"),
+	}, []string{"dir/b.txt"}, "second", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider failed: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				if _, err := p.LoadCommitFiles(rootHash.String()); err != nil {
+					errCh <- fmt.Errorf("g%d root files: %w", id, err)
+					return
+				}
+				if _, err := p.LoadCommitFiles(c2Hash.String()); err != nil {
+					errCh <- fmt.Errorf("g%d c2 files: %w", id, err)
+					return
+				}
+				if _, err := p.LoadCommitFilePatch(c2Hash.String(), "a.txt"); err != nil {
+					errCh <- fmt.Errorf("g%d a.txt patch: %w", id, err)
+					return
+				}
+				if _, err := p.LoadCommitFilePatch(rootHash.String(), "dir/b.txt"); err != nil {
+					errCh <- fmt.Errorf("g%d b.txt patch: %w", id, err)
+					return
+				}
+				if _, err := p.LoadCommitFiles("invalid"); err == nil {
+					errCh <- fmt.Errorf("g%d expected error for invalid hash", id)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}

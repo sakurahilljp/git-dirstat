@@ -226,64 +226,64 @@ func setupParallelWorkingTreeRepo(t *testing.T) (string, *git.Repository, *objec
 
 	// Root modifications
 	writeFile("root_mod.txt", []byte("root1\nroot2\nroot3\n"))
-	expected["root_mod.txt"] = model.FileDiff{Path: "root_mod.txt", Added: 1, Deleted: 0}
+	expected["root_mod.txt"] = model.FileDiff{Path: "root_mod.txt", Added: 1, Deleted: 0, Status: model.FileStatusModified}
 	removeFile("root_del.txt")
-	expected["root_del.txt"] = model.FileDiff{Path: "root_del.txt", Added: 0, Deleted: 3}
+	expected["root_del.txt"] = model.FileDiff{Path: "root_del.txt", Added: 0, Deleted: 3, Status: model.FileStatusDeleted}
 	writeAndStage("root_add.txt", []byte("a\nb\n"))
-	expected["root_add.txt"] = model.FileDiff{Path: "root_add.txt", Added: 2, Deleted: 0}
+	expected["root_add.txt"] = model.FileDiff{Path: "root_add.txt", Added: 2, Deleted: 0, Status: model.FileStatusAdded}
 
 	// Modified unstaged text files
 	writeFile("src/app/core/engine.go", []byte("package core\n\nfunc Run() {\n\t// run\n}\n"))
-	expected["src/app/core/engine.go"] = model.FileDiff{Path: "src/app/core/engine.go", Added: 3, Deleted: 1}
+	expected["src/app/core/engine.go"] = model.FileDiff{Path: "src/app/core/engine.go", Added: 3, Deleted: 1, Status: model.FileStatusModified}
 	writeFile("src/app/core/config.go", []byte("package core\n\nvar Debug = true\n"))
-	expected["src/app/core/config.go"] = model.FileDiff{Path: "src/app/core/config.go", Added: 1, Deleted: 1}
+	expected["src/app/core/config.go"] = model.FileDiff{Path: "src/app/core/config.go", Added: 1, Deleted: 1, Status: model.FileStatusModified}
 	writeFile("src/app/core/state.go", []byte("package core\n\ntype State struct{}\n// extra\n"))
-	expected["src/app/core/state.go"] = model.FileDiff{Path: "src/app/core/state.go", Added: 1, Deleted: 0}
+	expected["src/app/core/state.go"] = model.FileDiff{Path: "src/app/core/state.go", Added: 1, Deleted: 0, Status: model.FileStatusModified}
 	writeFile("src/app/handlers/http.go", []byte("package handlers\n\nfunc Serve() {}\n// v2\n// v3\n"))
-	expected["src/app/handlers/http.go"] = model.FileDiff{Path: "src/app/handlers/http.go", Added: 2, Deleted: 0}
+	expected["src/app/handlers/http.go"] = model.FileDiff{Path: "src/app/handlers/http.go", Added: 2, Deleted: 0, Status: model.FileStatusModified}
 	writeFile("src/app/handlers/health.go", []byte("package handlers\n"))
-	expected["src/app/handlers/health.go"] = model.FileDiff{Path: "src/app/handlers/health.go", Added: 0, Deleted: 2}
+	expected["src/app/handlers/health.go"] = model.FileDiff{Path: "src/app/handlers/health.go", Added: 0, Deleted: 2, Status: model.FileStatusModified}
 	writeFile("src/pkg/util/strings.go", []byte("package util\n\nfunc Trim(s string) string { return s }\n// helper\n"))
-	expected["src/pkg/util/strings.go"] = model.FileDiff{Path: "src/pkg/util/strings.go", Added: 1, Deleted: 0}
+	expected["src/pkg/util/strings.go"] = model.FileDiff{Path: "src/pkg/util/strings.go", Added: 1, Deleted: 0, Status: model.FileStatusModified}
 
 	for i := 0; i < 6; i++ {
 		relPath := fmt.Sprintf("src/app/core/sub/worker_%d.txt", i)
 		writeFile(relPath, []byte("alpha\nbeta\ngamma\ndelta\n"))
-		expected[relPath] = model.FileDiff{Path: relPath, Added: 2, Deleted: 0}
+		expected[relPath] = model.FileDiff{Path: relPath, Added: 2, Deleted: 0, Status: model.FileStatusModified}
 	}
 
 	// Modified staged text files
 	writeAndStage("src/app/core/metrics.go", []byte("package core\n\nfunc Inc() {}\nfunc Dec() {}\n"))
-	expected["src/app/core/metrics.go"] = model.FileDiff{Path: "src/app/core/metrics.go", Added: 1, Deleted: 0}
+	expected["src/app/core/metrics.go"] = model.FileDiff{Path: "src/app/core/metrics.go", Added: 1, Deleted: 0, Status: model.FileStatusModified}
 	writeAndStage("src/app/handlers/auth.go", []byte("package handlers\n\nfunc Auth() {}\nfunc Logout() {}\n"))
-	expected["src/app/handlers/auth.go"] = model.FileDiff{Path: "src/app/handlers/auth.go", Added: 1, Deleted: 0}
+	expected["src/app/handlers/auth.go"] = model.FileDiff{Path: "src/app/handlers/auth.go", Added: 1, Deleted: 0, Status: model.FileStatusModified}
 	writeAndStage("src/pkg/util/paths.go", []byte("package util\n\nfunc Clean(s string) string { return s }\nfunc Join() {}\n"))
-	expected["src/pkg/util/paths.go"] = model.FileDiff{Path: "src/pkg/util/paths.go", Added: 1, Deleted: 0}
+	expected["src/pkg/util/paths.go"] = model.FileDiff{Path: "src/pkg/util/paths.go", Added: 1, Deleted: 0, Status: model.FileStatusModified}
 	writeAndStage("docs/guides/api/v1/auth.md", []byte("# Auth\n\nnew1\nnew2\n"))
-	expected["docs/guides/api/v1/auth.md"] = model.FileDiff{Path: "docs/guides/api/v1/auth.md", Added: 2, Deleted: 1}
+	expected["docs/guides/api/v1/auth.md"] = model.FileDiff{Path: "docs/guides/api/v1/auth.md", Added: 2, Deleted: 1, Status: model.FileStatusModified}
 
 	// Staged then further modified unstaged
 	writeAndStage("src/app/core/pipeline.go", []byte("one\ntwo\nthree\n"))
 	writeFile("src/app/core/pipeline.go", []byte("one\ntwo\nthree\nfour\n"))
-	expected["src/app/core/pipeline.go"] = model.FileDiff{Path: "src/app/core/pipeline.go", Added: 2, Deleted: 0}
+	expected["src/app/core/pipeline.go"] = model.FileDiff{Path: "src/app/core/pipeline.go", Added: 2, Deleted: 0, Status: model.FileStatusModified}
 
 	// Added staged text files
 	writeAndStage("src/app/core/new_core.go", []byte("package core\n// new\n"))
-	expected["src/app/core/new_core.go"] = model.FileDiff{Path: "src/app/core/new_core.go", Added: 2, Deleted: 0}
+	expected["src/app/core/new_core.go"] = model.FileDiff{Path: "src/app/core/new_core.go", Added: 2, Deleted: 0, Status: model.FileStatusAdded}
 	writeAndStage("src/app/handlers/new_handler.go", []byte("package handlers\n// a\n// b\n"))
-	expected["src/app/handlers/new_handler.go"] = model.FileDiff{Path: "src/app/handlers/new_handler.go", Added: 3, Deleted: 0}
+	expected["src/app/handlers/new_handler.go"] = model.FileDiff{Path: "src/app/handlers/new_handler.go", Added: 3, Deleted: 0, Status: model.FileStatusAdded}
 	writeAndStage("src/pkg/util/new_util.go", []byte("package util\n"))
-	expected["src/pkg/util/new_util.go"] = model.FileDiff{Path: "src/pkg/util/new_util.go", Added: 1, Deleted: 0}
+	expected["src/pkg/util/new_util.go"] = model.FileDiff{Path: "src/pkg/util/new_util.go", Added: 1, Deleted: 0, Status: model.FileStatusAdded}
 
 	// Deleted text files
 	removeFile("src/app/core/legacy.go")
-	expected["src/app/core/legacy.go"] = model.FileDiff{Path: "src/app/core/legacy.go", Added: 0, Deleted: 4}
+	expected["src/app/core/legacy.go"] = model.FileDiff{Path: "src/app/core/legacy.go", Added: 0, Deleted: 4, Status: model.FileStatusDeleted}
 	removeFile("src/app/handlers/old.go")
-	expected["src/app/handlers/old.go"] = model.FileDiff{Path: "src/app/handlers/old.go", Added: 0, Deleted: 2}
+	expected["src/app/handlers/old.go"] = model.FileDiff{Path: "src/app/handlers/old.go", Added: 0, Deleted: 2, Status: model.FileStatusDeleted}
 	removeFile("src/pkg/util/deprecated.go")
-	expected["src/pkg/util/deprecated.go"] = model.FileDiff{Path: "src/pkg/util/deprecated.go", Added: 0, Deleted: 1}
+	expected["src/pkg/util/deprecated.go"] = model.FileDiff{Path: "src/pkg/util/deprecated.go", Added: 0, Deleted: 1, Status: model.FileStatusDeleted}
 	removeFile("docs/guides/api/v0/intro.md")
-	expected["docs/guides/api/v0/intro.md"] = model.FileDiff{Path: "docs/guides/api/v0/intro.md", Added: 0, Deleted: 2}
+	expected["docs/guides/api/v0/intro.md"] = model.FileDiff{Path: "docs/guides/api/v0/intro.md", Added: 0, Deleted: 2, Status: model.FileStatusDeleted}
 
 	// Untracked nested text files (must be excluded)
 	writeFile("src/app/core/untracked.txt", []byte("ignore me\n"))
@@ -292,21 +292,21 @@ func setupParallelWorkingTreeRepo(t *testing.T) (string, *git.Repository, *objec
 
 	// Binary file changes
 	writeFile("assets/images/icons/same_size.bin", []byte{0x00, 0x01, 0xFF, 0xFE})
-	expected["assets/images/icons/same_size.bin"] = model.FileDiff{Path: "assets/images/icons/same_size.bin", IsBinary: true}
+	expected["assets/images/icons/same_size.bin"] = model.FileDiff{Path: "assets/images/icons/same_size.bin", IsBinary: true, Status: model.FileStatusModified}
 	writeFile("assets/images/icons/diff_size.bin", []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05})
-	expected["assets/images/icons/diff_size.bin"] = model.FileDiff{Path: "assets/images/icons/diff_size.bin", IsBinary: true}
+	expected["assets/images/icons/diff_size.bin"] = model.FileDiff{Path: "assets/images/icons/diff_size.bin", IsBinary: true, Status: model.FileStatusModified}
 	writeFile("assets/images/icons/large.bin", largeBinB)
-	expected["assets/images/icons/large.bin"] = model.FileDiff{Path: "assets/images/icons/large.bin", IsBinary: true}
+	expected["assets/images/icons/large.bin"] = model.FileDiff{Path: "assets/images/icons/large.bin", IsBinary: true, Status: model.FileStatusModified}
 	writeAndStage("assets/images/icons/staged.bin", []byte{0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF})
-	expected["assets/images/icons/staged.bin"] = model.FileDiff{Path: "assets/images/icons/staged.bin", IsBinary: true}
+	expected["assets/images/icons/staged.bin"] = model.FileDiff{Path: "assets/images/icons/staged.bin", IsBinary: true, Status: model.FileStatusModified}
 	writeAndStage("assets/images/icons/added.bin", []byte{0x00, 0xDE, 0xAD, 0xBE, 0xEF})
-	expected["assets/images/icons/added.bin"] = model.FileDiff{Path: "assets/images/icons/added.bin", IsBinary: true}
+	expected["assets/images/icons/added.bin"] = model.FileDiff{Path: "assets/images/icons/added.bin", IsBinary: true, Status: model.FileStatusAdded}
 	removeFile("assets/images/icons/deleted.bin")
-	expected["assets/images/icons/deleted.bin"] = model.FileDiff{Path: "assets/images/icons/deleted.bin", IsBinary: true}
+	expected["assets/images/icons/deleted.bin"] = model.FileDiff{Path: "assets/images/icons/deleted.bin", IsBinary: true, Status: model.FileStatusDeleted}
 	writeFile("assets/conv/text_to_bin.dat", []byte{0x00, 0x01, 0x02, 0x03})
-	expected["assets/conv/text_to_bin.dat"] = model.FileDiff{Path: "assets/conv/text_to_bin.dat", IsBinary: true}
+	expected["assets/conv/text_to_bin.dat"] = model.FileDiff{Path: "assets/conv/text_to_bin.dat", IsBinary: true, Status: model.FileStatusModified}
 	writeFile("assets/conv/bin_to_text.dat", []byte("now plain text\n"))
-	expected["assets/conv/bin_to_text.dat"] = model.FileDiff{Path: "assets/conv/bin_to_text.dat", IsBinary: true}
+	expected["assets/conv/bin_to_text.dat"] = model.FileDiff{Path: "assets/conv/bin_to_text.dat", IsBinary: true, Status: model.FileStatusModified}
 
 	return dir, repo, headCommit, expected
 }

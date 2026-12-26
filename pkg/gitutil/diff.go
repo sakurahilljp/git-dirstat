@@ -118,51 +118,12 @@ func DiffCommitsStream(
 				return model.NewRuntimeError("failed to create patch for %s: %w", patchName, err)
 			}
 
-			for _, fp := range patch.FilePatches() {
-				from, to := fp.Files()
-				isBinary := fp.IsBinary()
-
-				var added, deleted int
-				if !isBinary {
-					for _, chunk := range fp.Chunks() {
-						switch chunk.Type() {
-						case fdiff.Add:
-							added += countLines(chunk.Content())
-						case fdiff.Delete:
-							deleted += countLines(chunk.Content())
-						}
-					}
-				}
-
-				if from != nil && to != nil && from.Path() != to.Path() {
-					// Moved / renamed without rename detection
-					if opts.PathFilter == nil || opts.PathFilter.ShouldProcess(from.Path()) {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case results <- model.FileDiff{Path: from.Path(), Added: 0, Deleted: deleted, IsBinary: isBinary}:
-						}
-					}
-					if opts.PathFilter == nil || opts.PathFilter.ShouldProcess(to.Path()) {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case results <- model.FileDiff{Path: to.Path(), Added: added, Deleted: 0, IsBinary: isBinary}:
-						}
-					}
-				} else {
-					filePath := ""
-					if to != nil {
-						filePath = to.Path()
-					} else if from != nil {
-						filePath = from.Path()
-					}
-					if opts.PathFilter == nil || opts.PathFilter.ShouldProcess(filePath) {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case results <- model.FileDiff{Path: filePath, Added: added, Deleted: deleted, IsBinary: isBinary}:
-						}
+			for _, d := range filePatchesToDiffs(patch) {
+				if opts.PathFilter == nil || opts.PathFilter.ShouldProcess(d.Path) {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case results <- d:
 					}
 				}
 			}
@@ -181,6 +142,58 @@ func DiffCommitsStream(
 	}
 
 	return nil
+}
+
+// filePatchesToDiffs converts all FilePatches in a go-git Patch into model.FileDiff slices,
+// normalizing paths with slashes, assigning FileChangeStatus (A/M/D), and splitting renames.
+func filePatchesToDiffs(patch *object.Patch) []model.FileDiff {
+	var out []model.FileDiff
+	for _, fp := range patch.FilePatches() {
+		from, to := fp.Files()
+		isBinary := fp.IsBinary()
+
+		var added, deleted int
+		if !isBinary {
+			for _, chunk := range fp.Chunks() {
+				switch chunk.Type() {
+				case fdiff.Add:
+					added += countLines(chunk.Content())
+				case fdiff.Delete:
+					deleted += countLines(chunk.Content())
+				}
+			}
+		}
+
+		if from != nil && to != nil && from.Path() != to.Path() {
+			out = append(out,
+				model.FileDiff{Path: filepath.ToSlash(from.Path()), Added: 0, Deleted: deleted, IsBinary: isBinary, Status: model.FileStatusDeleted},
+				model.FileDiff{Path: filepath.ToSlash(to.Path()), Added: added, Deleted: 0, IsBinary: isBinary, Status: model.FileStatusAdded},
+			)
+			continue
+		}
+
+		filePath := ""
+		status := model.FileStatusModified
+		if from == nil && to != nil {
+			filePath = filepath.ToSlash(to.Path())
+			status = model.FileStatusAdded
+		} else if from != nil && to == nil {
+			filePath = filepath.ToSlash(from.Path())
+			status = model.FileStatusDeleted
+		} else if to != nil {
+			filePath = filepath.ToSlash(to.Path())
+		} else if from != nil {
+			filePath = filepath.ToSlash(from.Path())
+		}
+		out = append(out, model.FileDiff{
+			Path:     filePath,
+			Added:    added,
+			Deleted:  deleted,
+			IsBinary: isBinary,
+			Status:   status,
+		})
+	}
+	return out
 }
 
 // DiffWorkingTree computes file diffs between HEAD commit and the working tree.
@@ -309,7 +322,7 @@ func DiffWorkingTreeStream(
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
-					case results <- model.FileDiff{Path: normPathCapture, Added: 0, Deleted: 0, IsBinary: true}:
+					case results <- model.FileDiff{Path: normPathCapture, Added: 0, Deleted: 0, IsBinary: true, Status: model.FileStatusDeleted}:
 					}
 				} else {
 					deletedLines, err := countFileLinesFromObject(headFile)
@@ -319,7 +332,7 @@ func DiffWorkingTreeStream(
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
-					case results <- model.FileDiff{Path: normPathCapture, Added: 0, Deleted: deletedLines, IsBinary: false}:
+					case results <- model.FileDiff{Path: normPathCapture, Added: 0, Deleted: deletedLines, IsBinary: false, Status: model.FileStatusDeleted}:
 					}
 				}
 				return nil
@@ -331,7 +344,7 @@ func DiffWorkingTreeStream(
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
-					case results <- model.FileDiff{Path: normPathCapture, Added: 0, Deleted: 0, IsBinary: true}:
+					case results <- model.FileDiff{Path: normPathCapture, Added: 0, Deleted: 0, IsBinary: true, Status: model.FileStatusAdded}:
 					}
 				} else {
 					addedLines, err := countFileLinesFromDisk(fullDiskPath)
@@ -341,7 +354,7 @@ func DiffWorkingTreeStream(
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
-					case results <- model.FileDiff{Path: normPathCapture, Added: addedLines, Deleted: 0, IsBinary: false}:
+					case results <- model.FileDiff{Path: normPathCapture, Added: addedLines, Deleted: 0, IsBinary: false, Status: model.FileStatusAdded}:
 					}
 				}
 				return nil
@@ -358,7 +371,7 @@ func DiffWorkingTreeStream(
 						select {
 						case <-ctx.Done():
 							return ctx.Err()
-						case results <- model.FileDiff{Path: normPathCapture, Added: 0, Deleted: 0, IsBinary: true}:
+						case results <- model.FileDiff{Path: normPathCapture, Added: 0, Deleted: 0, IsBinary: true, Status: model.FileStatusModified}:
 						}
 					}
 				} else {
@@ -386,7 +399,7 @@ func DiffWorkingTreeStream(
 						select {
 						case <-ctx.Done():
 							return ctx.Err()
-						case results <- model.FileDiff{Path: normPathCapture, Added: added, Deleted: deleted, IsBinary: false}:
+						case results <- model.FileDiff{Path: normPathCapture, Added: added, Deleted: deleted, IsBinary: false, Status: model.FileStatusModified}:
 						}
 					}
 				}

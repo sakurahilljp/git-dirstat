@@ -50,6 +50,11 @@ type Options struct {
 	// RiskLoader optionally loads churn/author risk metrics for the diff tree asynchronously.
 	// When nil, risk badges, churn metrics, and risk/commits sorting are disabled.
 	RiskLoader func() (model.RiskReport, error)
+	// CommitFilesLoader optionally loads repository-wide changed files and metadata for a single commit.
+	// When nil, commit drill-down (Enter in Log/Blame/Diff) is disabled.
+	CommitFilesLoader func(hash string) (model.CommitFilesReport, error)
+	// CommitPatchLoader optionally loads the single-commit unified diff for a repository-relative file path.
+	CommitPatchLoader func(hash, path string) (model.FilePatch, error)
 }
 
 type paneFocus int
@@ -276,6 +281,10 @@ type AppModel struct {
 	riskLoaded               bool
 	riskErr                  error
 	riskMode                 riskDisplayMode
+	drill                    *commitDrillState
+	commitDrillCache         map[string]commitDrillCacheEntry
+	commitPatchCache         map[commitPatchKey]diffCacheEntry
+	drillLoadSeq             int
 }
 
 var defaultSortFields = []string{
@@ -343,6 +352,8 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		blameCache:          make(map[string]blameCacheEntry),
 		logCache:            make(map[logCacheKey]logCacheEntry),
 		commitCache:         make(map[string]commitCacheEntry),
+		commitDrillCache:    make(map[string]commitDrillCacheEntry),
+		commitPatchCache:    make(map[commitPatchKey]diffCacheEntry),
 		riskMode:            riskModeOff,
 	}
 
@@ -555,34 +566,7 @@ func (m *AppModel) currentNode() *model.TreeNode {
 }
 
 func (m *AppModel) paneDimensions() (contentHeight, leftWidth, rightWidth, rightInnerWidth int) {
-	contentHeight = m.height - 6
-	if contentHeight < 5 {
-		contentHeight = 5
-	}
-	if m.width < minTwoPaneWidth {
-		return contentHeight, m.width - 4, 0, 0
-	}
-	if m.width >= wideTwoPaneWidth {
-		leftWidth = (m.width * wideLeftRatio) / 100
-		if leftWidth > wideMaxLeftWidth {
-			leftWidth = wideMaxLeftWidth
-		}
-	} else {
-		leftRatio := 60
-		if m.focus == focusDetail {
-			leftRatio = 30
-		}
-		leftWidth = (m.width * leftRatio) / 100
-	}
-	rightWidth = m.width - leftWidth - 5
-	if rightWidth < 10 {
-		rightWidth = 10
-	}
-	rightInnerWidth = rightWidth - 4
-	if rightInnerWidth < 6 {
-		rightInnerWidth = 6
-	}
-	return contentHeight, leftWidth, rightWidth, rightInnerWidth
+	return m.paneDimensionsForFocus(m.focus)
 }
 
 func (m *AppModel) commitDetailPanelHeight(contentHeight int) int {
@@ -1879,6 +1863,21 @@ func (m *AppModel) renderLogDetailContent(curr *model.TreeNode, resetScroll bool
 	m.detailLineRowEnd = make([]int, len(logicalLines))
 	m.clampDetailCursor()
 
+	// Attach commitHash to each non-separator logical line so Enter drills into that commit.
+	commitIdx := 0
+	for i, lr := range logicalLines {
+		if lr.isSeparator {
+			commitIdx++
+			continue
+		}
+		if commitIdx < len(commits) && commits[commitIdx].Hash != "" {
+			m.detailLines[i] = detailLogicalLine{
+				commitKind: commitKindCommit,
+				commitHash: commits[commitIdx].Hash,
+			}
+		}
+	}
+
 	rows := make([]string, 0, len(logicalLines)+1)
 	for i, lr := range logicalLines {
 		hl := rowHighlightNone
@@ -2319,7 +2318,16 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.syncDetailLayout()
+		if m.drill != nil {
+			m.syncDrillLayout()
+		}
 		return m, nil
+
+	case commitFilesLoadedMsg:
+		return m, m.handleCommitFilesLoaded(msg)
+
+	case commitPatchLoadedMsg:
+		return m, m.handleCommitPatchLoaded(msg)
 
 	case diffLoadedMsg:
 		m.diffCache[msg.path] = diffCacheEntry{
@@ -2507,6 +2515,10 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		if m.drill != nil && (m.drill.isFiltering || m.drill.isSearching) {
+			return m.updateDrillKey(msg)
+		}
+
 		// Global keys
 		switch msg.String() {
 		case "q", "ctrl+c":
@@ -2516,31 +2528,14 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showHelp = !m.showHelp
 			m.helpPage = helpPageKeys
 			return m, nil
-
-		case "tab", "shift+tab":
-			if m.showHelp {
-				if msg.String() == "shift+tab" {
-					m.helpPage = (m.helpPage - 1 + helpPageCount) % helpPageCount
-				} else {
-					m.helpPage = (m.helpPage + 1) % helpPageCount
-				}
-				return m, nil
-			}
-			if m.width >= minTwoPaneWidth {
-				if m.focus == focusTree {
-					m.focus = focusDetail
-				} else {
-					m.focus = focusTree
-				}
-				m.syncDetailLayout()
-				m.refreshDetailViewport(false)
-				m.ensureDetailCursorVisible()
-			}
-			return m, nil
 		}
 
 		if m.showHelp {
 			switch msg.String() {
+			case "tab":
+				m.helpPage = (m.helpPage + 1) % helpPageCount
+			case "shift+tab":
+				m.helpPage = (m.helpPage - 1 + helpPageCount) % helpPageCount
 			case "esc":
 				m.showHelp = false
 				m.helpPage = helpPageKeys
@@ -2552,6 +2547,25 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.helpPage = helpPageKeys
 			case "2":
 				m.helpPage = helpPageRisk
+			}
+			return m, nil
+		}
+
+		if m.drill != nil {
+			return m.updateDrillKey(msg)
+		}
+
+		switch msg.String() {
+		case "tab", "shift+tab":
+			if m.width >= minTwoPaneWidth {
+				if m.focus == focusTree {
+					m.focus = focusDetail
+				} else {
+					m.focus = focusTree
+				}
+				m.syncDetailLayout()
+				m.refreshDetailViewport(false)
+				m.ensureDetailCursorVisible()
 			}
 			return m, nil
 		}
@@ -2626,6 +2640,8 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.setDetailCursor(len(m.detailLines) - 1)
 	case " ":
 		return m, m.toggleCommitDetail()
+	case "enter":
+		return m, m.enterSelectedCommitDrilldown()
 	case "h":
 		m.toggleSameCommitHighlight()
 		return m, nil
@@ -2907,16 +2923,21 @@ func (m *AppModel) View() string {
 		return "Initializing git-dirstat TUI..."
 	}
 
-	// 1. Header
-	header := m.renderHeader()
+	var baseView string
+	if m.drill != nil {
+		baseView = m.renderDrillView()
+	} else {
+		// 1. Header
+		header := m.renderHeader()
 
-	// 2. Main Content (2 Panes)
-	mainContent := m.renderMainPanes()
+		// 2. Main Content (2 Panes)
+		mainContent := m.renderMainPanes()
 
-	// 3. Footer / Status bar
-	footer := m.renderFooter()
+		// 3. Footer / Status bar
+		footer := m.renderFooter()
 
-	baseView := lipgloss.JoinVertical(lipgloss.Left, header, mainContent, footer)
+		baseView = lipgloss.JoinVertical(lipgloss.Left, header, mainContent, footer)
+	}
 
 	// 4. Help Modal Overlay
 	if m.showHelp {
@@ -3616,15 +3637,19 @@ func (m *AppModel) renderFooter() string {
 			if m.isDiffViewActive() {
 				hunkHint = "  [[/]] Hunk"
 			}
+			drillHint := ""
+			if m.opts.CommitFilesLoader != nil && ((logEnabled && m.logMode != logModeNone) || (blameEnabled && curr != nil && !curr.IsDir)) {
+				drillHint = "  [Enter] Files"
+			}
 			switch {
 			case logEnabled && m.logMode == logModeOneline:
-				logKeys := "[↑/↓/j/k] Line  [Space] Commit  [l] Log  [L] Detail"
+				logKeys := "[↑/↓/j/k] Line  [Space] Commit" + drillHint + "  [l] Log  [L] Detail"
 				if blameSwitchable {
 					logKeys += "  [b/B] Blame"
 				}
 				bar = fmt.Sprintf(" Focus: %s  |  %s  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys, searchHint)
 			case logEnabled && m.logMode == logModeDetail:
-				logKeys := "[↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [l] Log  [L] Detail"
+				logKeys := "[↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page" + drillHint + "  [l] Log  [L] Detail"
 				if blameSwitchable {
 					logKeys += "  [b/B] Blame"
 				}
@@ -3635,15 +3660,15 @@ func (m *AppModel) renderFooter() string {
 					hlHint = "[h] Highlight:off"
 				}
 				if logEnabled {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  %s  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hlHint, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  %s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hlHint, drillHint, searchHint)
 				} else {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  %s  [Space] Commit  [b] Blame+Date  [B] Blame  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hlHint, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  %s  [Space] Commit%s  [b] Blame+Date  [B] Blame  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hlHint, drillHint, searchHint)
 				}
 			case blameEnabled:
 				if logEnabled {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hunkHint, drillHint, searchHint)
 				} else {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [Space] Commit  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, drillHint, searchHint)
 				}
 			case logEnabled:
 				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
@@ -3743,6 +3768,8 @@ func helpPageBodyLines(page int) []string {
 		"  PgUp, PgDn    Move full page up / down",
 		"  g, G          Jump to first / last line",
 		"  Space         Toggle commit detail panel (Diff / Blame / Oneline Log)",
+		"  Enter         Open commit drill-down (changed files & diff)",
+		"  Backspace     Exit commit drill-down (also Esc from Commit Files pane)",
 		"  /             Search in Diff / Blame / Log pane",
 		"  n, N          Jump to next / previous search match",
 		"  Esc           Clear search / return focus to Tree pane",
@@ -4525,20 +4552,5 @@ func (m *AppModel) applyPendingDetailSearchJump() tea.Cmd {
 }
 
 func (m *AppModel) detailSearchStatusBadge() string {
-	if m.detailSearchQuery == "" {
-		return ""
-	}
-	total := len(m.detailSearchMatches)
-	if total == 0 {
-		if m.isDetailSearching {
-			return "[No match]"
-		}
-		return "[0/0]"
-	}
-	for i, idx := range m.detailSearchMatches {
-		if idx == m.detailCursor {
-			return fmt.Sprintf("[%d/%d]", i+1, total)
-		}
-	}
-	return fmt.Sprintf("[-/%d]", total)
+	return m.detailSearchStatusBadgeFor(m.detailSearchQuery, m.detailSearchMatches, m.detailCursor, m.isDetailSearching)
 }

@@ -1,0 +1,1508 @@
+package tui
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
+	"github.com/sakurahilljp/git-dirstat/pkg/model"
+)
+
+func keyRune(r rune) tea.KeyMsg {
+	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+}
+
+func typeRunes(m *AppModel, s string) tea.Cmd {
+	var last tea.Cmd
+	for _, r := range s {
+		_, last = m.Update(keyRune(r))
+	}
+	return last
+}
+
+func stripANSI(s string) string {
+	return ansiEscapePattern.ReplaceAllString(s, "")
+}
+
+func makeDrillReport(hash string, isMerge bool, parentCount int, truncated bool) model.CommitFilesReport {
+	short := hash
+	if len(short) > 7 {
+		short = short[:7]
+	}
+	root := &model.TreeNode{
+		Name:     ".",
+		Path:     ".",
+		IsDir:    true,
+		Files:    5,
+		Added:    32,
+		Deleted:  12,
+		Net:      20,
+		Percent:  100.0,
+		Depth:    0,
+		Expanded: true,
+		FileDiffs: []model.FileDiff{
+			{Path: "README.md", Added: 2, Deleted: 1, Status: model.FileStatusModified},
+		},
+		Children: []*model.TreeNode{
+			{
+				Name:     "pkg/",
+				Path:     "pkg/",
+				IsDir:    true,
+				Files:    3,
+				Added:    30,
+				Deleted:  11,
+				Net:      19,
+				Percent:  93.2,
+				Depth:    1,
+				Expanded: true,
+				FileDiffs: []model.FileDiff{
+					{Path: "pkg/add.go", Added: 20, Deleted: 0, Status: model.FileStatusAdded},
+					{Path: "pkg/del.go", Added: 0, Deleted: 11, Status: model.FileStatusDeleted},
+				},
+				Children: []*model.TreeNode{
+					{
+						Name:     "sub/",
+						Path:     "pkg/sub/",
+						IsDir:    true,
+						Files:    1,
+						Added:    10,
+						Deleted:  0,
+						Net:      10,
+						Percent:  22.7,
+						Depth:    2,
+						Expanded: true,
+						FileDiffs: []model.FileDiff{
+							{Path: "pkg/sub/deep.go", Added: 10, Deleted: 0, Status: model.FileStatusAdded},
+						},
+						Children: []*model.TreeNode{
+							{
+								Name:    "deep.go",
+								Path:    "pkg/sub/deep.go",
+								IsDir:   false,
+								Files:   1,
+								Added:   10,
+								Deleted: 0,
+								Net:     10,
+								Percent: 22.7,
+								Depth:   3,
+								Status:  model.FileStatusAdded,
+							},
+						},
+					},
+					{
+						Name:    "add.go",
+						Path:    "pkg/add.go",
+						IsDir:   false,
+						Files:   1,
+						Added:   20,
+						Deleted: 0,
+						Net:     20,
+						Percent: 45.5,
+						Depth:   2,
+						Status:  model.FileStatusAdded,
+					},
+					{
+						Name:    "del.go",
+						Path:    "pkg/del.go",
+						IsDir:   false,
+						Files:   1,
+						Added:   0,
+						Deleted: 11,
+						Net:     -11,
+						Percent: 25.0,
+						Depth:   2,
+						Status:  model.FileStatusDeleted,
+					},
+				},
+			},
+			{
+				Name:     "assets/",
+				Path:     "assets/",
+				IsDir:    true,
+				Files:    1,
+				Added:    0,
+				Deleted:  0,
+				Net:      0,
+				Percent:  0.0,
+				Depth:    1,
+				Expanded: true,
+				FileDiffs: []model.FileDiff{
+					{Path: "assets/logo.png", Added: 0, Deleted: 0, IsBinary: true, Status: model.FileStatusModified},
+				},
+				Children: []*model.TreeNode{
+					{
+						Name:     "logo.png",
+						Path:     "assets/logo.png",
+						IsDir:    false,
+						Files:    1,
+						Added:    0,
+						Deleted:  0,
+						Net:      0,
+						Percent:  0.0,
+						Depth:    2,
+						Status:   model.FileStatusModified,
+						IsBinary: true,
+					},
+				},
+			},
+			{
+				Name:    "README.md",
+				Path:    "README.md",
+				IsDir:   false,
+				Files:   1,
+				Added:   2,
+				Deleted: 1,
+				Net:     1,
+				Percent: 6.8,
+				Depth:   1,
+				Status:  model.FileStatusModified,
+			},
+		},
+	}
+
+	msg := ""
+	totalMatched := 5
+	if truncated {
+		totalMatched = 50
+		msg = "Showing first 5 of 50 changed entries"
+	}
+
+	return model.CommitFilesReport{
+		Commit: model.CommitInfo{
+			Hash:        hash,
+			ShortHash:   short,
+			AuthorName:  "Alice Dev",
+			AuthorEmail: "alice@example.com",
+			Date:        time.Date(2026, 5, 1, 14, 30, 0, 0, time.UTC),
+			Message:     "feat: drill-down commit\n\nSecond paragraph line 1.\nSecond paragraph line 2.\n",
+		},
+		IsMerge:      isMerge,
+		ParentCount:  parentCount,
+		Tree:         &model.TreeReport{Target: ".", Summary: model.Summary{TotalFiles: 5, TotalAdded: 32, TotalDeleted: 12, Net: 20}, Root: root},
+		TotalMatched: totalMatched,
+		Truncated:    truncated,
+		Message:      msg,
+	}
+}
+
+func makeMultiHunkDiff() string {
+	var b strings.Builder
+	b.WriteString("diff --git a/pkg/add.go b/pkg/add.go\n")
+	b.WriteString("index 1111111..2222222 100644\n")
+	b.WriteString("--- a/pkg/add.go\n")
+	b.WriteString("+++ b/pkg/add.go\n")
+	b.WriteString("@@ -1,4 +1,5 @@\n")
+	b.WriteString(" package pkg\n")
+	b.WriteString("+func alpha() { return needle }\n")
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&b, " // context line %d\n", i)
+	}
+	b.WriteString("@@ -30,4 +31,5 @@\n")
+	b.WriteString(" func middle() {}\n")
+	b.WriteString("+var beta = \"NEEDLE\"\n")
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&b, " // second block %d\n", i)
+	}
+	b.WriteString("@@ -60,3 +62,4 @@\n")
+	b.WriteString(" func tail() {}\n")
+	b.WriteString("+var gamma = needle\n")
+	return b.String()
+}
+
+func execCmd(m *AppModel, cmd tea.Cmd) tea.Cmd {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if msg == nil {
+		return nil
+	}
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		var next []tea.Cmd
+		for _, sub := range batch {
+			if c := execCmd(m, sub); c != nil {
+				next = append(next, c)
+			}
+		}
+		return batchCmds(next...)
+	}
+	_, next := m.Update(msg)
+	return next
+}
+
+func runCmdLoop(m *AppModel, cmd tea.Cmd) {
+	queue := []tea.Cmd{cmd}
+	for steps := 0; len(queue) > 0 && steps < 32; steps++ {
+		c := queue[0]
+		queue = queue[1:]
+		if next := execCmd(m, c); next != nil {
+			queue = append(queue, next)
+		}
+	}
+}
+
+func setupDrillModel(t *testing.T, opts Options) (*AppModel, string, string) {
+	t.Helper()
+	hash1 := strings.Repeat("1", 40)
+	hash2 := strings.Repeat("2", 40)
+	report := createTestTreeReport()
+	app := NewAppModel(report, opts)
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	return app, hash1, hash2
+}
+
+func selectDrillNodeByPath(t *testing.T, app *AppModel, path string) tea.Cmd {
+	t.Helper()
+	if app.drill == nil {
+		t.Fatalf("drill is nil")
+	}
+	for i, fn := range app.drill.visibleNodes {
+		if fn.node != nil && fn.node.Path == path {
+			app.drill.cursor = i
+			app.drillAdjustScroll()
+			return app.onDrillSelectionChanged()
+		}
+	}
+	t.Fatalf("node path %q not found in drill visibleNodes", path)
+	return nil
+}
+
+func TestCommitDrill_EntryPoints(t *testing.T) {
+	hash1 := strings.Repeat("a", 40)
+	hash2 := strings.Repeat("b", 40)
+	logEntries := []model.LogEntry{
+		{
+			Hash:         hash1,
+			ShortHash:    hash1[:7],
+			AuthorName:   "Alice",
+			AuthorEmail:  "alice@example.com",
+			Date:         time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC),
+			Subject:      "first subject",
+			Message:      "first subject\n\nbody line one\n",
+			FilesChanged: 2,
+			Added:        10,
+			Deleted:      3,
+			StatsLoaded:  true,
+		},
+		{
+			Hash:        hash2,
+			ShortHash:   hash2[:7],
+			AuthorName:  "Bob",
+			AuthorEmail: "bob@example.com",
+			Date:        time.Date(2026, 5, 2, 10, 0, 0, 0, time.UTC),
+			Subject:     "second subject",
+			Message:     "second subject\n",
+		},
+	}
+
+	makeOpts := func(withCommitLoader bool) Options {
+		opts := Options{
+			DiffLoader: func(path string) (model.FilePatch, error) {
+				return model.FilePatch{
+					Path: path,
+					Diff: "diff --git a/pkg/tree.go b/pkg/tree.go\n@@ -1,2 +1,3 @@\n line1\n+added local\n line2\n",
+				}, nil
+			},
+			BlameLoader: func(path string) (model.FileBlame, error) {
+				return model.FileBlame{
+					Path:          path,
+					IsWorkingTree: true,
+					OldLines: []model.BlameLine{
+						{Hash: hash1[:7], FullHash: hash1, AuthorName: "Alice", Date: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)},
+						{Hash: hash2[:7], FullHash: hash2, AuthorName: "Bob", Date: time.Date(2026, 5, 2, 0, 0, 0, 0, time.UTC)},
+					},
+					SourceLines: []model.SourceBlameLine{
+						{LineNo: 1, Text: "line1", Blame: model.BlameLine{Hash: hash1[:7], FullHash: hash1, AuthorName: "Alice"}},
+						{LineNo: 2, Text: "added local", IsLocal: true},
+						{LineNo: 3, Text: "line2", Blame: model.BlameLine{Hash: hash2[:7], FullHash: hash2, AuthorName: "Bob"}},
+					},
+				}, nil
+			},
+			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
+			},
+		}
+		if withCommitLoader {
+			opts.CommitFilesLoader = func(hash string) (model.CommitFilesReport, error) {
+				return makeDrillReport(hash, false, 1, false), nil
+			}
+			opts.CommitPatchLoader = func(hash, path string) (model.FilePatch, error) {
+				return model.FilePatch{Path: path, Diff: makeMultiHunkDiff()}, nil
+			}
+		}
+		return opts
+	}
+
+	t.Run("oneline log Enter opens drill-down", func(t *testing.T) {
+		app, _, _ := setupDrillModel(t, makeOpts(true))
+		runCmdLoop(app, keyCmd(app, keyRune('l')))
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab}) // focusDetail
+		cmd := keyCmd(app, tea.KeyMsg{Type: tea.KeyEnter})
+		if app.drill == nil || app.drill.hash != hash1 {
+			t.Fatalf("expected drill-down for %s, got %+v", hash1, app.drill)
+		}
+		runCmdLoop(app, cmd)
+		if app.drill.report == nil {
+			t.Fatalf("expected drill report loaded")
+		}
+	})
+
+	t.Run("detailed log Enter works on header/meta/stats/body and is no-op on separator", func(t *testing.T) {
+		app, _, _ := setupDrillModel(t, makeOpts(true))
+		runCmdLoop(app, keyCmd(app, keyRune('L')))
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+
+		// Check all lines of commit 1 (0..6) open hash1, separator (7) is no-op, commit 2 (8) opens hash2.
+		for i := 0; i < len(app.detailLines); i++ {
+			app.detailCursor = i
+			line := app.detailLines[i]
+			cmd := keyCmd(app, tea.KeyMsg{Type: tea.KeyEnter})
+			if line.commitKind == commitKindNone {
+				if app.drill != nil {
+					t.Errorf("line %d (separator) should be no-op, opened drill %s", i, app.drill.hash)
+				}
+				continue
+			}
+			if app.drill == nil || app.drill.hash != line.commitHash {
+				t.Errorf("line %d expected drill %s, got %+v", i, line.commitHash, app.drill)
+				continue
+			}
+			runCmdLoop(app, cmd)
+			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+		}
+		// Explicitly verify we saw a separator line and both commit hashes.
+		var sawSep, sawH1, sawH2 bool
+		for _, l := range app.detailLines {
+			if l.commitKind == commitKindNone {
+				sawSep = true
+			} else if l.commitHash == hash1 {
+				sawH1 = true
+			} else if l.commitHash == hash2 {
+				sawH2 = true
+			}
+		}
+		if !sawSep || !sawH1 || !sawH2 {
+			t.Fatalf("expected separator + both hashes in detailed log: sep=%v h1=%v h2=%v", sawSep, sawH1, sawH2)
+		}
+	})
+
+	t.Run("blame view committed line opens drill-down and local line is no-op", func(t *testing.T) {
+		app, _, _ := setupDrillModel(t, makeOpts(true))
+		app.cursor = 2 // pkg/tree.go
+		runCmdLoop(app, app.onSelectionChanged())
+		runCmdLoop(app, keyCmd(app, keyRune('B')))
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+
+		// Committed line 0 -> hash1
+		app.detailCursor = 0
+		runCmdLoop(app, keyCmd(app, tea.KeyMsg{Type: tea.KeyEnter}))
+		if app.drill == nil || app.drill.hash != hash1 {
+			t.Fatalf("expected drill %s on committed blame line, got %+v", hash1, app.drill)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+
+		// Local uncommitted line 1 -> no-op
+		app.detailCursor = 1
+		cmd := keyCmd(app, tea.KeyMsg{Type: tea.KeyEnter})
+		if cmd != nil || app.drill != nil {
+			t.Fatalf("expected no-op on local blame line, got drill=%+v", app.drill)
+		}
+	})
+
+	t.Run("diff view with blame loaded opens drill-down on committed line", func(t *testing.T) {
+		app, _, _ := setupDrillModel(t, makeOpts(true))
+		app.cursor = 2 // pkg/tree.go
+		runCmdLoop(app, app.onSelectionChanged())
+		// Pre-load blame while staying in Diff view (toggle blame on then off).
+		runCmdLoop(app, keyCmd(app, keyRune('B')))
+		runCmdLoop(app, keyCmd(app, keyRune('B')))
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+
+		var committedIdx, localIdx = -1, -1
+		for i, l := range app.detailLines {
+			if l.commitKind == commitKindCommit && committedIdx == -1 {
+				committedIdx = i
+			}
+			if l.commitKind == commitKindLocal && localIdx == -1 {
+				localIdx = i
+			}
+		}
+		if committedIdx == -1 || localIdx == -1 {
+			t.Fatalf("expected both committed and local lines in diff view: committed=%d local=%d lines=%+v", committedIdx, localIdx, app.detailLines)
+		}
+
+		app.detailCursor = localIdx
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		if app.drill != nil {
+			t.Fatalf("expected no-op on local diff line")
+		}
+
+		app.detailCursor = committedIdx
+		runCmdLoop(app, keyCmd(app, tea.KeyMsg{Type: tea.KeyEnter}))
+		if app.drill == nil || app.drill.hash != hash1 {
+			t.Fatalf("expected drill %s on committed diff line, got %+v", hash1, app.drill)
+		}
+	})
+
+	t.Run("no-op when CommitFilesLoader is nil", func(t *testing.T) {
+		app, _, _ := setupDrillModel(t, makeOpts(false))
+		runCmdLoop(app, keyCmd(app, keyRune('l')))
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+		cmd := keyCmd(app, tea.KeyMsg{Type: tea.KeyEnter})
+		if cmd != nil || app.drill != nil {
+			t.Fatalf("expected no-op when CommitFilesLoader is nil")
+		}
+	})
+}
+
+func keyCmd(m *AppModel, msg tea.KeyMsg) tea.Cmd {
+	_, cmd := m.Update(msg)
+	return cmd
+}
+
+func TestCommitDrill_AsyncLoadingStaleErrorsAndCache(t *testing.T) {
+	hash1 := strings.Repeat("a", 40)
+	hash2 := strings.Repeat("b", 40)
+	errHash := strings.Repeat("e", 40)
+
+	var filesCalls = make(map[string]int)
+	var patchCalls = make(map[string]int)
+
+	opts := Options{
+		NoColor: true,
+		CommitFilesLoader: func(hash string) (model.CommitFilesReport, error) {
+			filesCalls[hash]++
+			if hash == errHash {
+				return model.CommitFilesReport{}, errors.New("boom files")
+			}
+			return makeDrillReport(hash, false, 1, false), nil
+		},
+		CommitPatchLoader: func(hash, path string) (model.FilePatch, error) {
+			patchCalls[hash+":"+path]++
+			if path == "pkg/del.go" {
+				return model.FilePatch{}, errors.New("boom patch")
+			}
+			return model.FilePatch{Path: path, Diff: makeMultiHunkDiff()}, nil
+		},
+	}
+
+	app := NewAppModel(createTestTreeReport(), opts)
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	// Enter drill-down (before async msg arrives -> loading state)
+	cmd1 := app.enterCommitDrilldown(hash1)
+	if app.drill == nil || !app.drill.loading {
+		t.Fatalf("expected loading state")
+	}
+	loadingView := app.View()
+	if !strings.Contains(loadingView, "Loading changed files...") ||
+		!strings.Contains(loadingView, "Loading commit files...") ||
+		!strings.Contains(loadingView, "Loading commit metadata...") {
+		t.Errorf("unexpected loading view:\n%s", loadingView)
+	}
+	seq1 := app.drillLoadSeq
+
+	// Deliver stale msg with old seq / wrong hash
+	staleReport := makeDrillReport(hash2, true, 2, false)
+	_, _ = app.Update(commitFilesLoadedMsg{seq: seq1 - 1, hash: hash1, report: staleReport})
+	if !app.drill.loading || app.drill.report != nil {
+		t.Fatalf("stale seq message should not resolve active drill state")
+	}
+
+	// Execute real loader message
+	runCmdLoop(app, cmd1)
+	if app.drill.loading || app.drill.report == nil || app.drill.report.Commit.Hash != hash1 {
+		t.Fatalf("expected report for hash1 loaded, got %+v", app.drill)
+	}
+	if filesCalls[hash1] != 1 {
+		t.Fatalf("expected 1 files loader call, got %d", filesCalls[hash1])
+	}
+
+	// Exit and re-enter -> cache reuse (no second call)
+	app.exitCommitDrilldown()
+	cmdReuse := app.enterCommitDrilldown(hash1)
+	if cmdReuse != nil {
+		runCmdLoop(app, cmdReuse)
+	}
+	if filesCalls[hash1] != 1 {
+		t.Errorf("expected cached report reused without second call, got %d", filesCalls[hash1])
+	}
+
+	// Patch loading state + stale patch rejection
+	patchCmd := selectDrillNodeByPath(t, app, "pkg/add.go")
+	if !app.drill.patchLoading {
+		t.Fatalf("expected patchLoading=true")
+	}
+	if !strings.Contains(app.View(), "Loading diff...") {
+		t.Errorf("expected Loading diff... in view")
+	}
+	pSeq := app.drill.patchLoadSeq
+	_, _ = app.Update(commitPatchLoadedMsg{
+		seq:   pSeq - 1,
+		key:   commitPatchKey{hash: hash1, path: "pkg/add.go"},
+		patch: model.FilePatch{Path: "pkg/add.go", Diff: "STALE DIFF"},
+	})
+	if !app.drill.patchLoading || strings.Contains(app.drill.detailViewport.View(), "STALE DIFF") {
+		t.Fatalf("stale patch message should not overwrite active loading state")
+	}
+	runCmdLoop(app, patchCmd)
+	if !strings.Contains(app.drill.detailViewport.View(), "func alpha()") {
+		t.Errorf("expected loaded diff content, got:\n%s", app.drill.detailViewport.View())
+	}
+	if patchCalls[hash1+":pkg/add.go"] != 1 {
+		t.Fatalf("expected 1 patch call, got %d", patchCalls[hash1+":pkg/add.go"])
+	}
+
+	// Error patch load + cache reuse
+	errPatchCmd := selectDrillNodeByPath(t, app, "pkg/del.go")
+	runCmdLoop(app, errPatchCmd)
+	if !strings.Contains(app.drill.detailViewport.View(), "Failed to load diff: boom patch") {
+		t.Errorf("expected patch error in view, got:\n%s", app.drill.detailViewport.View())
+	}
+	// Move back to pkg/add.go (cached -> nil cmd) and pkg/del.go (cached error -> nil cmd)
+	if c := selectDrillNodeByPath(t, app, "pkg/add.go"); c != nil {
+		t.Errorf("expected nil cmd on cached patch reuse")
+	}
+	if c := selectDrillNodeByPath(t, app, "pkg/del.go"); c != nil {
+		t.Errorf("expected nil cmd on cached error patch reuse")
+	}
+	if patchCalls[hash1+":pkg/add.go"] != 1 || patchCalls[hash1+":pkg/del.go"] != 1 {
+		t.Errorf("expected cached patch calls == 1, got %+v", patchCalls)
+	}
+
+	// Stale commitFilesLoadedMsg for wrong hash while active
+	_, _ = app.Update(commitFilesLoadedMsg{seq: app.drillLoadSeq, hash: hash2, report: staleReport})
+	if app.drill.hash != hash1 || app.drill.report.Commit.Hash != hash1 {
+		t.Fatalf("wrong hash msg must not overwrite active drill")
+	}
+
+	// CommitFilesLoader error display & caching
+	errCmd := app.enterCommitDrilldown(errHash)
+	runCmdLoop(app, errCmd)
+	errView := app.View()
+	if !strings.Contains(errView, "Failed to load commit") || !strings.Contains(errView, "boom files") {
+		t.Errorf("expected commit error in view:\n%s", errView)
+	}
+	app.exitCommitDrilldown()
+	if c := app.enterCommitDrilldown(errHash); c != nil {
+		t.Errorf("expected cached commit error to return nil cmd")
+	}
+	if app.drill.loadErr == nil || filesCalls[errHash] != 1 {
+		t.Errorf("expected cached error reused once, got err=%v calls=%d", app.drill.loadErr, filesCalls[errHash])
+	}
+
+	// Nil CommitPatchLoader fallback
+	appNoPatch := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(hash string) (model.CommitFilesReport, error) {
+			return makeDrillReport(hash, false, 1, false), nil
+		},
+	})
+	_, _ = appNoPatch.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	runCmdLoop(appNoPatch, appNoPatch.enterCommitDrilldown(hash1))
+	_ = selectDrillNodeByPath(t, appNoPatch, "pkg/add.go")
+	if !strings.Contains(appNoPatch.drill.detailViewport.View(), "Patch diff unavailable") {
+		t.Errorf("expected Patch diff unavailable, got %q", appNoPatch.drill.detailViewport.View())
+	}
+}
+
+func TestCommitDrill_LeftTreePaneInteractions(t *testing.T) {
+	hash := strings.Repeat("c", 40)
+	opts := Options{
+		ShowPercent: true,
+		ShowGraph:   true,
+		NoColor:     true,
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, false, 1, false), nil
+		},
+		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+			return model.FilePatch{Path: p, Diff: makeMultiHunkDiff()}, nil
+		},
+	}
+
+	app := NewAppModel(createTestTreeReport(), opts)
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+
+	view := app.View()
+	// Initial full expansion includes deepest file deep.go
+	for _, want := range []string{"deep.go", "[A]", "[M]", "[D]", "[B]", "45.5%", "■"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("expected %q in initial drill tree view:\n%s", want, view)
+		}
+	}
+
+	// Navigation j/k
+	_, _ = app.Update(keyRune('j'))
+	if app.drill.cursor != 1 {
+		t.Fatalf("expected cursor 1 after j, got %d", app.drill.cursor)
+	}
+	_, _ = app.Update(keyRune('k'))
+	if app.drill.cursor != 0 {
+		t.Fatalf("expected cursor 0 after k, got %d", app.drill.cursor)
+	}
+
+	// Collapse/expand with Space, right, Enter on dir, left/h
+	selectDrillNodeByPath(t, app, "pkg/")
+	_, _ = app.Update(keyRune(' '))
+	if app.drill.currentNode().Expanded {
+		t.Errorf("expected Space to collapse pkg/")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if !app.drill.currentNode().Expanded {
+		t.Errorf("expected Right to expand pkg/")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.drill.currentNode().Expanded {
+		t.Errorf("expected Enter on dir to collapse pkg/")
+	}
+	_, _ = app.Update(keyRune(' ')) // re-expand
+	_, _ = app.Update(keyRune('h')) // collapses expanded dir
+	if app.drill.currentNode().Expanded {
+		t.Errorf("expected h to collapse expanded dir")
+	}
+	// h on collapsed dir jumps to parent (root)
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if app.drill.currentNode().Path != "." {
+		t.Errorf("expected Left on collapsed dir to step to root, got %q", app.drill.currentNode().Path)
+	}
+
+	// O collapses all except root; o expands all
+	_, _ = app.Update(keyRune('O'))
+	for _, fn := range app.drill.visibleNodes {
+		if fn.node.Path != "." && fn.node.IsDir && fn.node.Expanded {
+			t.Errorf("expected dir %q collapsed after O", fn.node.Path)
+		}
+	}
+	if !app.drill.report.Tree.Root.Expanded {
+		t.Errorf("expected root to stay expanded after O")
+	}
+	_, _ = app.Update(keyRune('o'))
+	foundDeep := false
+	for _, fn := range app.drill.visibleNodes {
+		if fn.node.Path == "pkg/sub/deep.go" {
+			foundDeep = true
+		}
+	}
+	if !foundDeep {
+		t.Errorf("expected deep.go visible after o")
+	}
+
+	// Sort cycle s
+	wantSorts := []string{model.SortDeleted, model.SortNet, model.SortPercent, model.SortFiles, model.SortPath, model.SortAdded}
+	for _, wantSort := range wantSorts {
+		_, _ = app.Update(keyRune('s'))
+		if app.drill.sortField != wantSort {
+			t.Errorf("expected sortField %q, got %q", wantSort, app.drill.sortField)
+		}
+		if !strings.Contains(app.View(), "Sort: "+wantSort) {
+			t.Errorf("expected footer to show Sort: %s", wantSort)
+		}
+	}
+
+	// Enter on file moves focus to right diff pane (>=80 cols)
+	runCmdLoop(app, selectDrillNodeByPath(t, app, "pkg/add.go"))
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.drill.focus != focusDetail {
+		t.Fatalf("expected focusDetail after Enter on file at width=120, got %v", app.drill.focus)
+	}
+	// Tab returns to tree
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.drill.focus != focusTree {
+		t.Fatalf("expected focusTree after Tab")
+	}
+
+	// Live path filter / + typing + Enter + Esc clear
+	_, _ = app.Update(keyRune('/'))
+	if !app.drill.isFiltering {
+		t.Fatalf("expected isFiltering=true")
+	}
+	typeRunes(app, "deep")
+	if len(app.drill.visibleNodes) == 0 {
+		t.Fatalf("expected matching nodes for 'deep'")
+	}
+	foundOnlyDeepPath := true
+	for _, fn := range app.drill.visibleNodes {
+		if !fn.node.IsDir && fn.node.Path != "pkg/sub/deep.go" {
+			foundOnlyDeepPath = false
+		}
+	}
+	if !foundOnlyDeepPath {
+		t.Errorf("filter 'deep' left unexpected file nodes: %+v", app.drill.visibleNodes)
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.drill.isFiltering || app.drill.filterQuery != "deep" {
+		t.Fatalf("expected committed filter 'deep', got isFiltering=%v query=%q", app.drill.isFiltering, app.drill.filterQuery)
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.drill.filterQuery != "" || app.drill == nil {
+		t.Fatalf("expected Esc to clear filter while staying in drill, got drill=%v query=%q", app.drill, app.drill.filterQuery)
+	}
+}
+
+func TestCommitDrill_RightPaneInfoDiffHunkAndSearch(t *testing.T) {
+	hash := strings.Repeat("d", 40)
+	opts := Options{
+		NoColor: true,
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, true, 2, true), nil
+		},
+		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+			if p == "assets/logo.png" {
+				return model.FilePatch{Path: p, IsBinary: true, Message: "Binary file (diff unavailable)"}, nil
+			}
+			return model.FilePatch{
+				Path:      p,
+				Diff:      makeMultiHunkDiff(),
+				Truncated: true,
+				Message:   "... (diff truncated at 40 lines)",
+			}, nil
+		},
+	}
+
+	app := NewAppModel(createTestTreeReport(), opts)
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 180, Height: 28})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+
+	// Root dir info: full hash, merge notice, truncation note, full commit message, direct file badge
+	rootView := app.View()
+	for _, want := range []string{
+		hash,
+		"[Merge: 2 parents, diff vs 1st parent]",
+		"Showing first 5 of 50 changed entries",
+		"feat: drill-down commit",
+		"Second paragraph line 1.",
+		"Direct Files:",
+		"[M]",
+		"README.md",
+	} {
+		if !strings.Contains(rootView, want) {
+			t.Errorf("expected %q in root dir info view:\n%s", want, rootView)
+		}
+	}
+
+	// Binary file patch view
+	runCmdLoop(app, selectDrillNodeByPath(t, app, "assets/logo.png"))
+	if !strings.Contains(app.View(), "Binary file (diff unavailable)") {
+		t.Errorf("expected binary notice in right pane")
+	}
+
+	// Directory without direct files (add empty dir to tree temporarily)
+	emptyDir := &model.TreeNode{Name: "empty/", Path: "empty/", IsDir: true, Depth: 1, Expanded: true}
+	app.drill.report.Tree.Root.Children = append(app.drill.report.Tree.Root.Children, emptyDir)
+	app.drill.rebuildVisibleNodes()
+	_ = selectDrillNodeByPath(t, app, "empty/")
+	if !strings.Contains(app.View(), "(No direct files in this directory)") {
+		t.Errorf("expected empty dir message in right pane:\n%s", app.View())
+	}
+	// Pressing / in detail focus on a dir switches to tree and opens filter
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab}) // focusDetail
+	_, _ = app.Update(keyRune('/'))
+	if app.drill.focus != focusTree || !app.drill.isFiltering {
+		t.Errorf("expected / on dir detail to focus tree and start filtering")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Multi-hunk file diff navigation, hunk jumps, and search
+	runCmdLoop(app, selectDrillNodeByPath(t, app, "pkg/add.go"))
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter}) // focusDetail
+	// Scroll to bottom to verify truncation note rendered at end of diff viewport.
+	_, _ = app.Update(keyRune('G'))
+	if !strings.Contains(app.drill.detailViewport.View(), "diff truncated at 40 lines") {
+		t.Errorf("expected truncation note at bottom of diff viewport:\n%s", app.drill.detailViewport.View())
+	}
+	_, _ = app.Update(keyRune('g'))
+
+	// Scrolling: j/k, u/d, pgup/pgdown, g/G
+	_, _ = app.Update(keyRune('j'))
+	if app.drill.detailCursor != 1 {
+		t.Fatalf("expected detailCursor 1 after j, got %d", app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune('k'))
+	if app.drill.detailCursor != 0 {
+		t.Fatalf("expected detailCursor 0 after k, got %d", app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune('d'))
+	afterD := app.drill.detailCursor
+	if afterD <= 0 {
+		t.Fatalf("expected d to move cursor down, got %d", afterD)
+	}
+	_, _ = app.Update(keyRune('u'))
+	if app.drill.detailCursor != 0 {
+		t.Fatalf("expected u to move cursor back to 0, got %d", app.drill.detailCursor)
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	if app.drill.detailCursor <= 0 {
+		t.Fatalf("expected PgDn to move cursor down")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	if app.drill.detailCursor != 0 {
+		t.Fatalf("expected PgUp to return to 0, got %d", app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune('G'))
+	if app.drill.detailCursor != len(app.drill.detailLines)-1 {
+		t.Fatalf("expected G to jump to last line %d, got %d", len(app.drill.detailLines)-1, app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune('g'))
+	if app.drill.detailCursor != 0 {
+		t.Fatalf("expected g to jump to 0, got %d", app.drill.detailCursor)
+	}
+
+	// Hunk jump ] and [ with wrap-around
+	hunks := diffHunkStarts(app.drill.detailLines)
+	if len(hunks) != 3 {
+		t.Fatalf("expected 3 hunks, got %d: %v", len(hunks), hunks)
+	}
+	_, _ = app.Update(keyRune(']'))
+	if app.drill.detailCursor != hunks[0] {
+		t.Errorf("first ] expected %d, got %d", hunks[0], app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune(']'))
+	if app.drill.detailCursor != hunks[1] {
+		t.Errorf("second ] expected %d, got %d", hunks[1], app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune(']'))
+	if app.drill.detailCursor != hunks[2] {
+		t.Errorf("third ] expected %d, got %d", hunks[2], app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune(']')) // wrap around
+	if app.drill.detailCursor != hunks[0] {
+		t.Errorf("wrap ] expected %d, got %d", hunks[0], app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune('[')) // wrap backward
+	if app.drill.detailCursor != hunks[2] {
+		t.Errorf("wrap [ expected %d, got %d", hunks[2], app.drill.detailCursor)
+	}
+
+	// Incremental search / + n/N + Esc cancel + Esc clear
+	app.drill.detailCursor = 0
+	_, _ = app.Update(keyRune('/'))
+	typeRunes(app, "needle")
+	if len(app.drill.searchMatches) != 3 {
+		t.Fatalf("expected 3 case-insensitive matches for 'needle', got %v", app.drill.searchMatches)
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.drill.isSearching || app.drill.searchQuery != "needle" {
+		t.Fatalf("expected committed search 'needle'")
+	}
+	firstMatch := app.drill.detailCursor
+	_, _ = app.Update(keyRune('n'))
+	secondMatch := app.drill.detailCursor
+	if secondMatch <= firstMatch {
+		t.Errorf("expected n to advance match: first=%d second=%d", firstMatch, secondMatch)
+	}
+	_, _ = app.Update(keyRune('n'))
+	thirdMatch := app.drill.detailCursor
+	_, _ = app.Update(keyRune('n')) // wrap around
+	if app.drill.detailCursor != firstMatch {
+		t.Errorf("expected n to wrap to %d, got %d", firstMatch, app.drill.detailCursor)
+	}
+	_, _ = app.Update(keyRune('N')) // wrap back
+	if app.drill.detailCursor != thirdMatch {
+		t.Errorf("expected N to wrap back to %d, got %d", thirdMatch, app.drill.detailCursor)
+	}
+
+	// Starting a new search and pressing Esc cancels and restores previous query & cursor
+	savedCursor := app.drill.detailCursor
+	_, _ = app.Update(keyRune('/'))
+	typeRunes(app, "zzz_no_match")
+	if !strings.Contains(app.View(), "[No match]") {
+		t.Errorf("expected [No match] badge in footer")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.drill.searchQuery != "needle" || app.drill.detailCursor != savedCursor {
+		t.Errorf("Esc cancel search should restore query='needle' cursor=%d, got query=%q cursor=%d",
+			savedCursor, app.drill.searchQuery, app.drill.detailCursor)
+	}
+}
+
+func TestCommitDrill_LosslessUnwindAndBackspaceExit(t *testing.T) {
+	hash := strings.Repeat("f", 40)
+	opts := Options{
+		NoColor: true,
+		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			return model.PathLog{
+				Path:  path,
+				IsDir: isDir,
+				Entries: []model.LogEntry{
+					{Hash: hash, ShortHash: hash[:7], AuthorName: "Alice", Subject: "needle commit"},
+				},
+			}, nil
+		},
+		RiskLoader: func() (model.RiskReport, error) {
+			return model.RiskReport{Files: map[string]model.NodeRisk{}, Dirs: map[string]model.NodeRisk{}}, nil
+		},
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, false, 1, false), nil
+		},
+		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+			return model.FilePatch{Path: p, Diff: makeMultiHunkDiff()}, nil
+		},
+	}
+
+	app := NewAppModel(createTestTreeReport(), opts)
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	// Configure rich main view state
+	app.cursor = 2
+	app.scrollOffset = 1
+	app.filterQuery = "tree"
+	runCmdLoop(app, keyCmd(app, keyRune('c'))) // riskModeBadge
+	runCmdLoop(app, keyCmd(app, keyRune('l'))) // logModeOneline
+	app.detailSearchQuery = "needle"
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab}) // focusDetail
+	app.detailCursor = 0
+
+	// Capture state snapshot
+	snapCursor := app.cursor
+	snapScroll := app.scrollOffset
+	snapLogMode := app.logMode
+	snapShowBlame := app.showBlame
+	snapDetailCursor := app.detailCursor
+	snapDetailSearch := app.detailSearchQuery
+	snapFilter := app.filterQuery
+	snapRisk := app.riskMode
+	snapFocus := app.focus
+
+	// Enter drill-down, set left filter, focus right file diff, set right search
+	runCmdLoop(app, keyCmd(app, tea.KeyMsg{Type: tea.KeyEnter}))
+	_, _ = app.Update(keyRune('/'))
+	typeRunes(app, "add")
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	runCmdLoop(app, selectDrillNodeByPath(t, app, "pkg/add.go"))
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter}) // focusDetail
+	_, _ = app.Update(keyRune('/'))
+	typeRunes(app, "needle")
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+
+	// Esc chain: 1) clear right search, 2) return to left pane, 3) clear left filter, 4) exit drill
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.drill == nil || app.drill.searchQuery != "" || app.drill.focus != focusDetail {
+		t.Fatalf("Esc 1 should clear right search and stay in detail focus")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.drill == nil || app.drill.focus != focusTree || app.drill.filterQuery != "add" {
+		t.Fatalf("Esc 2 should return to tree focus keeping filter")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.drill == nil || app.drill.filterQuery != "" {
+		t.Fatalf("Esc 3 should clear left filter and stay in drill")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.drill != nil {
+		t.Fatalf("Esc 4 should exit drill")
+	}
+
+	assertMainPreserved := func(label string) {
+		t.Helper()
+		if app.cursor != snapCursor ||
+			app.scrollOffset != snapScroll ||
+			app.logMode != snapLogMode ||
+			app.showBlame != snapShowBlame ||
+			app.detailCursor != snapDetailCursor ||
+			app.detailSearchQuery != snapDetailSearch ||
+			app.filterQuery != snapFilter ||
+			app.riskMode != snapRisk ||
+			app.focus != snapFocus {
+			t.Errorf("%s: main state not preserved: got cursor=%d scroll=%d log=%v blame=%v dcursor=%d dsearch=%q filter=%q risk=%v focus=%v",
+				label, app.cursor, app.scrollOffset, app.logMode, app.showBlame, app.detailCursor, app.detailSearchQuery, app.filterQuery, app.riskMode, app.focus)
+		}
+	}
+	assertMainPreserved("after Esc chain")
+
+	// Backspace directly from tree pane
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	if app.drill != nil {
+		t.Fatalf("Backspace from tree pane should exit drill")
+	}
+	assertMainPreserved("after Backspace from tree")
+
+	// Backspace directly from right diff pane with active search
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	runCmdLoop(app, selectDrillNodeByPath(t, app, "pkg/add.go"))
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	_, _ = app.Update(keyRune('/'))
+	typeRunes(app, "needle")
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	if app.drill != nil {
+		t.Fatalf("Backspace from right diff pane should exit drill")
+	}
+	assertMainPreserved("after Backspace from detail")
+}
+
+func TestCommitDrill_GlobalQuitAndHelpModal(t *testing.T) {
+	hash := strings.Repeat("5", 40)
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, false, 1, false), nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+
+	// ? opens help modal while drill is active
+	_, _ = app.Update(keyRune('?'))
+	if !app.showHelp || app.helpPage != helpPageKeys {
+		t.Fatalf("expected help modal open on page Keys")
+	}
+	if !strings.Contains(app.View(), "Open commit drill-down") {
+		t.Errorf("expected drill-down help entry in modal")
+	}
+
+	// Tab switches help tab without changing drill focus
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.helpPage != helpPageRisk || app.drill.focus != focusTree {
+		t.Fatalf("expected Tab to switch help page to Risk while drill stays active, page=%d focus=%v", app.helpPage, app.drill.focus)
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.showHelp || app.drill == nil {
+		t.Fatalf("expected Esc to close help modal without exiting drill")
+	}
+
+	// q quits globally
+	_, cmd := app.Update(keyRune('q'))
+	if cmd == nil || cmd() != tea.Quit() {
+		t.Fatalf("expected q to emit tea.Quit")
+	}
+
+	// ctrl+c quits globally
+	_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil || cmd() != tea.Quit() {
+		t.Fatalf("expected ctrl+c to emit tea.Quit")
+	}
+}
+
+func TestCommitDrill_ResponsiveLayoutsAndBounds(t *testing.T) {
+	hash := strings.Repeat("6", 40)
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, false, 1, false), nil
+		},
+		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+			return model.FilePatch{Path: p, Diff: makeMultiHunkDiff()}, nil
+		},
+	})
+
+	// Narrow terminal (width=70 < 80): single pane fallback
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 70, Height: 25})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	narrowView := app.View()
+	if strings.Contains(narrowView, "Commit / Info") || strings.Contains(narrowView, "Commit / Diff") {
+		t.Errorf("narrow terminal should hide right pane:\n%s", narrowView)
+	}
+	runCmdLoop(app, selectDrillNodeByPath(t, app, "pkg/add.go"))
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.drill.focus != focusTree {
+		t.Errorf("Enter on file at width=70 should stay in focusTree")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if app.drill.focus != focusTree {
+		t.Errorf("Tab at width=70 should stay in focusTree")
+	}
+
+	// Resize wide -> focus detail + start search -> resize narrow -> resets focus and exits search
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	_, _ = app.Update(keyRune('/'))
+	typeRunes(app, "needle")
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 70, Height: 25})
+	if app.drill.focus != focusTree || app.drill.isSearching {
+		t.Errorf("resize to narrow should reset focus to tree and exit search: focus=%v isSearching=%v",
+			app.drill.focus, app.drill.isSearching)
+	}
+
+	// Tiny height (11 and 12): zero panic, renders header/pane/footer
+	for _, h := range []int{11, 12} {
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: h})
+		v := app.View()
+		if v == "" || !strings.Contains(v, "Commit Drill-down") {
+			t.Errorf("unexpected empty/invalid view at height=%d", h)
+		}
+	}
+
+	// Wide terminal (200 and 240 >= 160): fixed left pane width regardless of focus
+	for _, tc := range []struct {
+		width    int
+		wantLeft int
+	}{
+		{width: 200, wantLeft: 64},
+		{width: 240, wantLeft: 68},
+	} {
+		_, _ = app.Update(tea.WindowSizeMsg{Width: tc.width, Height: 30})
+		_, leftTree, _, _ := app.paneDimensionsForFocus(focusTree)
+		_, leftDetail, _, _ := app.paneDimensionsForFocus(focusDetail)
+		if leftTree != tc.wantLeft || leftDetail != tc.wantLeft {
+			t.Errorf("width=%d expected fixed left width %d, got tree=%d detail=%d",
+				tc.width, tc.wantLeft, leftTree, leftDetail)
+		}
+	}
+}
+
+func TestCommitDrill_ANSISanitizationAndNoColor(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prevProfile) })
+
+	hash := strings.Repeat("7", 40)
+	malicious := "\x1b[31mRED\x1b[0m"
+	osc := "\x1b]0;pwned\x07"
+	evilReport := model.CommitFilesReport{
+		Commit: model.CommitInfo{
+			Hash:        hash,
+			ShortHash:   hash[:7],
+			AuthorName:  "Eve " + malicious,
+			AuthorEmail: "eve" + osc + "@example.com",
+			Date:        time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC),
+			Message:     "subj " + malicious + "\n\nbody " + osc + "\x1b[2Jclear\n",
+		},
+		Tree: &model.TreeReport{
+			Target:  ".",
+			Summary: model.Summary{TotalFiles: 1, TotalAdded: 1},
+			Root: &model.TreeNode{
+				Name:     ".",
+				Path:     ".",
+				IsDir:    true,
+				Files:    1,
+				Added:    1,
+				Depth:    0,
+				Expanded: true,
+				FileDiffs: []model.FileDiff{
+					{Path: "evil_" + malicious + ".txt", Added: 1, Status: model.FileStatusAdded},
+				},
+				Children: []*model.TreeNode{
+					{
+						Name:   "evil_" + malicious + ".txt",
+						Path:   "evil_" + malicious + ".txt",
+						IsDir:  false,
+						Files:  1,
+						Added:  1,
+						Depth:  1,
+						Status: model.FileStatusAdded,
+					},
+				},
+			},
+		},
+	}
+
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			return evilReport, nil
+		},
+		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+			return model.FilePatch{
+				Path: p,
+				Diff: "@@ -0,0 +1 @@\n+hello " + malicious + " " + osc + "\n",
+			}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+
+	rootView := app.View()
+	if strings.ContainsRune(rootView, '\x1b') {
+		t.Errorf("NoColor drill root view leaked ESC bytes: %q", rootView)
+	}
+	if !strings.Contains(rootView, "> ") {
+		t.Errorf("NoColor drill root view missing ASCII '>' cursor marker")
+	}
+
+	// File diff view
+	app.drill.cursor = 1
+	runCmdLoop(app, app.onDrillSelectionChanged())
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	diffView := app.View()
+	if strings.ContainsRune(diffView, '\x1b') {
+		t.Errorf("NoColor drill diff view leaked ESC bytes: %q", diffView)
+	}
+
+	// Filter input & search input views
+	_, _ = app.Update(keyRune('/'))
+	typeRunes(app, "hello")
+	if strings.ContainsRune(app.View(), '\x1b') {
+		t.Errorf("NoColor drill search input leaked ESC bytes")
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc}) // back to tree
+	_, _ = app.Update(keyRune('/'))
+	typeRunes(app, "evil")
+	if strings.ContainsRune(app.View(), '\x1b') {
+		t.Errorf("NoColor drill filter input leaked ESC bytes")
+	}
+}
+
+func TestCommitDrill_FooterEnterFilesVisibility(t *testing.T) {
+	hash := strings.Repeat("8", 40)
+	baseOpts := func(withCommit, withBlame, withLog bool) Options {
+		opts := Options{
+			NoColor: true,
+			DiffLoader: func(path string) (model.FilePatch, error) {
+				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
+			},
+		}
+		if withCommit {
+			opts.CommitFilesLoader = func(h string) (model.CommitFilesReport, error) {
+				return makeDrillReport(h, false, 1, false), nil
+			}
+		}
+		if withBlame {
+			opts.BlameLoader = func(path string) (model.FileBlame, error) {
+				return model.FileBlame{Path: path, OldLines: []model.BlameLine{{Hash: hash[:7], FullHash: hash}}}, nil
+			}
+		}
+		if withLog {
+			opts.LogLoader = func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+				return model.PathLog{Path: path, IsDir: isDir, Entries: []model.LogEntry{{Hash: hash, ShortHash: hash[:7]}}}, nil
+			}
+		}
+		return opts
+	}
+
+	cases := []struct {
+		name       string
+		withCommit bool
+		withBlame  bool
+		withLog    bool
+		logKey     rune
+		selectFile bool
+		focusDet   bool
+		wantHint   bool
+	}{
+		{name: "tree focus hides hint", withCommit: true, withBlame: true, withLog: true, focusDet: false, wantHint: false},
+		{name: "dir detail focus with blame outside log hides hint", withCommit: true, withBlame: true, withLog: false, selectFile: false, focusDet: true, wantHint: false},
+		{name: "file diff focus with blame shows hint", withCommit: true, withBlame: true, withLog: false, selectFile: true, focusDet: true, wantHint: true},
+		{name: "file diff focus without blame or log hides hint", withCommit: true, withBlame: false, withLog: false, selectFile: true, focusDet: true, wantHint: false},
+		{name: "log oneline focus shows hint", withCommit: true, withBlame: false, withLog: true, logKey: 'l', focusDet: true, wantHint: true},
+		{name: "log detail focus shows hint", withCommit: true, withBlame: false, withLog: true, logKey: 'L', focusDet: true, wantHint: true},
+		{name: "nil CommitFilesLoader hides hint", withCommit: false, withBlame: true, withLog: true, logKey: 'l', focusDet: true, wantHint: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := NewAppModel(createTestTreeReport(), baseOpts(tc.withCommit, tc.withBlame, tc.withLog))
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+			if tc.selectFile {
+				_, _ = app.Update(keyRune('o'))
+				found := false
+				for i, fn := range app.visibleNodes {
+					if fn.node != nil && !fn.node.IsDir {
+						app.cursor = i
+						runCmdLoop(app, app.onSelectionChanged())
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatal("test setup: no file node found in tree")
+				}
+			}
+			if tc.logKey != 0 {
+				runCmdLoop(app, keyCmd(app, keyRune(tc.logKey)))
+			}
+			if tc.focusDet {
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+			}
+			footer := stripANSI(app.renderFooter())
+			got := strings.Contains(footer, "[Enter] Files")
+			if got != tc.wantHint {
+				t.Errorf("footer [Enter] Files = %v, want %v (footer=%q)", got, tc.wantHint, footer)
+			}
+		})
+	}
+}
+
+func TestCommitDrill_TextInputBlocksGlobalQAndHelp(t *testing.T) {
+	hash := strings.Repeat("c", 40)
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, false, 1, false), nil
+		},
+		CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+query?\n"}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+
+	// 1. Drill filter mode: typing 'q' and '?' inserts text; does NOT quit or open help.
+	_, _ = app.Update(keyRune('/'))
+	if !app.drill.isFiltering {
+		t.Fatal("expected drill filtering mode")
+	}
+	if cmd := keyCmd(app, keyRune('q')); cmd != nil {
+		if msg := cmd(); msg == tea.Quit() {
+			t.Fatal("typing 'q' during drill filter triggered tea.Quit")
+		}
+	}
+	_, _ = app.Update(keyRune('?'))
+	if app.showHelp {
+		t.Fatal("typing '?' during drill filter opened help modal")
+	}
+	if got := app.drill.filterInput.Value(); got != "q?" {
+		t.Errorf("drill filter input = %q, want %q", got, "q?")
+	}
+	// ctrl+c during drill filter must quit.
+	if cmd := keyCmd(app, tea.KeyMsg{Type: tea.KeyCtrlC}); cmd == nil || cmd() != tea.Quit() {
+		t.Fatal("ctrl+c during drill filter did not trigger tea.Quit")
+	}
+	// Exit filter input, then clear active filter query "q?".
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// 2. Drill search mode: select a file, focus right pane, start search.
+	fileIdx := -1
+	for i, fn := range app.drill.visibleNodes {
+		if fn.node != nil && !fn.node.IsDir {
+			fileIdx = i
+			break
+		}
+	}
+	if fileIdx < 0 {
+		t.Fatal("test setup: no file node found in drill tree after clearing filter")
+	}
+	app.drill.cursor = fileIdx
+	runCmdLoop(app, app.onDrillSelectionChanged())
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	_, _ = app.Update(keyRune('/'))
+	if !app.drill.isSearching {
+		t.Fatal("expected drill search mode")
+	}
+	if cmd := keyCmd(app, keyRune('q')); cmd != nil {
+		if msg := cmd(); msg == tea.Quit() {
+			t.Fatal("typing 'q' during drill search triggered tea.Quit")
+		}
+	}
+	_, _ = app.Update(keyRune('?'))
+	if app.showHelp {
+		t.Fatal("typing '?' during drill search opened help modal")
+	}
+	if got := app.drill.searchInput.Value(); got != "q?" {
+		t.Errorf("drill search input = %q, want %q", got, "q?")
+	}
+	// ctrl+c during drill search must quit.
+	if cmd := keyCmd(app, tea.KeyMsg{Type: tea.KeyCtrlC}); cmd == nil || cmd() != tea.Quit() {
+		t.Fatal("ctrl+c during drill search did not trigger tea.Quit")
+	}
+}
+
+func TestCommitDrill_CacheImmutabilityOnReentry(t *testing.T) {
+	hash := strings.Repeat("d", 40)
+	loads := 0
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			loads++
+			return makeDrillReport(h, false, 1, false), nil
+		},
+		CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+
+	initialPaths := make([]string, len(app.drill.visibleNodes))
+	for i, fn := range app.drill.visibleNodes {
+		initialPaths[i] = fn.node.Path
+	}
+
+	// Mutate sort order and collapse all directories.
+	_, _ = app.Update(keyRune('s'))
+	if app.drill.sortField == defaultSortFields[0] {
+		t.Fatalf("expected sortField to change from %q", defaultSortFields[0])
+	}
+	_, _ = app.Update(keyRune('O'))
+	collapsedCount := len(app.drill.visibleNodes)
+	if collapsedCount >= len(initialPaths) {
+		t.Fatalf("expected collapsing dirs to shrink visibleNodes (collapsed=%d, initial=%d)", collapsedCount, len(initialPaths))
+	}
+
+	// Exit with Backspace and re-enter same commit (served from cache).
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	if loads != 1 {
+		t.Fatalf("expected cache hit (loads=1), got loads=%d", loads)
+	}
+	if app.drill.sortField != "added" {
+		t.Errorf("re-entry sortField = %q, want %q", app.drill.sortField, "added")
+	}
+	if !strings.Contains(stripANSI(app.renderDrillFooter()), "Sort: added") {
+		t.Errorf("re-entry footer missing Sort: added: %q", stripANSI(app.renderDrillFooter()))
+	}
+	reentryPaths := make([]string, len(app.drill.visibleNodes))
+	for i, fn := range app.drill.visibleNodes {
+		reentryPaths[i] = fn.node.Path
+	}
+	if strings.Join(reentryPaths, ",") != strings.Join(initialPaths, ",") {
+		t.Errorf("re-entry tree mutated by prior session:\ngot:  %v\nwant: %v", reentryPaths, initialPaths)
+	}
+}
+
+func TestCommitDrill_NarrowDiffSummaryTruncation(t *testing.T) {
+	hash := strings.Repeat("e", 40)
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			return model.CommitFilesReport{
+				Commit: model.CommitInfo{Hash: h, ShortHash: h[:7], Message: "narrow test"},
+				Tree: &model.TreeReport{
+					Target:  ".",
+					Summary: model.Summary{TotalFiles: 1, TotalAdded: 12345, TotalDeleted: 6789, Net: 5556},
+					Root: &model.TreeNode{
+						Name:     ".",
+						Path:     ".",
+						IsDir:    true,
+						Files:    1,
+						Added:    12345,
+						Deleted:  6789,
+						Net:      5556,
+						Expanded: true,
+						Children: []*model.TreeNode{
+							{
+								Name:     "blob.bin",
+								Path:     "blob.bin",
+								IsDir:    false,
+								Files:    1,
+								Added:    12345,
+								Deleted:  6789,
+								Net:      5556,
+								Status:   model.FileStatusModified,
+								IsBinary: true,
+							},
+						},
+					},
+				},
+			}, nil
+		},
+		CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+			return model.FilePatch{Path: path, IsBinary: true, Message: "Binary file (diff unavailable)"}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+
+	app.drill.cursor = 1 // select blob.bin
+	runCmdLoop(app, app.onDrillSelectionChanged())
+
+	contentHeight, _, _, rightInnerWidth := app.paneDimensionsForFocus(app.drill.focus)
+	rendered := app.renderDrillDetailPane(rightInnerWidth, contentHeight)
+	lines := strings.Split(rendered, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected at least 3 header lines, got %d: %q", len(lines), rendered)
+	}
+	if gotW := lipgloss.Width(stripANSI(lines[2])); gotW > rightInnerWidth {
+		t.Errorf("narrow Diff summary line overflows width %d (got %d): %q", rightInnerWidth, gotW, lines[2])
+	}
+	if len(lines) > contentHeight {
+		t.Errorf("narrow drill detail pane overflowed height %d (got %d lines)", contentHeight, len(lines))
+	}
+}

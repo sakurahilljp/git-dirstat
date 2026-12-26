@@ -130,11 +130,25 @@ func (p *FileDiffProvider) Load(filePath string) (model.FilePatch, error) {
 }
 
 func (p *FileDiffProvider) loadCommits(normPath string) (model.FilePatch, error) {
-	fromFile, fromExists, err := lookupTreeFile(p.fromTree, normPath)
+	return diffTreesForFile(p.fromTree, p.toTree, normPath, p.opts)
+}
+
+func diffTreesForFile(fromTree, toTree *object.Tree, normPath string, opts FileDiffOptions) (model.FilePatch, error) {
+	if opts.ContextLines <= 0 {
+		opts.ContextLines = DefaultDiffContextLines
+	}
+	if opts.MaxFileBytes <= 0 {
+		opts.MaxFileBytes = DefaultMaxDiffFileBytes
+	}
+	if opts.MaxDiffLines <= 0 {
+		opts.MaxDiffLines = DefaultMaxDiffLines
+	}
+
+	fromFile, fromExists, err := lookupTreeFile(fromTree, normPath)
 	if err != nil {
 		return model.FilePatch{}, model.NewRuntimeError("failed to read %s from base commit: %w", normPath, err)
 	}
-	toFile, toExists, err := lookupTreeFile(p.toTree, normPath)
+	toFile, toExists, err := lookupTreeFile(toTree, normPath)
 	if err != nil {
 		return model.FilePatch{}, model.NewRuntimeError("failed to read %s from target commit: %w", normPath, err)
 	}
@@ -167,11 +181,11 @@ func (p *FileDiffProvider) loadCommits(normPath string) (model.FilePatch, error)
 		}, nil
 	}
 
-	if (fromExists && fromFile.Size > p.opts.MaxFileBytes) || (toExists && toFile.Size > p.opts.MaxFileBytes) {
+	if (fromExists && fromFile.Size > opts.MaxFileBytes) || (toExists && toFile.Size > opts.MaxFileBytes) {
 		return model.FilePatch{
 			Path:      normPath,
 			Truncated: true,
-			Message:   fmt.Sprintf("File too large to display diff (limit: %s)", formatByteSize(p.opts.MaxFileBytes)),
+			Message:   fmt.Sprintf("File too large to display diff (limit: %s)", formatByteSize(opts.MaxFileBytes)),
 		}, nil
 	}
 
@@ -200,7 +214,7 @@ func (p *FileDiffProvider) loadCommits(normPath string) (model.FilePatch, error)
 		}, nil
 	}
 
-	return buildUnifiedFilePatch(normPath, fromMeta, fromContent, toMeta, toContent, p.opts.ContextLines, p.opts.MaxDiffLines)
+	return buildUnifiedFilePatch(normPath, fromMeta, fromContent, toMeta, toContent, opts.ContextLines, opts.MaxDiffLines)
 }
 
 func (p *FileDiffProvider) loadWorkingTree(normPath string) (model.FilePatch, error) {
