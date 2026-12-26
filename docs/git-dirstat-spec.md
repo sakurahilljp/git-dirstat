@@ -16,6 +16,9 @@ Implemented in **Go** using the **`go-git`** (Pure Go) library, the tool runs as
 | **Core Engine** | `github.com/go-git/go-git/v5` (Pure Go, CGO-free) |
 | **CLI Parser** | `github.com/spf13/cobra` |
 | **Pattern Matcher** | `github.com/bmatcuk/doublestar/v4` |
+| **TUI Framework** | `github.com/charmbracelet/bubbletea`, `github.com/charmbracelet/bubbles`, `github.com/charmbracelet/lipgloss` |
+| **TTY Detection** | `github.com/mattn/go-isatty` |
+| **Concurrency** | `golang.org/x/sync` (`errgroup`) |
 | **Build Target** | Statically linked binary (`CGO_ENABLED=0`) |
 | **Supported Platforms** | Linux (x86_64, aarch64), macOS (Intel, Apple Silicon), Windows (x64) |
 | **Prerequisites** | No native `git` required; valid `.git` folder in target repository |
@@ -201,7 +204,8 @@ git-dirstat main feature-x -t backend/ -d 2 -f json
       "files": 6,
       "added": 340,
       "deleted": 45,
-      "net": 295
+      "net": 295,
+      "percent": 57
     },
     {
       "path": "backend/db/migrations/",
@@ -209,7 +213,8 @@ git-dirstat main feature-x -t backend/ -d 2 -f json
       "files": 4,
       "added": 180,
       "deleted": 10,
-      "net": 170
+      "net": 170,
+      "percent": 28.1
     },
     {
       "path": "backend/",
@@ -217,7 +222,8 @@ git-dirstat main feature-x -t backend/ -d 2 -f json
       "files": 2,
       "added": 60,
       "deleted": 40,
-      "net": 20
+      "net": 20,
+      "percent": 14.8
     }
   ]
 }
@@ -255,7 +261,7 @@ src/utils/,3,120,35,85
 src/ (root files),2,30,5,25
 ```
 
-TSV uses tab separators (`\t`) with the same schema. If no changes exist, only the header line is emitted.
+TSV uses tab separators (`\t`) with the same schema. When `--percent` (or `--stat`) is enabled, a trailing `percent` column (`%.1f`, without `%`) is appended to both the header and each row. If no changes exist, only the header line is emitted.
 
 ### 6.4 Markdown Output (`--format markdown` / `-f md`)
 
@@ -282,20 +288,22 @@ git-dirstat -t src/ -f markdown --stat
 Hierarchical tree visualization with Unicode branch lines (`├──`, `└──`). Displays directory nesting with collapsible-like visual clarity:
 
 ```bash
-git-dirstat -t src/ -f tree --stat
+git-dirstat -t src/ -d 2 -f tree --stat
 ```
 
 ```text
 Target: src/
 Files: 28  Added: +1420  Deleted: -310  Net: +1110
 
-src/
-├── components/          15  +820  -150  +670   56.1%  ++++++++++--
-│   ├── button/           8  +450   -80  +370   31.2%  ++++++-
-│   └── modal/            7  +370   -70  +300   24.9%  +++++-
-├── services/             8  +450  -120  +330   32.9%  ++++++-
-├── utils/                3  +120   -35   +85    9.0%  +-
-└── (root files)          2   +30    -5   +25    2.0%  +
+Directory        Files  Added  Deleted    Net  Percent  Graph
+src/                28   1420      310  +1110   100.0%  ++++++++++++++++----
+├── components/     15    820      150   +670    56.1%  +++++++++--
+│   ├── button/      8    450       80   +370    30.6%  +++++-
+│   └── modal/       7    370       70   +300    25.4%  ++++-
+├── services/        8    450      120   +330    32.9%  ++++++-
+├── utils/           3    120       35    +85     9.0%  +-
+├── index.ts         1     20        3    +17     1.3%  +
+└── main.ts          1     10        2     +8     0.7%  +
 ```
 
 ---
@@ -308,7 +316,7 @@ All errors are reported to `stderr`.
 | --- | --- | --- |
 | `0` | Success | Operation completed successfully (including zero diffs) |
 | `1` | Git / Runtime | `.git` repository not found, repository has no commits, broken ref, invalid commit hash, or no common ancestor in `...` range |
-| `2` | User Input | Invalid argument, malformed range notation, combining range syntax with extra commits, `--depth < 1`, `--workers < 0`, unrecognized flag, conflicting `-t` and `-- <path>`, unreadable exclude pattern file (via `--exclude-from` or `<repo-root>/.git-dirstat-ignore`), or running interactive TUI in a non-terminal environment |
+| `2` | User Input | Invalid argument, malformed range notation, combining range syntax with extra commits, `--depth < 1`, `--workers < 0`, unrecognized flag, conflicting `-t` and `-- <path>`, unreadable exclude pattern file (via `--exclude-from` or `<repo-root>/.git-dirstat-ignore`), running interactive TUI in a non-terminal environment, or `churn` input errors (`--top < 0`, `--max-count < 0`, invalid `--since`/`--until` date, or more than 1 positional revision range argument) |
 
 ---
 
@@ -355,8 +363,8 @@ Alias: `git-dirstat hotspot`
 | `--reverse` | `-r` | `false` | bool | Sort in ascending order (default: descending) |
 | `--top` | | `0` | int | Limit output to top N directories (0: unlimited) |
 | `--format` | `-f` | `table` | string | Output format: `table`, `json`, `csv`, `tsv`, `markdown` (alias: `md`) |
-| `--since` | | `""` | string | Include commits after date (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS`) |
-| `--until` | | `""` | string | Include commits before date (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS`) |
+| `--since` | | `""` | string | Include commits after date (`YYYY-MM-DD`, `YYYY/MM/DD`, `YYYY-MM-DD HH:MM:SS`, `RFC3339`, or relative `<N> hours/days/weeks/months/years ago`) |
+| `--until` | | `""` | string | Include commits before date (`YYYY-MM-DD`, `YYYY/MM/DD`, `YYYY-MM-DD HH:MM:SS`, `RFC3339`, or relative `<N> hours/days/weeks/months/years ago`) |
 | `--max-count` | `-n` | `0` | int | Maximum number of commits to walk (0: unlimited) |
 | `--no-merges` | | `true` | bool | Skip merge commits with multiple parents |
 | `--first-parent` | | `false` | bool | Follow only the first parent commit upon merge commits |
@@ -409,7 +417,7 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 
 #### Terminal Requirement & Error Handling
 
-- Requires an interactive TTY terminal (`os.Stdin` and `os.Stdout`).
+- Requires an interactive TTY on `os.Stdin` (checked via `isatty`).
 - If invoked in non-interactive environments (pipes, scripts, CI/CD runners without TTY allocation), exits immediately with **Exit Code 2** (`cannot run interactive TUI in non-terminal environment`).
 
 #### Keybindings & Controls
@@ -427,9 +435,9 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 | `Space` | Expand or collapse directory (Tree) / Toggle commit detail panel (Diff / Blame / Oneline Log) |
 | `←` / `h` | Collapse current directory / jump to parent (Tree) |
 | `h` | Toggle same-commit line highlight ON/OFF (Blame, Detail; default ON, session-persistent) |
-| `→` | Expand selected directory (Tree) |
-| `u` / `d` / `PgUp` / `PgDn` | Scroll right pane half page / full page (Diff / Blame / Log) |
-| `g` / `G` | Toggle graph (Tree) / Jump to top or bottom of right pane |
+| `→` | Expand or collapse selected directory (Tree) |
+| `u` / `Ctrl+u` / `d` / `Ctrl+d` / `PgUp` / `PgDn` | Scroll right pane half page / full page (Diff / Blame / Log) |
+| `g` / `Home` / `G` / `End` | Toggle graph (Tree, `g`) / Jump to top or bottom of right pane (Detail) |
 | `o` / `O` | Expand all / collapse all directories except root (Tree) |
 | `s` | Cycle sort order (Added, Deleted, Net, Percent, Files, Path; plus Risk, Commits while Risk mode is active) |
 | `p` | Toggle percentage column (Tree) |
@@ -465,4 +473,4 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 - Pressing `S` outside text input and commit drill-down opens a fixed-size connected-tab **Release Summary Dashboard** modal (`1 Overview` / `2 Authors`, mutually exclusive with `?` Help). `1 Overview` displays instant change-status breakdown (`A`/`M`/`D`/`Binary`), deterministic domain balance (`Code`, `Tests`, `Config/Infra`, `Docs`, `Other/Bin`), `Top Directories` (top 5), and optional risk summary line. `2 Authors` shares the existing single-pass `gitutil.RiskProvider` history scan/cache without enabling `riskMode`, allowing `↑`/`↓` scrolling and `Enter` to filter the Directory Tree by author (composable with `/` path filter, indicated in the Tree title and footer, cleared via `c` inside the modal or 3-stage `Esc` in Tree focus).
 - When `DiffLoaderWithOptions` / `CommitPatchLoaderWithOptions` are provided (default for `git-dirstat tui` / `-i`), pressing `w` in the main Diff view or commit drill-down Diff view toggles ASCII whitespace-ignoring comparison (`' '`, `'\t'`, `'\r'`, `'\n'`, `'\v'`, `'\f'`, preserving UTF-8 / full-width spaces) while preserving original line text and exact `@@` hunk line numbers (`"No non-whitespace changes"` when only whitespace differs). Cached separately (`diffCacheIgnoreWS` / `commitPatchKey.ignoreWhitespace`), inherited into drill-down and restored on exit, and indicated by `[ignore-ws]` header and `[w] IgnoreWS` / `[w] IgnoreWS:on` footer hints.
 - Pressing `t` in the main Tree pane cycles a 5-stage minor-change threshold filter (`Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L` → `Off`) evaluated per leaf file using exact integer percentage comparison (`(Added + Deleted) * 100 >= pct * totalChanges`) or line counts (`Added + Deleted >= minLines`), excluding 0-line binary files while active. It composes with `/` path and `S` author filters without modifying aggregated metrics or auto-expanding collapsed directories, preserves the cursor path when retained, displays hidden counts in the Tree title (`[>=1%: N hidden]`) and footer (`Min: >=1% (N hidden)`, `[t] Min`), and unwinds via the 3rd stage of Tree-focus `Esc`.
-- The TUI footer uses a fixed **2-row layout** across main, commit drill-down, and `/` text-input views: Row 1 shows status/context (`Sort:`, `Filter:`, `Author:`, `Min:`, `Risk:`, `Focus:`, `IgnoreWS: on`, `Highlight: off`, active search badge, or input prompt); Row 2 displays priority-fitted keybinding hints with `[?] Help  [q] Quit` (or `[Ctrl+C] Quit` during input) permanently pinned to the right edge. When terminal width is tight, lower-priority hints are omitted whole with a single trailing ellipsis rather than truncated mid-token. The layout height budget fits `80x24` without shrinking panes.
+- The TUI footer uses a fixed **2-row layout** across main, commit drill-down, and `/` text-input views: Row 1 shows status/context (`Sort:`, `Filter:`, `Author:`, `Min:`, `Risk:`, `Focus:`, `IgnoreWS: on`, `Highlight: off`, active search badge, or input prompt); Row 2 displays priority-fitted keybinding hints with `[?] Help  [q] Quit` (or `[Ctrl+C] Quit` during input) permanently pinned to the right edge. When terminal width is tight, lower-priority hints are omitted whole with a single trailing ellipsis rather than truncated mid-token. The layout height budget fits `80x24` without shrinking panes (note: in main `focusDetail` at `80x24`, long unwrapped tree entries may wrap within the 24-column outer / 20-column inner left pane).
