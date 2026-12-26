@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
 ### Added
 - Added **whitespace-ignore Diff toggle (`w` key)** and **minor-change threshold filter (`t` key)** in the interactive TUI (`pkg/gitutil/filediff.go`, `pkg/gitutil/commit_diff.go`, `cmd/tui.go`, `pkg/tui/app.go`, `pkg/tui/summary_modal.go`, `pkg/tui/commit_drill.go`).
   - `FileDiffProvider.LoadWithOptions` and `CommitDiffProvider.LoadCommitFilePatchWithOptions` perform pure-Go line-oriented ASCII whitespace normalization (`' '`, `'\t'`, `'\r'`, `'\n'`, `'\v'`, `'\f'`, preserving UTF-8 / full-width spaces) while reconstructing original line text and exact `@@` hunk line numbers (`git diff -w` equivalent; emits `"No non-whitespace changes"` for whitespace-only edits).
@@ -36,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `ctrl+c` quit handling during main tree `/` filtering to match the `[Ctrl+C] Quit` footer hint, aligned `syncFilterInputWidth()` / `syncDrillFilterInputWidth()` with search input width handling, and aligned `AppModel.adjustScroll()` visible-row calculation with `paneDimensions()` and `drillAdjustScroll()` (also re-clamping on `WindowSizeMsg` resize).
 - Keep TUI left/right pane widths fixed on wide terminals (`>=160` cols: left pane `32%` capped at `68` cols, right pane uses remaining width) so `Tab` / `Shift+Tab` / `Esc` focus changes no longer shift pane ratios or trigger viewport reflows, while retaining `60:40` ↔ `30:70` focus-dependent resizing on `80–159` cols (`pkg/tui/app.go`).
 - Switching between `Diff` and `Blame` / `Blame+Date` (`b` / `B`) now synchronizes the cursor to the corresponding source line number (preferring exact matches, falling back to nearest line, honoring deleted files, centering viewport context, and deferring across async loads) instead of resetting to line 0 (`pkg/tui/app.go`). Active right-pane search queries still take precedence.
+- Synchronized specification and software design documents (`docs/git-dirstat-spec.md`, `docs/software-design.md`) with the current implementation and added the Japanese software design document (`docs/software-design.ja.md`) with cross-links in `docs/software-design.md` and `README.md`.
 
 ## [0.10.0] - 2026-12-26
 
