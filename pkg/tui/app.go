@@ -281,6 +281,12 @@ type AppModel struct {
 	riskLoaded               bool
 	riskErr                  error
 	riskMode                 riskDisplayMode
+	showSummary              bool
+	summaryPage              int
+	summaryAuthorCursor      int
+	summaryAuthorScroll      int
+	authorFilterKey          string
+	authorFilterName         string
 	drill                    *commitDrillState
 	commitDrillCache         map[string]commitDrillCacheEntry
 	commitPatchCache         map[commitPatchKey]diffCacheEntry
@@ -496,9 +502,15 @@ func (m *AppModel) rebuildVisibleNodes() {
 		return
 	}
 
+	authorActive := m.authorFilterKey != ""
+	var touched map[string]struct{}
+	if authorActive {
+		touched = m.activeAuthorTouchedFiles()
+	}
+
 	var collect func(node *model.TreeNode, prefix string, isLast bool, isRoot bool)
 	collect = func(node *model.TreeNode, prefix string, isLast bool, isRoot bool) {
-		if !nodeMatchesQuery(node, m.filterQuery) {
+		if !nodeMatchesActiveFiltersWith(node, m.filterQuery, authorActive, touched) {
 			return
 		}
 
@@ -518,7 +530,7 @@ func (m *AppModel) rebuildVisibleNodes() {
 		})
 
 		expanded := node.Expanded
-		if m.filterQuery != "" {
+		if m.filterQuery != "" || authorActive {
 			expanded = true // Auto-expand matching descendants in filter mode
 		}
 
@@ -537,7 +549,7 @@ func (m *AppModel) rebuildVisibleNodes() {
 
 		var matchingChildren []*model.TreeNode
 		for _, child := range node.Children {
-			if nodeMatchesQuery(child, m.filterQuery) {
+			if nodeMatchesActiveFiltersWith(child, m.filterQuery, authorActive, touched) {
 				matchingChildren = append(matchingChildren, child)
 			}
 		}
@@ -2441,6 +2453,14 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.isRiskActive() && msg.err == nil && (m.opts.SortField == model.SortRisk || m.opts.SortField == model.SortCommits) {
 			m.resortTreePreservingCursor()
 		}
+		if m.showSummary {
+			_, bodyHeight := m.summaryModalDims()
+			m.clampSummaryAuthorScroll(len(m.summaryAuthors()), bodyHeight)
+		}
+		if m.authorFilterKey != "" && msg.err == nil {
+			m.rebuildVisibleNodes()
+			m.adjustScroll()
+		}
 		m.syncDetailLayout()
 		m.refreshDetailViewport(false)
 		return m, nil
@@ -2525,9 +2545,15 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 
 		case "?":
+			m.showSummary = false
 			m.showHelp = !m.showHelp
 			m.helpPage = helpPageKeys
 			return m, nil
+
+		case "S":
+			if m.drill == nil {
+				return m, m.toggleSummaryModal()
+			}
 		}
 
 		if m.showHelp {
@@ -2549,6 +2575,10 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.helpPage = helpPageRisk
 			}
 			return m, nil
+		}
+
+		if m.showSummary {
+			return m.updateSummaryModalKey(msg)
 		}
 
 		if m.drill != nil {
@@ -2674,6 +2704,13 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filterQuery = ""
 			m.filterInput.SetValue("")
 			m.rebuildVisibleNodes()
+			return m, m.onSelectionChanged()
+		}
+		if m.authorFilterKey != "" {
+			m.authorFilterKey = ""
+			m.authorFilterName = ""
+			m.rebuildVisibleNodes()
+			m.adjustScroll()
 			return m, m.onSelectionChanged()
 		}
 
@@ -2939,9 +2976,12 @@ func (m *AppModel) View() string {
 		baseView = lipgloss.JoinVertical(lipgloss.Left, header, mainContent, footer)
 	}
 
-	// 4. Help Modal Overlay
+	// 4. Modal Overlays (Help / Release Summary Dashboard)
 	if m.showHelp {
 		return m.renderHelpOverlay(baseView)
+	}
+	if m.showSummary && m.drill == nil {
+		return m.renderSummaryOverlay(baseView)
 	}
 
 	return baseView
@@ -3014,7 +3054,11 @@ func (m *AppModel) renderMainPanes() string {
 
 func (m *AppModel) renderTreePane(width, height int) string {
 	var lines []string
-	title := m.styled(paneTitleStyle, "Directory Tree")
+	titleText := "Directory Tree"
+	if m.authorFilterKey != "" {
+		titleText += " [Author: " + sanitizeBlameField(m.authorFilterName) + "]"
+	}
+	title := m.styled(paneTitleStyle, truncateToWidth(titleText, width))
 	lines = append(lines, title)
 
 	if len(m.visibleNodes) == 0 {
@@ -3678,6 +3722,9 @@ func (m *AppModel) renderFooter() string {
 		}
 	} else {
 		sortText := fmt.Sprintf("Sort: %s", m.opts.SortField)
+		if m.authorFilterKey != "" {
+			sortText += "  |  Author: " + sanitizeBlameField(m.authorFilterName) + " ([Esc] Clear)"
+		}
 		parts := []string{"[↑/↓/j/k] Move", "[Space/Enter] Toggle", "[Tab] Focus"}
 		if blameEnabled {
 			parts = append(parts, "[b/B] Blame")
@@ -3696,7 +3743,7 @@ func (m *AppModel) renderFooter() string {
 				parts = append(parts, "[c] Risk")
 			}
 		}
-		parts = append(parts, "[/] Filter", "[?] Help", "[q] Quit")
+		parts = append(parts, "[S] Summary", "[/] Filter", "[?] Help", "[q] Quit")
 		bar = fmt.Sprintf(" %s  |  %s", sortText, strings.Join(parts, "  "))
 		if m.riskLoading && m.isRiskActive() {
 			bar += "  |  Analyzing risk..."
@@ -3784,6 +3831,7 @@ func helpPageBodyLines(page int) []string {
 		"  p             Toggle percentage column",
 		"  g             Toggle bar graph column (in Tree pane)",
 		"  c             Cycle risk display (Off → Badge → Badge+Churn) in Tree pane",
+		"  S             Toggle release summary dashboard (Overview / Authors)",
 		"  /             Filter tree by path (Tree) / Search content (Detail)",
 		"  Esc           Clear filter / close modal",
 		"  ?             Toggle this help modal",
@@ -3792,15 +3840,24 @@ func helpPageBodyLines(page int) []string {
 }
 
 func (m *AppModel) renderHelpTabBar(activePage, innerWidth int) []string {
-	const tabInnerWidth = 18
-	tabs := []struct {
-		page  int
-		label string
-	}{
+	tabs := []modalTab{
 		{page: helpPageKeys, label: "  1 Keybindings   "},
 		{page: helpPageRisk, label: "  2 Risk Scoring  "},
 	}
+	return m.renderModalTabBar(tabs, activePage, innerWidth, 18)
+}
 
+func (m *AppModel) renderModalTabBar(tabs []modalTab, activePage, innerWidth, tabInnerWidth int) []string {
+	if len(tabs) > 0 {
+		// Clamp tabInnerWidth when innerWidth is narrow so the tab bar never overflows the modal.
+		fixedChrome := 2 + len(tabs)*2 + (len(tabs) - 1)
+		if avail := innerWidth - fixedChrome; avail < len(tabs)*tabInnerWidth {
+			tabInnerWidth = avail / len(tabs)
+			if tabInnerWidth < 4 {
+				tabInnerWidth = 4
+			}
+		}
+	}
 	topLine := strings.Repeat("─", tabInnerWidth)
 	openBottom := "╯" + strings.Repeat(" ", tabInnerWidth) + "╰"
 	closedBottom := "┴" + topLine + "┴"
@@ -3825,7 +3882,11 @@ func (m *AppModel) renderHelpTabBar(activePage, innerWidth int) []string {
 			borderStyle = helpTabActiveBorderStyle
 			labelStyle = helpTabActiveLabelStyle
 		}
-		label := padRightToWidth(tab.label, tabInnerWidth)
+		rawLabel := tab.label
+		if lipgloss.Width(rawLabel) > tabInnerWidth {
+			rawLabel = strings.TrimSpace(rawLabel)
+		}
+		label := padRightToWidth(rawLabel, tabInnerWidth)
 		row0.WriteString(m.styled(borderStyle, "╭"+topLine+"╮"))
 		row1.WriteString(m.styled(borderStyle, "│"))
 		row1.WriteString(m.styled(labelStyle, label))

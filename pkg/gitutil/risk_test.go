@@ -1179,3 +1179,300 @@ func TestRiskProvider_WalkAncestorDirsAndTouchedTargetFilesEdgeCases(t *testing.
 		}
 	})
 }
+
+func TestRiskProvider_AuthorSummaries(t *testing.T) {
+	base := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("aggregation_dedup_fix_revert_topdirs_and_nontarget_ignored", func(t *testing.T) {
+		dir, repo := initTempRepoForFileDiff(t)
+
+		// Alice: 3 commits touching targets (1 feat multi-file, 1 fix multi-file, 1 Revert "fix: ...")
+		// plus 1 commit touching ONLY a non-target file (must NOT count).
+		// Wait: working-tree walk is newest-first, so put email-only commit NEWER than named commit
+		// to verify display-name upgrade (email-only -> real name).
+		commitMultipleFiles(t, repo, dir, map[string][]byte{
+			"pkg/tui/a.go": []byte("v1\n"),
+			"pkg/tui/b.go": []byte("v1\n"),
+			"README.md":    []byte("v1\n"),
+			"ignored.txt":  []byte("ign1\n"),
+		}, "feat: init multi", "Alice", "alice@example.com", base)
+		commitMultipleFiles(t, repo, dir, map[string][]byte{
+			"pkg/model/m.go": []byte("v1\n"),
+			"pkg/tui/a.go":   []byte("v2\n"),
+		}, "fix: handle edge case", "Alice", "ALICE@EXAMPLE.COM", base.Add(time.Minute))
+		// Email-only newer commit: visited first in newest-first walk; older commits upgrade Name -> "Alice".
+		addCommitWithAuthor(t, repo, dir, "pkg/gitutil/g.go", []byte("v1\n"), `Revert "fix: handle edge case"`, "", "ALICE@EXAMPLE.COM", base.Add(2*time.Minute))
+		// Non-target only commit by Alice: must not increment Alice's Commits or FixCommits.
+		addCommitWithAuthor(t, repo, dir, "unrelated/only.go", []byte("u1\n"), "fix: unrelated", "Alice", "alice@example.com", base.Add(3*time.Minute))
+
+		// Bob: 1 commit touching root file + pkg/gitutil/g.go.
+		commitMultipleFiles(t, repo, dir, map[string][]byte{
+			"README.md":        []byte("v2\n"),
+			"pkg/gitutil/g.go": []byte("v2\n"),
+		}, "fix: docs and gitutil", "Bob", "bob@example.com", base.Add(4*time.Minute))
+
+		// Carol: 1 commit touching ONLY non-target file -> must not appear in Authors at all.
+		headHash := addCommitWithAuthor(t, repo, dir, "unrelated/carol.go", []byte("c1\n"), "feat: unrelated", "Carol", "carol@example.com", base.Add(5*time.Minute))
+
+		head, err := repo.CommitObject(headHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+			Now: func() time.Time { return base.Add(24 * time.Hour) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		rep, err := p.Load(map[string]int{
+			"pkg/tui/a.go":     10,
+			"pkg/tui/b.go":     10,
+			"pkg/model/m.go":   10,
+			"pkg/gitutil/g.go": 10,
+			"README.md":        5,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(rep.Authors) != 2 {
+			t.Fatalf("len(Authors) = %d, want 2 (Carol touched no targets): %+v", len(rep.Authors), rep.Authors)
+		}
+
+		alice := rep.Authors[0]
+		if alice.Key != "alice@example.com" || alice.Name != "Alice" || alice.Email != "ALICE@EXAMPLE.COM" {
+			t.Errorf("alice identity = (%q, %q, %q), want (alice@example.com, Alice, ALICE@EXAMPLE.COM)", alice.Key, alice.Name, alice.Email)
+		}
+		if alice.Commits != 3 || alice.Files != 5 || alice.FixCommits != 1 || alice.RevertCommits != 1 {
+			t.Errorf("alice counts = %+v, want Commits=3 Files=5 Fix=1 Revert=1", alice)
+		}
+		// TopDirs for Alice: pkg/tui/ has 2 unique files; (root), pkg/gitutil/, pkg/model/ each have 1.
+		// Tie-break on count=1 puts "(root)" < "pkg/gitutil/" < "pkg/model/".
+		wantAliceDirs := []string{"pkg/tui/", "(root)"}
+		if !reflect.DeepEqual(alice.TopDirs, wantAliceDirs) {
+			t.Errorf("alice.TopDirs = %v, want %v", alice.TopDirs, wantAliceDirs)
+		}
+		wantAliceTouched := map[string]struct{}{
+			"pkg/tui/a.go":     {},
+			"pkg/tui/b.go":     {},
+			"pkg/model/m.go":   {},
+			"pkg/gitutil/g.go": {},
+			"README.md":        {},
+		}
+		if !reflect.DeepEqual(alice.TouchedFiles, wantAliceTouched) {
+			t.Errorf("alice.TouchedFiles = %v, want %v", alice.TouchedFiles, wantAliceTouched)
+		}
+
+		bob := rep.Authors[1]
+		if bob.Key != "bob@example.com" || bob.Name != "Bob" || bob.Email != "bob@example.com" {
+			t.Errorf("bob identity = (%q, %q, %q), want (bob@example.com, Bob, bob@example.com)", bob.Key, bob.Name, bob.Email)
+		}
+		if bob.Commits != 1 || bob.Files != 2 || bob.FixCommits != 1 || bob.RevertCommits != 0 {
+			t.Errorf("bob counts = %+v, want Commits=1 Files=2 Fix=1 Revert=0", bob)
+		}
+		wantBobDirs := []string{"(root)", "pkg/gitutil/"}
+		if !reflect.DeepEqual(bob.TopDirs, wantBobDirs) {
+			t.Errorf("bob.TopDirs = %v, want %v", bob.TopDirs, wantBobDirs)
+		}
+		wantBobTouched := map[string]struct{}{
+			"README.md":        {},
+			"pkg/gitutil/g.go": {},
+		}
+		if !reflect.DeepEqual(bob.TouchedFiles, wantBobTouched) {
+			t.Errorf("bob.TouchedFiles = %v, want %v", bob.TouchedFiles, wantBobTouched)
+		}
+	})
+
+	t.Run("sort_order_commits_files_name_key", func(t *testing.T) {
+		dir, repo := initTempRepoForFileDiff(t)
+		ts := base
+
+		// HighCommits: 2 commits, 1 file.
+		addCommitWithAuthor(t, repo, dir, "f1.go", []byte("1\n"), "c1", "Zed", "zed@example.com", ts)
+		addCommitWithAuthor(t, repo, dir, "f1.go", []byte("2\n"), "c2", "Zed", "zed@example.com", ts.Add(time.Minute))
+
+		// Tie Commits=1, MoreFiles=2: must precede Commits=1, Files=1.
+		commitMultipleFiles(t, repo, dir, map[string][]byte{
+			"f2.go": []byte("1\n"),
+			"f3.go": []byte("1\n"),
+		}, "c3", "Mike", "mike@example.com", ts.Add(2*time.Minute))
+
+		// Tie Commits=1, Files=1, Name asc: "Alex" before "Beta".
+		// Tie Commits=1, Files=1, Name="Alex": Key asc puts "a@example.com" before "z@example.com".
+		addCommitWithAuthor(t, repo, dir, "f4.go", []byte("1\n"), "c4", "Beta", "beta@example.com", ts.Add(3*time.Minute))
+		addCommitWithAuthor(t, repo, dir, "f5.go", []byte("1\n"), "c5", "Alex", "z@example.com", ts.Add(4*time.Minute))
+		headHash := addCommitWithAuthor(t, repo, dir, "f6.go", []byte("1\n"), "c6", "Alex", "a@example.com", ts.Add(5*time.Minute))
+
+		head, err := repo.CommitObject(headHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+			Now: func() time.Time { return ts.Add(time.Hour) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		rep, err := p.Load(map[string]int{
+			"f1.go": 1, "f2.go": 1, "f3.go": 1, "f4.go": 1, "f5.go": 1, "f6.go": 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wantKeys := []string{
+			"zed@example.com",
+			"mike@example.com",
+			"a@example.com",
+			"z@example.com",
+			"beta@example.com",
+		}
+		gotKeys := make([]string, len(rep.Authors))
+		for i, a := range rep.Authors {
+			gotKeys[i] = a.Key
+		}
+		if !reflect.DeepEqual(gotKeys, wantKeys) {
+			t.Errorf("Authors sort order = %v, want %v (full: %+v)", gotKeys, wantKeys, rep.Authors)
+		}
+	})
+
+	t.Run("empty_and_no_matching_commits", func(t *testing.T) {
+		dir, repo := initTempRepoForFileDiff(t)
+		h1 := addCommitWithAuthor(t, repo, dir, "other.go", []byte("v1\n"), "init", "Alice", "a@example.com", base)
+		h2 := addCommitWithAuthor(t, repo, dir, "other.go", []byte("v2\n"), "update", "Bob", "b@example.com", base.Add(time.Minute))
+		c1, err := repo.CommitObject(h1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2, err := repo.CommitObject(h2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Commit range with no target files touched.
+		pRange, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: false, FromCommit: c1, ToCommit: c2}, dir, RiskOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pRange.Close() }()
+		rep, err := pRange.Load(map[string]int{"target.go": 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.Authors) != 0 {
+			t.Errorf("expected empty Authors for no-matching range, got %+v", rep.Authors)
+		}
+
+		// Same commit range (from == to).
+		pSame, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: false, FromCommit: c2, ToCommit: c2}, dir, RiskOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pSame.Close() }()
+		repSame, err := pSame.Load(map[string]int{"other.go": 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(repSame.Authors) != 0 {
+			t.Errorf("expected empty Authors for empty range, got %+v", repSame.Authors)
+		}
+
+		// Working-tree all commits older than 90d window.
+		pOld, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: c2}, dir, RiskOptions{
+			Now: func() time.Time { return base.AddDate(0, 0, 91) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = pOld.Close() }()
+		repOld, err := pOld.Load(map[string]int{"other.go": 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(repOld.Authors) != 0 || repOld.AnalyzedCommits != 0 {
+			t.Errorf("expected empty Authors and 0 commits outside 90d window, got authors=%+v analyzed=%d", repOld.Authors, repOld.AnalyzedCommits)
+		}
+	})
+
+	t.Run("default_working_tree_90d_200_commit_window", func(t *testing.T) {
+		dir, repo := initTempRepoForFileDiff(t)
+		now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+
+		// Commit 0 (older than 90d) by OldAuthor; use addCommitWithAuthor so HEAD exists for OpenRepository.
+		parent := addCommitWithAuthor(t, repo, dir, "a.go", []byte("old\n"), "old commit", "OldAuthor", "old@example.com", now.AddDate(0, 0, -91))
+
+		// Commit 1 (within 90d, oldest of 201 commits) by DroppedAuthor -> pushed out by 200-commit cap.
+		b1 := storeBlob(t, repo, []byte("c1\n"))
+		t1 := storeTree(t, repo, []object.TreeEntry{{Name: "a.go", Mode: filemode.Regular, Hash: b1}})
+		parent = createCommitObject(t, repo, t1, []plumbing.Hash{parent}, "dropped by cap", "DroppedAuthor", "dropped@example.com", now.AddDate(0, 0, -50))
+
+		// 200 newer commits within 90d by RecentAuthor.
+		for i := 1; i <= 200; i++ {
+			b := storeBlob(t, repo, []byte(fmt.Sprintf("v%d\n", i)))
+			tr := storeTree(t, repo, []object.TreeEntry{{Name: "a.go", Mode: filemode.Regular, Hash: b}})
+			when := now.Add(-time.Duration(201-i) * time.Minute)
+			parent = createCommitObject(t, repo, tr, []plumbing.Hash{parent}, fmt.Sprintf("chore: %d", i), "RecentAuthor", "recent@example.com", when)
+		}
+
+		head, err := repo.CommitObject(parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Zero values select DefaultRiskWorkingTreeDays (90) and DefaultRiskWorkingTreeMaxCommits (200).
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+			Now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		rep, err := p.Load(map[string]int{"a.go": 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Truncated || rep.AnalyzedCommits != DefaultRiskWorkingTreeMaxCommits {
+			t.Fatalf("Truncated=%v AnalyzedCommits=%d, want true and %d", rep.Truncated, rep.AnalyzedCommits, DefaultRiskWorkingTreeMaxCommits)
+		}
+		if rep.WindowLabel != "last 90d, 200 commits cap" {
+			t.Errorf("WindowLabel = %q, want %q", rep.WindowLabel, "last 90d, 200 commits cap")
+		}
+		if len(rep.Authors) != 1 || rep.Authors[0].Key != "recent@example.com" || rep.Authors[0].Commits != 200 {
+			t.Errorf("Authors = %+v, want single RecentAuthor with 200 commits", rep.Authors)
+		}
+	})
+
+	t.Run("authorSummaryAccumulator_direct_edge_cases", func(t *testing.T) {
+		acc := newAuthorSummaryAccumulator("alice@example.com", "ALICE@EXAMPLE.COM", "")
+		if got := acc.topDirs(2); got != nil {
+			t.Errorf("empty topDirs(2) = %v, want nil", got)
+		}
+		h1 := plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+		h2 := plumbing.NewHash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+		acc.add(h1, "ALICE@EXAMPLE.COM", "  ", true, false, "pkg/a/one.go")
+		// Same commit hash touching another file: must NOT add revert or increment commits,
+		// SHOULD backfill email, upgrade display name, and record second unique file.
+		acc.add(h1, "Alice", " alice@example.com ", false, true, "pkg/a/two.go")
+		// Second commit touching pkg/a/one.go again must NOT inflate pkg/a/ unique file count beyond 2.
+		acc.add(h2, "", "", false, true, "pkg/a/one.go")
+
+		if acc.name != "Alice" || acc.email != "alice@example.com" {
+			t.Errorf("identity = (%q, %q), want (Alice, alice@example.com)", acc.name, acc.email)
+		}
+		if len(acc.commits) != 2 || len(acc.fixCommits) != 1 || len(acc.revertCommits) != 1 || len(acc.files) != 2 {
+			t.Errorf("counts = commits:%d fix:%d rev:%d files:%d, want 2/1/1/2",
+				len(acc.commits), len(acc.fixCommits), len(acc.revertCommits), len(acc.files))
+		}
+		if got := acc.topDirs(0); got != nil {
+			t.Errorf("topDirs(0) = %v, want nil", got)
+		}
+		if got := acc.topDirs(2); !reflect.DeepEqual(got, []string{"pkg/a/"}) {
+			t.Errorf("topDirs(2) = %v, want [pkg/a/]", got)
+		}
+	})
+}

@@ -69,12 +69,37 @@ type NodeRisk struct {
 	MedFiles int
 }
 
+// AuthorSummary holds aggregated commit and file ownership metrics for one author
+// across the analyzed risk/summary history window.
+type AuthorSummary struct {
+	// Key is the normalized unique author identifier (lowercase email, or lowercase name fallback).
+	Key string
+	// Name is the preferred human-readable display name.
+	Name string
+	// Email is the author email address when available.
+	Email string
+	// Commits is the number of unique non-merge commits by this author touching target files.
+	Commits int
+	// Files is the number of unique target files touched by this author.
+	Files int
+	// FixCommits is the number of unique fix commits (excluding reverts) by this author.
+	FixCommits int
+	// RevertCommits is the number of unique revert commits by this author.
+	RevertCommits int
+	// TopDirs lists up to 2 most-touched directories (e.g. "pkg/tui/", "(root)").
+	TopDirs []string
+	// TouchedFiles is the set of normalized repository-relative file paths touched by this author.
+	TouchedFiles map[string]struct{}
+}
+
 // RiskReport holds risk analysis results for all files and ancestor directories in a diff tree.
 type RiskReport struct {
 	// Files maps clean slash-separated repository-relative file paths to NodeRisk.
 	Files map[string]NodeRisk
 	// Dirs maps normalized directory paths ("" for root, "pkg/tui" without trailing slash) to NodeRisk.
 	Dirs map[string]NodeRisk
+	// Authors lists aggregated author summaries ordered by commits desc, files desc, name asc.
+	Authors []AuthorSummary
 	// WindowLabel optionally describes the analyzed history window (e.g. "last 90d").
 	WindowLabel string
 	// AnalyzedCommits is the number of non-merge commits inspected.

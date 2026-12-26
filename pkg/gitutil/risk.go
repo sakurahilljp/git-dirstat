@@ -22,6 +22,7 @@ const (
 	// DefaultRiskWorkingTreeMaxCommits is the default non-merge commit cap for working-tree hotspot analysis.
 	DefaultRiskWorkingTreeMaxCommits = 200
 	maxRiskAuthorNames               = 5
+	maxAuthorTopDirs                 = 2
 )
 
 // RiskOptions configures history traversal for churn/author risk scoring.
@@ -202,6 +203,87 @@ func (a *riskAccumulator) topAuthorNames(limit int) []string {
 	return out
 }
 
+type authorSummaryAccumulator struct {
+	key           string
+	name          string
+	email         string
+	commits       map[plumbing.Hash]struct{}
+	fixCommits    map[plumbing.Hash]struct{}
+	revertCommits map[plumbing.Hash]struct{}
+	files         map[string]struct{}
+	dirFiles      map[string]map[string]struct{}
+}
+
+func newAuthorSummaryAccumulator(key, name, email string) *authorSummaryAccumulator {
+	return &authorSummaryAccumulator{
+		key:           key,
+		name:          name,
+		email:         email,
+		commits:       make(map[plumbing.Hash]struct{}),
+		fixCommits:    make(map[plumbing.Hash]struct{}),
+		revertCommits: make(map[plumbing.Hash]struct{}),
+		files:         make(map[string]struct{}),
+		dirFiles:      make(map[string]map[string]struct{}),
+	}
+}
+
+func (a *authorSummaryAccumulator) add(hash plumbing.Hash, displayName, email string, isFix, isRevert bool, filePath string) {
+	if displayName != "" && strings.EqualFold(a.name, a.key) && !strings.EqualFold(displayName, a.key) {
+		a.name = displayName
+	}
+	if a.email == "" && strings.TrimSpace(email) != "" {
+		a.email = strings.TrimSpace(email)
+	}
+	if _, exists := a.commits[hash]; !exists {
+		a.commits[hash] = struct{}{}
+		if isRevert {
+			a.revertCommits[hash] = struct{}{}
+		} else if isFix {
+			a.fixCommits[hash] = struct{}{}
+		}
+	}
+	a.files[filePath] = struct{}{}
+	dir := path.Dir(filePath)
+	bucket := "(root)"
+	if dir != "." && dir != "/" && dir != "" {
+		bucket = dir + "/"
+	}
+	fs, ok := a.dirFiles[bucket]
+	if !ok {
+		fs = make(map[string]struct{})
+		a.dirFiles[bucket] = fs
+	}
+	fs[filePath] = struct{}{}
+}
+
+func (a *authorSummaryAccumulator) topDirs(limit int) []string {
+	if len(a.dirFiles) == 0 || limit <= 0 {
+		return nil
+	}
+	type dirCount struct {
+		dir   string
+		count int
+	}
+	stats := make([]dirCount, 0, len(a.dirFiles))
+	for d, fs := range a.dirFiles {
+		stats = append(stats, dirCount{dir: d, count: len(fs)})
+	}
+	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].count != stats[j].count {
+			return stats[i].count > stats[j].count
+		}
+		return stats[i].dir < stats[j].dir
+	})
+	if len(stats) > limit {
+		stats = stats[:limit]
+	}
+	out := make([]string, len(stats))
+	for i, s := range stats {
+		out[i] = s.dir
+	}
+	return out
+}
+
 // Load analyzes commit history for the given map of repository-relative file path -> changed lines.
 // Files with no matching commits still receive a NodeRisk entry evaluated from changedLines alone.
 func (p *RiskProvider) Load(fileChanges map[string]int) (model.RiskReport, error) {
@@ -264,9 +346,10 @@ func (p *RiskProvider) Load(fileChanges map[string]int) (model.RiskReport, error
 		}
 		return acc
 	}
+	authorAcc := make(map[string]*authorSummaryAccumulator)
 
 	// Single pass over commits: inspect each commit tree diff once and update
-	// both file-level and ancestor-directory accumulators with exact unique counts.
+	// file-level, ancestor-directory, and author-summary accumulators with exact unique counts.
 	for _, c := range commits {
 		touched, err := touchedTargetFiles(c, targetFiles)
 		if err != nil {
@@ -278,10 +361,16 @@ func (p *RiskProvider) Load(fileChanges map[string]int) (model.RiskReport, error
 
 		authorKey, authorDisplay := normalizeRiskAuthor(c.Author)
 		isFix, isRevert := model.ClassifyCommitSubject(extractCommitSubject(c.Message))
+		aa, ok := authorAcc[authorKey]
+		if !ok {
+			aa = newAuthorSummaryAccumulator(authorKey, authorDisplay, strings.TrimSpace(c.Author.Email))
+			authorAcc[authorKey] = aa
+		}
 
 		seenDirs := make(map[string]struct{})
 		for _, fp := range touched {
 			fileAcc[fp].addCommit(c.Hash, authorKey, authorDisplay, isFix, isRevert)
+			aa.add(c.Hash, authorDisplay, c.Author.Email, isFix, isRevert, fp)
 
 			walkAncestorDirs(fp, func(dirKey string) {
 				if _, already := seenDirs[dirKey]; !already {
@@ -341,6 +430,36 @@ func (p *RiskProvider) Load(fileChanges map[string]int) (model.RiskReport, error
 			HighFiles:     da.highFiles,
 			MedFiles:      da.medFiles,
 		}
+	}
+
+	if len(authorAcc) > 0 {
+		authors := make([]model.AuthorSummary, 0, len(authorAcc))
+		for _, aa := range authorAcc {
+			authors = append(authors, model.AuthorSummary{
+				Key:           aa.key,
+				Name:          aa.name,
+				Email:         aa.email,
+				Commits:       len(aa.commits),
+				Files:         len(aa.files),
+				FixCommits:    len(aa.fixCommits),
+				RevertCommits: len(aa.revertCommits),
+				TopDirs:       aa.topDirs(maxAuthorTopDirs),
+				TouchedFiles:  aa.files,
+			})
+		}
+		sort.Slice(authors, func(i, j int) bool {
+			if authors[i].Commits != authors[j].Commits {
+				return authors[i].Commits > authors[j].Commits
+			}
+			if authors[i].Files != authors[j].Files {
+				return authors[i].Files > authors[j].Files
+			}
+			if authors[i].Name != authors[j].Name {
+				return authors[i].Name < authors[j].Name
+			}
+			return authors[i].Key < authors[j].Key
+		})
+		report.Authors = authors
 	}
 
 	return report, nil

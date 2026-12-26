@@ -206,3 +206,12 @@ sequenceDiagram
 - **状態隔離・完全復帰**: すべての状態は `commitDrillState`（[pkg/tui/commit_drill.go](../pkg/tui/commit_drill.go)）に閉じ込めて保持されるため、`Backspace` または左ペインの `Esc`（フィルタ未適用時）で元の画面（カーソル・スクロール・Log/Blame・検索・フィルタ・Risk）へ完全に復帰します。
 - **左ペイン（`Commit Files`）**: 初期全展開のディレクトリツリー。ファイル行に `[A]`/`[M]`/`[D]`/`[B]` バッジを表示し、`j`/`k`、`Space`/`Enter`/`→`/`←`/`h`、`o`/`O`、`s`（カーソル保持ソート）、`/` パスフィルタに対応。
 - **右ペイン**: ディレクトリ／ルート選択時はコミット全文と直下ファイル一覧、ファイル選択時は単一コミット統一 Diff（`[`/`]` Hunk ジャンプ、`/` インクリメンタル検索、`n`/`N`、スクロール）を表示します。
+
+---
+
+## 12. リリース・サマリーダッシュボード（`S` キー）＆ Author 絞り込み
+
+`S` キー（入力モード・ドリルダウン中を除く、`?` ヘルプとは排他制御）で、固定サイズ・接続タブ式のダッシュボードを開閉できます（[pkg/tui/summary_modal.go](../pkg/tui/summary_modal.go)、[pkg/model/summary.go](../pkg/model/summary.go)）。
+
+- **`1 Overview` タブ（即時計算）**: 比較範囲・Target・総行数、変更種別内訳（`A`/`M`/`D`/`Binary`）、領域バランス（`Code` / `Tests` / `Config/Infra` / `Docs` / `Other/Bin` のインラインバー）、`Top Directories`（最大 5 件）、および履歴ロード済み時のリスク 1 行サマリーを表示します。
+- **`2 Authors` タブ（キャッシュ共有）**: `RiskProvider` の 1 パス走査（`RiskReport.Authors`）を `c` キーの Risk モードと共有（`riskMode` は `Off` のまま変更せず、起動時コストゼロ）。`↑`/`↓` でスクロールし、`Enter` で選択 Author に該当するファイルだけへツリーを絞り込めます（`/` パスフィルタと AND 併用可、`c` またはツリー側の `Esc` で解除）。
