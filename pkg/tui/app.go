@@ -66,6 +66,9 @@ const (
 const (
 	detailHeaderLines        = 4
 	minTwoPaneWidth          = 80
+	wideTwoPaneWidth         = 160
+	wideLeftRatio            = 32
+	wideMaxLeftWidth         = 68
 	blameHashWidth           = 7
 	blameDateWidth           = 10
 	blameAuthorWidth         = 8
@@ -408,11 +411,18 @@ func (m *AppModel) paneDimensions() (contentHeight, leftWidth, rightWidth, right
 	if m.width < minTwoPaneWidth {
 		return contentHeight, m.width - 4, 0, 0
 	}
-	leftRatio := 60
-	if m.focus == focusDetail {
-		leftRatio = 30
+	if m.width >= wideTwoPaneWidth {
+		leftWidth = (m.width * wideLeftRatio) / 100
+		if leftWidth > wideMaxLeftWidth {
+			leftWidth = wideMaxLeftWidth
+		}
+	} else {
+		leftRatio := 60
+		if m.focus == focusDetail {
+			leftRatio = 30
+		}
+		leftWidth = (m.width * leftRatio) / 100
 	}
-	leftWidth = (m.width * leftRatio) / 100
 	rightWidth = m.width - leftWidth - 5
 	if rightWidth < 10 {
 		rightWidth = 10
@@ -3145,7 +3155,7 @@ Navigation (Tree Pane):
   O             Collapse all directories (except root)
 
 Focus & Detail Navigation (Diff / Blame / Log Pane):
-  Tab           Switch focus between Tree (60:40) and Diff/Blame/Log (30:70)
+  Tab           Switch focus between Tree and Diff/Blame/Log (fixed >=160 cols)
   ↑, k / ↓, j   Move line cursor up / down (bold active line)
   [, ]          Jump to prev / next hunk (Diff)
   S-↑, K/S-↓, J Jump to prev / next block with same commit ID (Blame)

@@ -23,7 +23,7 @@
 | **差分取得方式** | オンデマンド単一ファイル生成 ＋ メモリキャッシュ | ストリーミング設計と整合し、初期起動コストとメモリ消費を最小化 |
 | **Git エンジン** | 純 Go（`go-git v5` のみ、外部 `git` 禁止） | プロジェクト規約（[AGENTS.md](../AGENTS.md)）に準拠、追加パッケージ不要 |
 | **読み込みタイミング** | ファイルへカーソルを合わせた時点で自動非同期ロード | 操作の即時性と探索体験を両立（`loadSeq` で連続移動時の競合を防止） |
-| **左右ペイン幅比率** | 通常 `60:40`、右ペインフォーカス時 `30:70` | ツリー探索の視認性と diff 閲覧時の横幅を `Tab` で両立 |
+| **左右ペイン幅比率** | 80〜159 列では通常 `60:40` / 右フォーカス時 `30:70`、160 列以上のワイド端末では固定（左 32%・上限 68 列、残り右） | 狭い画面では `Tab` で横幅を確保し、広い画面ではフォーカス切替時のレイアウト揺れと折り返し再計算を防止 |
 | **長い diff 行の扱い** | 右ペイン幅で折り返し（wrap） | 横スクロールなしで全体を読みやすく表示。折り返し後に色付けし途中切れを防止 |
 | **後方互換性** | `DiffLoader == nil` 時は従来表示へフォールバック | 既存呼び出し元・テストとの互換性を維持 |
 
@@ -78,7 +78,7 @@ sequenceDiagram
 | [pkg/gitutil/filediff.go](../pkg/gitutil/filediff.go) | 新規 | コミット間・ワーキングツリー両対応の `FileDiffProvider`。`utils/diff.Do` + `plumbing/format/diff.UnifiedEncoder`（コンテキスト 3 行）でプレーン unified diff を生成 |
 | [cmd/tui.go](../cmd/tui.go) | 更新 | `gitutil.NewFileDiffProvider` を初期化し、`diffProvider.Load` を `tui.Options.DiffLoader` へ注入 |
 | [pkg/tui/styles.go](../pkg/tui/styles.go) | 更新 | ファイルヘッダー、ハンクヘッダー、追加、削除、コンテキスト、メタ情報用の `lipgloss` スタイルを追加 |
-| [pkg/tui/app.go](../pkg/tui/app.go) | 更新 | 非同期ロード・キャッシュ、`Tab` フォーカス切替（`60:40` ⇔ `30:70`）、`bubbles/viewport` スクロール、行サニタイズ・折り返し・ハンク認識色付け、`--no-color` 完全対応、ヘルプ／フッター更新 |
+| [pkg/tui/app.go](../pkg/tui/app.go) | 更新 | 非同期ロード・キャッシュ、`Tab` フォーカス切替（80〜159 列は `60:40` ⇔ `30:70`、160 列以上は固定幅）、`bubbles/viewport` スクロール、行サニタイズ・折り返し・ハンク認識色付け、`--no-color` 完全対応、ヘルプ／フッター更新 |
 | [pkg/gitutil/filediff_test.go](../pkg/gitutil/filediff_test.go) | 新規 | コミット間・ワーキングツリー・境界値・パストラバーサル・symlink 脱出・並行実行の単体テスト |
 | [pkg/tui/app_test.go](../pkg/tui/app_test.go) | 更新 | 非同期ロード・キャッシュ・`seq` 競合防止・色付け・`NoColor`・折り返し・フォーカス切替・スクロール・サニタイズ等のテスト |
 | [README.md](../README.md) / [CHANGELOG.md](../CHANGELOG.md) / [docs/software-design.md](software-design.md) / [docs/git-dirstat-spec.md](git-dirstat-spec.md) | 更新 | ユーザー向け説明、変更履歴、設計書、仕様書を同期 |
@@ -107,7 +107,9 @@ sequenceDiagram
 
 ## 6. 操作方法（キーバインド）
 
-| キー | ツリーペインフォーカス時 (`60:40`) | Diff ペインフォーカス時 (`30:70`) |
+※端末幅 80〜159 列ではフォーカスに応じて `60:40` ⇔ `30:70` に切り替わります。160 列以上のワイド端末では幅が固定（左 32%・上限 68 列、残り右）されます。
+
+| キー | ツリーペインフォーカス時 | Diff ペインフォーカス時 |
 | :--- | :--- | :--- |
 | `Tab` / `Shift+Tab` | Diff ペインへ切替（端末幅 80 以上） | ツリーペインへ戻る |
 | `↑` / `k` | カーソル上移動 | 1 行上スクロール |

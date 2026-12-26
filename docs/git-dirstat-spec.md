@@ -421,7 +421,7 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 | `[` / `]` | Jump to previous / next diff hunk (`@@ ... @@`, Diff, wraps around, aligns hunk near top) |
 | `Shift+↑` / `K` | Jump to previous block sharing active commit ID or `(local)` (Blame, wraps around) |
 | `Shift+↓` / `J` | Jump to next block sharing active commit ID or `(local)` (Blame, wraps around) |
-| `Tab` / `Shift+Tab` | Toggle focus between Tree (`60:40`) and Diff/Blame/Log (`30:70`) panes |
+| `Tab` / `Shift+Tab` | Toggle focus between Tree and Diff/Blame/Log panes (`60:40` ↔ `30:70` at `80–159` cols; fixed `32%` left capped at `68` cols at `>=160` cols) |
 | `Enter` | Expand or collapse selected directory branch (Tree) |
 | `Space` | Expand or collapse directory (Tree) / Toggle commit detail panel (Diff / Blame / Oneline Log) |
 | `←` / `h` | Collapse current directory / jump to parent (Tree) |

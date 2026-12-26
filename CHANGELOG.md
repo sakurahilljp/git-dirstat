@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added Diff hunk navigation keybindings `]` (next hunk) and `[` (previous hunk) with wrap-around, viewport top alignment, footer hint (`[[/]] Hunk`), and help modal documentation (`pkg/tui/app.go`).
 
 ### Changed
+- Keep TUI left/right pane widths fixed on wide terminals (`>=160` cols: left pane `32%` capped at `68` cols, right pane uses remaining width) so `Tab` / `Shift+Tab` / `Esc` focus changes no longer shift pane ratios or trigger viewport reflows, while retaining `60:40` ↔ `30:70` focus-dependent resizing on `80–159` cols (`pkg/tui/app.go`).
 - Switching between `Diff` and `Blame` / `Blame+Date` (`b` / `B`) now synchronizes the cursor to the corresponding source line number (preferring exact matches, falling back to nearest line, honoring deleted files, centering viewport context, and deferring across async loads) instead of resetting to line 0 (`pkg/tui/app.go`). Active right-pane search queries still take precedence.
 
 ## [0.10.0] - 2026-12-26

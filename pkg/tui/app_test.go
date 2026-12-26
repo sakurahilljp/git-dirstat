@@ -8464,3 +8464,447 @@ func TestAppModel_DiffHunkJump_FooterHiddenOnDirectory(t *testing.T) {
 		t.Errorf("expected [[/]] Hunk shown on file Diff view, got %q", footer)
 	}
 }
+
+func TestAppModel_PaneDimensionsBoundaries(t *testing.T) {
+	tests := []struct {
+		width          int
+		focus          paneFocus
+		wantFocus      paneFocus
+		wantLeft       int
+		wantRight      int
+		wantRightInner int
+	}{
+		{width: 79, focus: focusTree, wantFocus: focusTree, wantLeft: 75, wantRight: 0, wantRightInner: 0},
+		{width: 79, focus: focusDetail, wantFocus: focusTree, wantLeft: 75, wantRight: 0, wantRightInner: 0},
+		{width: 80, focus: focusTree, wantFocus: focusTree, wantLeft: 48, wantRight: 27, wantRightInner: 23},
+		{width: 80, focus: focusDetail, wantFocus: focusDetail, wantLeft: 24, wantRight: 51, wantRightInner: 47},
+		{width: 100, focus: focusTree, wantFocus: focusTree, wantLeft: 60, wantRight: 35, wantRightInner: 31},
+		{width: 100, focus: focusDetail, wantFocus: focusDetail, wantLeft: 30, wantRight: 65, wantRightInner: 61},
+		{width: 159, focus: focusTree, wantFocus: focusTree, wantLeft: 95, wantRight: 59, wantRightInner: 55},
+		{width: 159, focus: focusDetail, wantFocus: focusDetail, wantLeft: 47, wantRight: 107, wantRightInner: 103},
+		{width: 160, focus: focusTree, wantFocus: focusTree, wantLeft: 51, wantRight: 104, wantRightInner: 100},
+		{width: 160, focus: focusDetail, wantFocus: focusDetail, wantLeft: 51, wantRight: 104, wantRightInner: 100},
+		{width: 211, focus: focusTree, wantFocus: focusTree, wantLeft: 67, wantRight: 139, wantRightInner: 135},
+		{width: 211, focus: focusDetail, wantFocus: focusDetail, wantLeft: 67, wantRight: 139, wantRightInner: 135},
+		{width: 212, focus: focusTree, wantFocus: focusTree, wantLeft: 67, wantRight: 140, wantRightInner: 136},
+		{width: 212, focus: focusDetail, wantFocus: focusDetail, wantLeft: 67, wantRight: 140, wantRightInner: 136},
+		{width: 213, focus: focusTree, wantFocus: focusTree, wantLeft: 68, wantRight: 140, wantRightInner: 136},
+		{width: 213, focus: focusDetail, wantFocus: focusDetail, wantLeft: 68, wantRight: 140, wantRightInner: 136},
+		{width: 250, focus: focusTree, wantFocus: focusTree, wantLeft: 68, wantRight: 177, wantRightInner: 173},
+		{width: 250, focus: focusDetail, wantFocus: focusDetail, wantLeft: 68, wantRight: 177, wantRightInner: 173},
+	}
+
+	for _, tc := range tests {
+		focusLabel := "focusTree"
+		if tc.focus == focusDetail {
+			focusLabel = "focusDetail"
+		}
+		t.Run(fmt.Sprintf("w%d_%s", tc.width, focusLabel), func(t *testing.T) {
+			app := NewAppModel(createTestTreeReport(), Options{
+				NoColor: true,
+				DiffLoader: func(path string) (model.FilePatch, error) {
+					return model.FilePatch{Path: path, Diff: "+x"}, nil
+				},
+			})
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+			if tc.focus == focusDetail {
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+				if app.focus != focusDetail {
+					t.Fatalf("failed to enter focusDetail before resize")
+				}
+			}
+
+			_, _ = app.Update(tea.WindowSizeMsg{Width: tc.width, Height: 30})
+
+			if app.focus != tc.wantFocus {
+				t.Errorf("focus = %v, want %v", app.focus, tc.wantFocus)
+			}
+			contentHeight, left, right, rightInner := app.paneDimensions()
+			if contentHeight != 24 {
+				t.Errorf("contentHeight = %d, want 24", contentHeight)
+			}
+			if left != tc.wantLeft || right != tc.wantRight || rightInner != tc.wantRightInner {
+				t.Errorf("paneDimensions() = (left=%d, right=%d, rightInner=%d), want (left=%d, right=%d, rightInner=%d)",
+					left, right, rightInner, tc.wantLeft, tc.wantRight, tc.wantRightInner)
+			}
+			if tc.width >= minTwoPaneWidth {
+				if app.detailViewport.Width != tc.wantRightInner {
+					t.Errorf("detailViewport.Width = %d, want %d", app.detailViewport.Width, tc.wantRightInner)
+				}
+			} else {
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+				if app.focus != focusTree {
+					t.Errorf("expected Tab ignored at width %d, got focus=%v", tc.width, app.focus)
+				}
+			}
+		})
+	}
+}
+
+func TestAppModel_WideFixedPaneFocusRoundTrips(t *testing.T) {
+	longBody := strings.Repeat("x", 220)
+	diffText := "@@ -1,2 +1,2 @@\n+short\n+" + longBody + "\n"
+	blameDate := time.Date(2025, 8, 1, 0, 0, 0, 0, time.UTC)
+	blameSrc := []model.SourceBlameLine{
+		{LineNo: 1, Text: "short", Blame: model.BlameLine{Hash: "1234567", FullHash: "1234567890123456789012345678901234567890", AuthorName: "Alice", Date: blameDate}},
+		{LineNo: 2, Text: longBody, Blame: model.BlameLine{Hash: "1234567", FullHash: "1234567890123456789012345678901234567890", AuthorName: "Alice", Date: blameDate}},
+	}
+
+	wantDims := map[int]struct{ left, right, rightInner int }{
+		160: {left: 51, right: 104, rightInner: 100},
+		211: {left: 67, right: 139, rightInner: 135},
+		250: {left: 68, right: 177, rightInner: 173},
+	}
+
+	for _, width := range []int{160, 211, 250} {
+		for _, noColor := range []bool{false, true} {
+			t.Run(fmt.Sprintf("w%d_noColor_%v", width, noColor), func(t *testing.T) {
+				if !noColor {
+					setTrueColorProfile(t)
+				}
+				app := NewAppModel(createTestTreeReport(), Options{
+					NoColor: noColor,
+					DiffLoader: func(path string) (model.FilePatch, error) {
+						return model.FilePatch{Path: path, Diff: diffText}, nil
+					},
+					BlameLoader: func(path string) (model.FileBlame, error) {
+						return model.FileBlame{Path: path, SourceLines: blameSrc}, nil
+					},
+				})
+				_, _ = app.Update(tea.WindowSizeMsg{Width: width, Height: 30})
+				if app.focus != focusTree {
+					t.Fatalf("expected initial focusTree before moveToFilePath")
+				}
+				dCmd := moveToFilePath(t, app, "pkg/tree.go")
+				deliverLogTestCmd(app, dCmd)
+
+				want := wantDims[width]
+				topBorderLine := func() string {
+					return strings.Split(app.renderMainPanes(), "\n")[0]
+				}
+				baselineBorderWidth := lipgloss.Width(topBorderLine())
+
+				assertPaneLayoutAndBorder := func(step string, wantFocus paneFocus, wantFooter string) {
+					t.Helper()
+					if app.focus != wantFocus {
+						t.Fatalf("%s: focus = %v, want %v", step, app.focus, wantFocus)
+					}
+					_, left, right, rightInner := app.paneDimensions()
+					if left != want.left || right != want.right || rightInner != want.rightInner {
+						t.Errorf("%s: paneDimensions() = (%d, %d, %d), want (%d, %d, %d)",
+							step, left, right, rightInner, want.left, want.right, want.rightInner)
+					}
+					if app.detailViewport.Width != want.rightInner {
+						t.Errorf("%s: detailViewport.Width = %d, want %d", step, app.detailViewport.Width, want.rightInner)
+					}
+					border := topBorderLine()
+					if gotW := lipgloss.Width(border); gotW != baselineBorderWidth {
+						t.Errorf("%s: top border width = %d, want %d", step, gotW, baselineBorderWidth)
+					}
+
+					footer := app.renderFooter()
+					if !strings.Contains(footer, wantFooter) {
+						t.Errorf("%s: footer missing %q: %q", step, wantFooter, footer)
+					}
+					if wantFocus == focusTree && strings.Contains(footer, "Focus:") {
+						t.Errorf("%s: tree footer unexpectedly contains 'Focus:': %q", step, footer)
+					}
+
+					if noColor {
+						if view := app.View(); strings.Contains(view, "\x1b[") {
+							t.Errorf("%s: found ANSI escape sequence in NoColor view", step)
+						}
+					} else {
+						idxFocused := strings.Index(border, "38;5;39")
+						idxUnfocused := strings.Index(border, "38;5;240")
+						if idxFocused < 0 || idxUnfocused < 0 {
+							t.Fatalf("%s: missing border color ANSI codes in %q", step, border)
+						}
+						if wantFocus == focusTree && idxFocused >= idxUnfocused {
+							t.Errorf("%s: expected left pane focused border (38;5;39) before right (38;5;240)", step)
+						}
+						if wantFocus == focusDetail && idxUnfocused >= idxFocused {
+							t.Errorf("%s: expected left pane unfocused border (38;5;240) before right focused (38;5;39)", step)
+						}
+					}
+				}
+
+				assertActiveLineHighlight := func(step string, lineIdx int, wantActive bool) {
+					t.Helper()
+					rows := strings.Split(app.detailViewport.View(), "\n")
+					start := app.detailLineRowStart[lineIdx] - app.detailViewport.YOffset
+					end := app.detailLineRowEnd[lineIdx] - app.detailViewport.YOffset
+					if start < 0 || end > len(rows) || start >= end {
+						t.Fatalf("%s: invalid visible row range [%d,%d) for len=%d", step, start, end, len(rows))
+					}
+					for r := start; r < end; r++ {
+						row := rows[r]
+						if noColor {
+							wantPrefix := " "
+							if wantActive && r == start {
+								wantPrefix = ">"
+							}
+							if !strings.HasPrefix(row, wantPrefix) {
+								t.Errorf("%s: row %d = %q, want prefix %q", step, r, row, wantPrefix)
+							}
+						} else {
+							hasBG := strings.Contains(row, "48;5;237")
+							hasBold := ansiBoldPattern.MatchString(row)
+							if wantActive && (!hasBG || !hasBold) {
+								t.Errorf("%s: active row %d missing highlight (bg=%v bold=%v): %q", step, r, hasBG, hasBold, row)
+							}
+							if !wantActive && (hasBG || hasBold) {
+								t.Errorf("%s: inactive row %d unexpectedly highlighted (bg=%v bold=%v): %q", step, r, hasBG, hasBold, row)
+							}
+						}
+					}
+				}
+
+				// Enter focusDetail and move cursor onto the wrapped long diff line (index 2).
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+				if app.detailCursor != 2 {
+					t.Fatalf("expected detailCursor=2 on long diff line, got %d", app.detailCursor)
+				}
+				diffWrappedCount := app.detailLineRowEnd[2] - app.detailLineRowStart[2]
+				if diffWrappedCount < 2 {
+					t.Fatalf("expected long diff line to wrap across >=2 rows at width %d, got %d", width, diffWrappedCount)
+				}
+				diffTotalRows := app.detailViewport.TotalLineCount()
+
+				assertDiffState := func(step string, wantFocus paneFocus, wantFooter string) {
+					t.Helper()
+					assertPaneLayoutAndBorder(step, wantFocus, wantFooter)
+					if app.lastDiffWidth != want.rightInner {
+						t.Errorf("%s: lastDiffWidth = %d, want %d", step, app.lastDiffWidth, want.rightInner)
+					}
+					if got := app.detailLineRowEnd[2] - app.detailLineRowStart[2]; got != diffWrappedCount {
+						t.Errorf("%s: long diff line wrapped rows = %d, want %d", step, got, diffWrappedCount)
+					}
+					if got := app.detailViewport.TotalLineCount(); got != diffTotalRows {
+						t.Errorf("%s: viewport total line count = %d, want %d", step, got, diffTotalRows)
+					}
+					assertActiveLineHighlight(step, 2, wantFocus == focusDetail)
+				}
+
+				diffSteps := []struct {
+					name       string
+					key        tea.KeyMsg
+					wantFocus  paneFocus
+					wantFooter string
+				}{
+					{"diff_tab_to_tree", tea.KeyMsg{Type: tea.KeyTab}, focusTree, "Sort:"},
+					{"diff_shifttab_to_detail", tea.KeyMsg{Type: tea.KeyShiftTab}, focusDetail, "Focus: Diff"},
+					{"diff_shifttab_to_tree", tea.KeyMsg{Type: tea.KeyShiftTab}, focusTree, "Sort:"},
+					{"diff_tab_to_detail", tea.KeyMsg{Type: tea.KeyTab}, focusDetail, "Focus: Diff"},
+					{"diff_esc_to_tree", tea.KeyMsg{Type: tea.KeyEsc}, focusTree, "Sort:"},
+				}
+
+				assertDiffState("diff_initial_detail", focusDetail, "Focus: Diff")
+				for _, s := range diffSteps {
+					_, _ = app.Update(s.key)
+					assertDiffState(s.name, s.wantFocus, s.wantFooter)
+				}
+
+				// Switch to Blame mode, focus Detail, and move cursor onto long blame line (index 1).
+				_, bCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+				deliverLogTestCmd(app, bCmd)
+				if !app.showBlame {
+					t.Fatalf("expected showBlame=true after 'b'")
+				}
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+				if app.detailCursor != 1 {
+					t.Fatalf("expected detailCursor=1 on long blame line, got %d", app.detailCursor)
+				}
+				blameWrappedCount := app.detailLineRowEnd[1] - app.detailLineRowStart[1]
+				if blameWrappedCount < 2 {
+					t.Fatalf("expected long blame line to wrap across >=2 rows at width %d, got %d", width, blameWrappedCount)
+				}
+				blameTotalRows := app.detailViewport.TotalLineCount()
+
+				assertBlameState := func(step string, wantFocus paneFocus, wantFooter string) {
+					t.Helper()
+					assertPaneLayoutAndBorder(step, wantFocus, wantFooter)
+					if got := app.detailLineRowEnd[1] - app.detailLineRowStart[1]; got != blameWrappedCount {
+						t.Errorf("%s: long blame line wrapped rows = %d, want %d", step, got, blameWrappedCount)
+					}
+					if got := app.detailViewport.TotalLineCount(); got != blameTotalRows {
+						t.Errorf("%s: blame viewport total line count = %d, want %d", step, got, blameTotalRows)
+					}
+					assertActiveLineHighlight(step, 1, wantFocus == focusDetail)
+				}
+
+				blameSteps := []struct {
+					name       string
+					key        tea.KeyMsg
+					wantFocus  paneFocus
+					wantFooter string
+				}{
+					{"blame_shifttab_to_tree", tea.KeyMsg{Type: tea.KeyShiftTab}, focusTree, "Sort:"},
+					{"blame_tab_to_detail", tea.KeyMsg{Type: tea.KeyTab}, focusDetail, "Focus: Blame"},
+					{"blame_esc_to_tree", tea.KeyMsg{Type: tea.KeyEsc}, focusTree, "Sort:"},
+				}
+
+				assertBlameState("blame_initial_detail", focusDetail, "Focus: Blame")
+				for _, s := range blameSteps {
+					_, _ = app.Update(s.key)
+					assertBlameState(s.name, s.wantFocus, s.wantFooter)
+				}
+			})
+		}
+	}
+}
+
+func TestAppModel_WideWindowResizeTransitions(t *testing.T) {
+	longDiff := "@@ -1,1 +1,1 @@\n+" + strings.Repeat("x", 220) + "\n"
+	newLoadedApp := func(t *testing.T, initialWidth int, startDetail bool) *AppModel {
+		t.Helper()
+		app := NewAppModel(createTestTreeReport(), Options{
+			NoColor: true,
+			DiffLoader: func(path string) (model.FilePatch, error) {
+				return model.FilePatch{Path: path, Diff: longDiff}, nil
+			},
+		})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: initialWidth, Height: 30})
+		if app.focus != focusTree {
+			t.Fatalf("expected focusTree before moveToFilePath")
+		}
+		deliverLogTestCmd(app, moveToFilePath(t, app, "pkg/tree.go"))
+		if startDetail {
+			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+			if app.focus != focusDetail {
+				t.Fatalf("failed to enter focusDetail")
+			}
+		}
+		return app
+	}
+
+	type resizeStep struct {
+		width          int
+		wantFocus      paneFocus
+		wantLeft       int
+		wantRight      int
+		wantRightInner int
+		wantWrapped    int // checked when > 0
+	}
+
+	tests := []struct {
+		name         string
+		initialWidth int
+		startDetail  bool
+		steps        []resizeStep
+	}{
+		{
+			name:         "from_focusTree_211_159_79_160_250",
+			initialWidth: 211,
+			startDetail:  false,
+			steps: []resizeStep{
+				{width: 211, wantFocus: focusTree, wantLeft: 67, wantRight: 139, wantRightInner: 135, wantWrapped: 2},
+				{width: 159, wantFocus: focusTree, wantLeft: 95, wantRight: 59, wantRightInner: 55, wantWrapped: 5},
+				{width: 79, wantFocus: focusTree, wantLeft: 75, wantRight: 0, wantRightInner: 0},
+				{width: 160, wantFocus: focusTree, wantLeft: 51, wantRight: 104, wantRightInner: 100, wantWrapped: 3},
+				{width: 250, wantFocus: focusTree, wantLeft: 68, wantRight: 177, wantRightInner: 173, wantWrapped: 2},
+			},
+		},
+		{
+			name:         "from_focusDetail_211_159_79_160_250",
+			initialWidth: 211,
+			startDetail:  true,
+			steps: []resizeStep{
+				{width: 211, wantFocus: focusDetail, wantLeft: 67, wantRight: 139, wantRightInner: 135, wantWrapped: 2},
+				{width: 159, wantFocus: focusDetail, wantLeft: 47, wantRight: 107, wantRightInner: 103, wantWrapped: 3},
+				{width: 79, wantFocus: focusTree, wantLeft: 75, wantRight: 0, wantRightInner: 0},
+				{width: 160, wantFocus: focusTree, wantLeft: 51, wantRight: 104, wantRightInner: 100, wantWrapped: 3},
+				{width: 250, wantFocus: focusTree, wantLeft: 68, wantRight: 177, wantRightInner: 173, wantWrapped: 2},
+			},
+		},
+		{
+			name:         "boundary_159_to_160_from_focusTree",
+			initialWidth: 159,
+			startDetail:  false,
+			steps: []resizeStep{
+				{width: 159, wantFocus: focusTree, wantLeft: 95, wantRight: 59, wantRightInner: 55, wantWrapped: 5},
+				{width: 160, wantFocus: focusTree, wantLeft: 51, wantRight: 104, wantRightInner: 100, wantWrapped: 3},
+			},
+		},
+		{
+			name:         "boundary_159_to_160_from_focusDetail",
+			initialWidth: 159,
+			startDetail:  true,
+			steps: []resizeStep{
+				{width: 159, wantFocus: focusDetail, wantLeft: 47, wantRight: 107, wantRightInner: 103, wantWrapped: 3},
+				{width: 160, wantFocus: focusDetail, wantLeft: 51, wantRight: 104, wantRightInner: 100, wantWrapped: 3},
+			},
+		},
+		{
+			name:         "boundary_160_to_159_from_focusDetail",
+			initialWidth: 160,
+			startDetail:  true,
+			steps: []resizeStep{
+				{width: 160, wantFocus: focusDetail, wantLeft: 51, wantRight: 104, wantRightInner: 100, wantWrapped: 3},
+				{width: 159, wantFocus: focusDetail, wantLeft: 47, wantRight: 107, wantRightInner: 103, wantWrapped: 3},
+			},
+		},
+		{
+			name:         "boundary_160_to_159_from_focusTree",
+			initialWidth: 160,
+			startDetail:  false,
+			steps: []resizeStep{
+				{width: 160, wantFocus: focusTree, wantLeft: 51, wantRight: 104, wantRightInner: 100, wantWrapped: 3},
+				{width: 159, wantFocus: focusTree, wantLeft: 95, wantRight: 59, wantRightInner: 55, wantWrapped: 5},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newLoadedApp(t, tc.initialWidth, tc.startDetail)
+			for i, step := range tc.steps {
+				_, _ = app.Update(tea.WindowSizeMsg{Width: step.width, Height: 30})
+				if app.focus != step.wantFocus {
+					t.Errorf("step %d (w=%d): focus = %v, want %v", i, step.width, app.focus, step.wantFocus)
+				}
+				_, left, right, rightInner := app.paneDimensions()
+				if left != step.wantLeft || right != step.wantRight || rightInner != step.wantRightInner {
+					t.Errorf("step %d (w=%d): paneDimensions() = (%d, %d, %d), want (%d, %d, %d)",
+						i, step.width, left, right, rightInner, step.wantLeft, step.wantRight, step.wantRightInner)
+				}
+				if step.width >= minTwoPaneWidth && app.detailViewport.Width != step.wantRightInner {
+					t.Errorf("step %d (w=%d): detailViewport.Width = %d, want %d",
+						i, step.width, app.detailViewport.Width, step.wantRightInner)
+				}
+				if step.wantWrapped > 0 {
+					gotWrapped := app.detailLineRowEnd[1] - app.detailLineRowStart[1]
+					if gotWrapped != step.wantWrapped {
+						t.Errorf("step %d (w=%d): wrapped rows for long line = %d, want %d",
+							i, step.width, gotWrapped, step.wantWrapped)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAppModel_HelpOverlayWideFixedTabText(t *testing.T) {
+	for _, noColor := range []bool{true, false} {
+		t.Run(fmt.Sprintf("noColor_%v", noColor), func(t *testing.T) {
+			if !noColor {
+				setTrueColorProfile(t)
+			}
+			app := NewAppModel(createTestTreeReport(), Options{NoColor: noColor})
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 45})
+			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+			view := app.View()
+
+			const wantTabLine = "  Tab           Switch focus between Tree and Diff/Blame/Log (fixed >=160 cols)"
+			if !strings.Contains(view, wantTabLine) {
+				t.Errorf("help overlay missing %q:\n%s", wantTabLine, view)
+			}
+			if strings.Contains(view, "(60:40)") || strings.Contains(view, "(30:70)") {
+				t.Errorf("help overlay still contains legacy ratio text:\n%s", view)
+			}
+		})
+	}
+}
