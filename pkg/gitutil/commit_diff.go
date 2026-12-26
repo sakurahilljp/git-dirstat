@@ -218,6 +218,12 @@ func (p *CommitDiffProvider) LoadCommitFiles(hash string) (model.CommitFilesRepo
 // LoadCommitFilePatch computes the unified diff for a single repository-relative file
 // within the given commit (diffed against its 1st parent, or an empty tree for root commits).
 func (p *CommitDiffProvider) LoadCommitFilePatch(hash, filePath string) (model.FilePatch, error) {
+	return p.LoadCommitFilePatchWithOptions(hash, filePath, false)
+}
+
+// LoadCommitFilePatchWithOptions computes the unified diff for a single repository-relative file
+// within the given commit with optional ASCII whitespace ignoring (comparable to `git diff -w`).
+func (p *CommitDiffProvider) LoadCommitFilePatchWithOptions(hash, filePath string, ignoreWhitespace bool) (model.FilePatch, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -234,7 +240,9 @@ func (p *CommitDiffProvider) LoadCommitFilePatch(hash, filePath string) (model.F
 		}, nil
 	}
 
-	return diffTreesForFile(parentTree, commitTree, normPath, p.opts.DiffOpts)
+	opts := p.opts.DiffOpts
+	opts.IgnoreWhitespace = ignoreWhitespace
+	return diffTreesForFile(parentTree, commitTree, normPath, opts)
 }
 
 func commitChangeToFileDiffs(change *object.Change, parentTree, commitTree *object.Tree) ([]model.FileDiff, error) {

@@ -143,22 +143,24 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 	fileChanges := collectTreeFileChanges(report.Root)
 
 	return tui.Run(report, tui.Options{
-		ShowPercent:   cfg.ShowPercent,
-		ShowGraph:     cfg.ShowGraph,
-		NoColor:       cfg.NoColor,
-		SortField:     cfg.Sort,
-		Reverse:       cfg.Reverse,
-		DiffLoader:    diffProvider.Load,
-		BlameLoader:   blameProvider.Load,
-		CommitLoader:  blameProvider.LoadCommit,
-		LogLoader:     logProvider.Load,
-		LogRangeLabel: logProvider.RangeLabel(),
-		RangeLabel:    gitutil.FormatComparisonRange(repoCtx.Repo, cfg.CommitOpts, resolved),
+		ShowPercent:           cfg.ShowPercent,
+		ShowGraph:             cfg.ShowGraph,
+		NoColor:               cfg.NoColor,
+		SortField:             cfg.Sort,
+		Reverse:               cfg.Reverse,
+		DiffLoader:            diffProvider.Load,
+		DiffLoaderWithOptions: diffProvider.LoadWithOptions,
+		BlameLoader:           blameProvider.Load,
+		CommitLoader:          blameProvider.LoadCommit,
+		LogLoader:             logProvider.Load,
+		LogRangeLabel:         logProvider.RangeLabel(),
+		RangeLabel:            gitutil.FormatComparisonRange(repoCtx.Repo, cfg.CommitOpts, resolved),
 		RiskLoader: func() (model.RiskReport, error) {
 			return riskProvider.Load(fileChanges)
 		},
-		CommitFilesLoader: commitDiffProvider.LoadCommitFiles,
-		CommitPatchLoader: commitDiffProvider.LoadCommitFilePatch,
+		CommitFilesLoader:            commitDiffProvider.LoadCommitFiles,
+		CommitPatchLoader:            commitDiffProvider.LoadCommitFilePatch,
+		CommitPatchLoaderWithOptions: commitDiffProvider.LoadCommitFilePatchWithOptions,
 	})
 }
 

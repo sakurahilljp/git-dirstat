@@ -215,3 +215,10 @@ sequenceDiagram
 
 - **`1 Overview` タブ（即時計算）**: 比較範囲・Target・総行数、変更種別内訳（`A`/`M`/`D`/`Binary`）、領域バランス（`Code` / `Tests` / `Config/Infra` / `Docs` / `Other/Bin` のインラインバー）、`Top Directories`（最大 5 件）、および履歴ロード済み時のリスク 1 行サマリーを表示します。
 - **`2 Authors` タブ（キャッシュ共有）**: `RiskProvider` の 1 パス走査（`RiskReport.Authors`）を `c` キーの Risk モードと共有（`riskMode` は `Off` のまま変更せず、起動時コストゼロ）。`↑`/`↓` でスクロールし、`Enter` で選択 Author に該当するファイルだけへツリーを絞り込めます（`/` パスフィルタと AND 併用可、`c` またはツリー側の `Esc` で解除）。
+
+---
+
+## 13. 空白無視 Diff トグル（`w`）＆ しきい値フィルタ（`t`）
+
+- **空白無視トグル（`w` キー）**: `FileDiffProvider.LoadWithOptions` / `CommitDiffProvider.LoadCommitFilePatchWithOptions` により、ASCII 空白（`' '`, `'\t'`, `'\r'`, `'\n'`, `'\v'`, `'\f'`、全角空白は保持）を比較時のみ正規化し、元のインデントと正確な `@@` 行番号を復元した `git diff -w` 相当の差分を右ペインに表示します。通常 Diff と別キャッシュで保持され、`Details / Diff [ignore-ws]`（ドリルダウンでは `Commit / Diff [ignore-ws]`）ヘッダ・`[w] IgnoreWS:on` フッタで状態を示します。Blame 行同期・検索・ドリルダウン引き継ぎ／復帰に対応。
+- **しきい値フィルタ（`t` キー）**: メイン左ペインで `Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L` → `Off` の 5 段階を循環し、微小変更や 0 行バイナリファイルを非表示にします。`/` パスフィルタ・`S` Author フィルタと AND 合成し、展開状態・カーソル位置を維持しつつ非表示件数（`[>=1%: N hidden]` / `Min: >=1% (N hidden)`）を明示します。Tree フォーカス時の `Esc` は `/` → Author → `t` の 3 段階で解除されます。

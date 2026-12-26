@@ -29,9 +29,10 @@ const (
 
 // FileDiffOptions configures on-demand single-file unified diff generation.
 type FileDiffOptions struct {
-	ContextLines int
-	MaxFileBytes int64
-	MaxDiffLines int
+	ContextLines     int
+	MaxFileBytes     int64
+	MaxDiffLines     int
+	IgnoreWhitespace bool
 }
 
 // FileDiffProvider computes unified diffs for individual files on demand using go-git.
@@ -112,6 +113,12 @@ func NewFileDiffProvider(resolved *ResolvedCommits, repoRoot string, opts FileDi
 
 // Load computes the plain unified diff for a single repository-relative file path.
 func (p *FileDiffProvider) Load(filePath string) (model.FilePatch, error) {
+	return p.LoadWithOptions(filePath, false)
+}
+
+// LoadWithOptions computes the plain unified diff for a single repository-relative file path
+// with optional ASCII whitespace ignoring (comparable to `git diff -w`).
+func (p *FileDiffProvider) LoadWithOptions(filePath string, ignoreWhitespace bool) (model.FilePatch, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -123,14 +130,13 @@ func (p *FileDiffProvider) Load(filePath string) (model.FilePatch, error) {
 		}, nil
 	}
 
-	if p.isWorkingTree {
-		return p.loadWorkingTree(normPath)
-	}
-	return p.loadCommits(normPath)
-}
+	opts := p.opts
+	opts.IgnoreWhitespace = ignoreWhitespace
 
-func (p *FileDiffProvider) loadCommits(normPath string) (model.FilePatch, error) {
-	return diffTreesForFile(p.fromTree, p.toTree, normPath, p.opts)
+	if p.isWorkingTree {
+		return p.loadWorkingTreeWithOpts(normPath, opts)
+	}
+	return diffTreesForFile(p.fromTree, p.toTree, normPath, opts)
 }
 
 func diffTreesForFile(fromTree, toTree *object.Tree, normPath string, opts FileDiffOptions) (model.FilePatch, error) {
@@ -214,10 +220,10 @@ func diffTreesForFile(fromTree, toTree *object.Tree, normPath string, opts FileD
 		}, nil
 	}
 
-	return buildUnifiedFilePatch(normPath, fromMeta, fromContent, toMeta, toContent, opts.ContextLines, opts.MaxDiffLines)
+	return buildUnifiedFilePatch(normPath, fromMeta, fromContent, toMeta, toContent, opts.ContextLines, opts.MaxDiffLines, opts.IgnoreWhitespace)
 }
 
-func (p *FileDiffProvider) loadWorkingTree(normPath string) (model.FilePatch, error) {
+func (p *FileDiffProvider) loadWorkingTreeWithOpts(normPath string, opts FileDiffOptions) (model.FilePatch, error) {
 	fullDiskPath, err := p.resolveSafeDiskPath(normPath)
 	if err != nil {
 		return model.FilePatch{}, err
@@ -286,11 +292,11 @@ func (p *FileDiffProvider) loadWorkingTree(normPath string) (model.FilePatch, er
 		}, nil
 	}
 
-	if (headExists && headFile.Size > p.opts.MaxFileBytes) || (diskExists && fileInfo.Size() > p.opts.MaxFileBytes) {
+	if (headExists && headFile.Size > opts.MaxFileBytes) || (diskExists && fileInfo.Size() > opts.MaxFileBytes) {
 		return model.FilePatch{
 			Path:      normPath,
 			Truncated: true,
-			Message:   fmt.Sprintf("File too large to display diff (limit: %s)", formatByteSize(p.opts.MaxFileBytes)),
+			Message:   fmt.Sprintf("File too large to display diff (limit: %s)", formatByteSize(opts.MaxFileBytes)),
 		}, nil
 	}
 
@@ -328,7 +334,7 @@ func (p *FileDiffProvider) loadWorkingTree(normPath string) (model.FilePatch, er
 		}, nil
 	}
 
-	return buildUnifiedFilePatch(normPath, fromMeta, fromContent, toMeta, toContent, p.opts.ContextLines, p.opts.MaxDiffLines)
+	return buildUnifiedFilePatch(normPath, fromMeta, fromContent, toMeta, toContent, opts.ContextLines, opts.MaxDiffLines, opts.IgnoreWhitespace)
 }
 
 func (p *FileDiffProvider) resolveSafeDiskPath(normPath string) (string, error) {
@@ -382,6 +388,50 @@ func lookupTreeFile(tree *object.Tree, normPath string) (*object.File, bool, err
 	return f, true, nil
 }
 
+func splitLinesKeepNewline(s string) []string {
+	if s == "" {
+		return nil
+	}
+	lines := strings.SplitAfter(s, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+// writeNormalizedLine writes line to b with ASCII whitespace bytes stripped
+// while preserving UTF-8 multi-byte characters including full-width spaces.
+func writeNormalizedLine(b *strings.Builder, line string) {
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f' {
+			continue
+		}
+		b.WriteByte(c)
+	}
+}
+
+func normalizeLineWhitespace(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	writeNormalizedLine(&b, line)
+	return b.String()
+}
+
+func buildNormalizedLines(lines []string) string {
+	total := 0
+	for _, line := range lines {
+		total += len(line) + 1
+	}
+	var b strings.Builder
+	b.Grow(total)
+	for _, line := range lines {
+		writeNormalizedLine(&b, line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 func buildUnifiedFilePatch(
 	normPath string,
 	fromMeta fdiff.File,
@@ -390,20 +440,84 @@ func buildUnifiedFilePatch(
 	toContent string,
 	contextLines int,
 	maxDiffLines int,
+	ignoreWhitespace bool,
 ) (model.FilePatch, error) {
-	dmpDiffs := diff.Do(fromContent, toContent)
-	chunks := make([]fdiff.Chunk, 0, len(dmpDiffs))
-	for _, d := range dmpDiffs {
-		var op fdiff.Operation
-		switch d.Type {
-		case diffmatchpatch.DiffInsert:
-			op = fdiff.Add
-		case diffmatchpatch.DiffDelete:
-			op = fdiff.Delete
-		default:
-			op = fdiff.Equal
+	var chunks []fdiff.Chunk
+	if ignoreWhitespace {
+		fromLines := splitLinesKeepNewline(fromContent)
+		toLines := splitLinesKeepNewline(toContent)
+		normFrom := buildNormalizedLines(fromLines)
+		normTo := buildNormalizedLines(toLines)
+		if normFrom == normTo {
+			return model.FilePatch{
+				Path:    normPath,
+				Message: "No non-whitespace changes",
+			}, nil
 		}
-		chunks = append(chunks, patchChunk{content: d.Text, op: op})
+
+		dmpDiffs := diff.Do(normFrom, normTo)
+		chunks = make([]fdiff.Chunk, 0, len(dmpDiffs))
+		fromIdx, toIdx := 0, 0
+		for di, d := range dmpDiffs {
+			n := strings.Count(d.Text, "\n")
+			if n <= 0 {
+				continue
+			}
+			switch d.Type {
+			case diffmatchpatch.DiffEqual:
+				if rem := len(fromLines) - fromIdx; n > rem {
+					n = rem
+				}
+				if rem := len(toLines) - toIdx; n > rem {
+					n = rem
+				}
+				if n <= 0 {
+					continue
+				}
+				text := strings.Join(toLines[toIdx:toIdx+n], "")
+				fromIdx += n
+				toIdx += n
+				if di < len(dmpDiffs)-1 && !strings.HasSuffix(text, "\n") {
+					text += "\n"
+				}
+				chunks = append(chunks, patchChunk{content: text, op: fdiff.Equal})
+			case diffmatchpatch.DiffDelete:
+				if rem := len(fromLines) - fromIdx; n > rem {
+					n = rem
+				}
+				if n <= 0 {
+					continue
+				}
+				text := strings.Join(fromLines[fromIdx:fromIdx+n], "")
+				fromIdx += n
+				chunks = append(chunks, patchChunk{content: text, op: fdiff.Delete})
+			case diffmatchpatch.DiffInsert:
+				if rem := len(toLines) - toIdx; n > rem {
+					n = rem
+				}
+				if n <= 0 {
+					continue
+				}
+				text := strings.Join(toLines[toIdx:toIdx+n], "")
+				toIdx += n
+				chunks = append(chunks, patchChunk{content: text, op: fdiff.Add})
+			}
+		}
+	} else {
+		dmpDiffs := diff.Do(fromContent, toContent)
+		chunks = make([]fdiff.Chunk, 0, len(dmpDiffs))
+		for _, d := range dmpDiffs {
+			var op fdiff.Operation
+			switch d.Type {
+			case diffmatchpatch.DiffInsert:
+				op = fdiff.Add
+			case diffmatchpatch.DiffDelete:
+				op = fdiff.Delete
+			default:
+				op = fdiff.Equal
+			}
+			chunks = append(chunks, patchChunk{content: d.Text, op: op})
+		}
 	}
 
 	patch := singleFilePatch{
@@ -422,9 +536,13 @@ func buildUnifiedFilePatch(
 
 	text := strings.TrimSuffix(buf.String(), "\n")
 	if text == "" {
+		msg := "No textual changes"
+		if ignoreWhitespace {
+			msg = "No non-whitespace changes"
+		}
 		return model.FilePatch{
 			Path:    normPath,
-			Message: "No textual changes",
+			Message: msg,
 		}, nil
 	}
 

@@ -14,8 +14,9 @@ import (
 )
 
 type commitPatchKey struct {
-	hash string
-	path string
+	hash             string
+	path             string
+	ignoreWhitespace bool
 }
 
 type commitDrillCacheEntry struct {
@@ -40,37 +41,40 @@ type commitPatchLoadedMsg struct {
 // commitDrillState isolates all navigation, filter, diff, and search state for the
 // single-commit drill-down view so exiting restores the main TUI view losslessly.
 type commitDrillState struct {
-	hash               string
-	loading            bool
-	loadErr            error
-	report             *model.CommitFilesReport
-	focus              paneFocus
-	cursor             int
-	scrollOffset       int
-	visibleNodes       []flatNode
-	sortIndex          int
-	sortField          string
-	filterInput        textinput.Model
-	isFiltering        bool
-	filterQuery        string
-	detailViewport     viewport.Model
-	detailCursor       int
-	detailLines        []detailLogicalLine
-	detailLineRowStart []int
-	detailLineRowEnd   []int
-	activeDiffPath     string
-	activeIsDir        bool
-	lastDiffWidth      int
-	patchLoadSeq       int
-	patchLoading       bool
-	patchLoadingPath   string
-	searchInput        textinput.Model
-	isSearching        bool
-	searchQuery        string
-	searchMatches      []int
-	searchPrevQuery    string
-	searchPrevCursor   int
-	searchAnchorCursor int
+	hash                 string
+	loading              bool
+	loadErr              error
+	report               *model.CommitFilesReport
+	focus                paneFocus
+	cursor               int
+	scrollOffset         int
+	visibleNodes         []flatNode
+	sortIndex            int
+	sortField            string
+	filterInput          textinput.Model
+	isFiltering          bool
+	filterQuery          string
+	detailViewport       viewport.Model
+	detailCursor         int
+	detailLines          []detailLogicalLine
+	detailLineRowStart   []int
+	detailLineRowEnd     []int
+	activeDiffPath       string
+	activeIsDir          bool
+	lastDiffWidth        int
+	patchLoadSeq         int
+	patchLoading         bool
+	patchLoadingPath     string
+	patchLoadingIgnoreWS bool
+	ignoreWhitespace     bool
+	searchInput          textinput.Model
+	isSearching          bool
+	searchQuery          string
+	searchMatches        []int
+	searchPrevQuery      string
+	searchPrevCursor     int
+	searchAnchorCursor   int
+	searchPendingJump    bool
 }
 
 func cloneCommitFilesReport(src model.CommitFilesReport) model.CommitFilesReport {
@@ -141,13 +145,14 @@ func (m *AppModel) enterCommitDrilldown(hash string) tea.Cmd {
 	}
 
 	d := &commitDrillState{
-		hash:           hash,
-		focus:          focusTree,
-		sortIndex:      0,
-		sortField:      defaultSortFields[0],
-		filterInput:    m.newTextInput("filter commit files..."),
-		searchInput:    m.newTextInput("search..."),
-		detailViewport: viewport.New(30, 18),
+		hash:             hash,
+		focus:            focusTree,
+		sortIndex:        0,
+		sortField:        defaultSortFields[0],
+		ignoreWhitespace: m.ignoreWhitespace && m.opts.CommitPatchLoaderWithOptions != nil,
+		filterInput:      m.newTextInput("filter commit files..."),
+		searchInput:      m.newTextInput("search..."),
+		detailViewport:   viewport.New(30, 18),
 	}
 	m.drill = d
 	m.syncDrillLayout()
@@ -213,6 +218,67 @@ func (m *AppModel) handleCommitFilesLoaded(msg commitFilesLoadedMsg) tea.Cmd {
 	return m.onDrillSelectionChanged()
 }
 
+func (m *AppModel) canToggleDrillIgnoreWhitespace() bool {
+	return m.opts.CommitPatchLoaderWithOptions != nil
+}
+
+func (m *AppModel) effectiveDrillIgnoreWhitespace() bool {
+	return m.drill != nil && m.drill.ignoreWhitespace && m.canToggleDrillIgnoreWhitespace()
+}
+
+func (m *AppModel) toggleDrillIgnoreWhitespace() tea.Cmd {
+	d := m.drill
+	if d == nil || !m.canToggleDrillIgnoreWhitespace() {
+		return nil
+	}
+	curr := d.currentNode()
+	if curr == nil || curr.IsDir {
+		return nil
+	}
+	d.ignoreWhitespace = !d.ignoreWhitespace
+	d.detailCursor = 0
+	d.detailViewport.SetYOffset(0)
+
+	ignoreWS := m.effectiveDrillIgnoreWhitespace()
+	key := commitPatchKey{hash: d.hash, path: curr.Path, ignoreWhitespace: ignoreWS}
+	if entry, ok := m.commitPatchCache[key]; ok {
+		d.patchLoadSeq++
+		d.patchLoading = false
+		d.patchLoadingPath = ""
+		d.patchLoadingIgnoreWS = false
+		d.searchPendingJump = false
+		m.renderDrillDiffContent(curr.Path, entry, true)
+		if d.searchQuery != "" && len(d.searchMatches) > 0 {
+			d.setDetailCursor(d.searchMatches[0])
+			m.refreshDrillDetailViewport(false)
+		}
+		d.ensureDetailCursorVisible()
+		return nil
+	}
+
+	d.patchLoadSeq++
+	seq := d.patchLoadSeq
+	d.patchLoading = true
+	d.patchLoadingPath = curr.Path
+	d.patchLoadingIgnoreWS = ignoreWS
+	d.detailLines = nil
+	d.detailLineRowStart = nil
+	d.detailLineRowEnd = nil
+	d.searchMatches = nil
+	d.searchPendingJump = d.searchQuery != ""
+	d.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
+	loader := m.opts.CommitPatchLoaderWithOptions
+	return func() tea.Msg {
+		patch, err := loader(key.hash, key.path, key.ignoreWhitespace)
+		return commitPatchLoadedMsg{
+			seq:   seq,
+			key:   key,
+			patch: patch,
+			err:   err,
+		}
+	}
+}
+
 func (m *AppModel) handleCommitPatchLoaded(msg commitPatchLoadedMsg) tea.Cmd {
 	m.commitPatchCache[msg.key] = diffCacheEntry{
 		patch: msg.patch,
@@ -223,13 +289,21 @@ func (m *AppModel) handleCommitPatchLoaded(msg commitPatchLoadedMsg) tea.Cmd {
 		return nil
 	}
 	curr := d.currentNode()
-	if curr == nil || curr.IsDir || curr.Path != msg.key.path {
+	if curr == nil || curr.IsDir || curr.Path != msg.key.path || msg.key.ignoreWhitespace != m.effectiveDrillIgnoreWhitespace() {
 		return nil
 	}
 	d.patchLoading = false
 	d.patchLoadingPath = ""
+	d.patchLoadingIgnoreWS = false
 	d.activeDiffPath = msg.key.path
 	m.renderDrillDiffContent(msg.key.path, m.commitPatchCache[msg.key], true)
+	if d.searchPendingJump && !d.isSearching {
+		d.searchPendingJump = false
+		if d.searchQuery != "" && len(d.searchMatches) > 0 {
+			d.setDetailCursor(d.searchMatches[0])
+			m.refreshDrillDetailViewport(false)
+		}
+	}
 	d.ensureDetailCursorVisible()
 	return nil
 }
@@ -443,6 +517,7 @@ func (d *commitDrillState) clearSearch() {
 	d.searchPrevQuery = ""
 	d.searchPrevCursor = 0
 	d.searchAnchorCursor = 0
+	d.searchPendingJump = false
 }
 
 func (d *commitDrillState) clampDetailCursor() {
@@ -540,6 +615,7 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 		d.patchLoadSeq++
 		d.patchLoading = false
 		d.patchLoadingPath = ""
+		d.patchLoadingIgnoreWS = false
 		if curr != nil {
 			d.activeDiffPath = curr.Path
 			d.activeIsDir = true
@@ -565,19 +641,21 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 	d.activeDiffPath = curr.Path
 	d.activeIsDir = false
 
-	key := commitPatchKey{hash: d.hash, path: curr.Path}
+	ignoreWS := m.effectiveDrillIgnoreWhitespace()
+	key := commitPatchKey{hash: d.hash, path: curr.Path, ignoreWhitespace: ignoreWS}
 	if entry, ok := m.commitPatchCache[key]; ok {
 		d.patchLoadSeq++
 		d.patchLoading = false
 		d.patchLoadingPath = ""
+		d.patchLoadingIgnoreWS = false
 		m.renderDrillDiffContent(curr.Path, entry, pathChanged)
 		return nil
 	}
 
-	if d.patchLoading && d.patchLoadingPath == curr.Path {
+	if d.patchLoading && d.patchLoadingPath == curr.Path && d.patchLoadingIgnoreWS == ignoreWS {
 		return nil
 	}
-	if m.opts.CommitPatchLoader == nil {
+	if m.opts.CommitPatchLoader == nil && m.opts.CommitPatchLoaderWithOptions == nil {
 		d.detailLines = nil
 		d.detailLineRowStart = nil
 		d.detailLineRowEnd = nil
@@ -590,6 +668,7 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 	seq := d.patchLoadSeq
 	d.patchLoading = true
 	d.patchLoadingPath = curr.Path
+	d.patchLoadingIgnoreWS = ignoreWS
 	d.detailLines = nil
 	d.detailLineRowStart = nil
 	d.detailLineRowEnd = nil
@@ -597,8 +676,19 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 	d.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 	d.detailViewport.SetYOffset(0)
 	loader := m.opts.CommitPatchLoader
+	loaderWithOpts := m.opts.CommitPatchLoaderWithOptions
 	return func() tea.Msg {
-		patch, err := loader(key.hash, key.path)
+		var (
+			patch model.FilePatch
+			err   error
+		)
+		if ignoreWS && loaderWithOpts != nil {
+			patch, err = loaderWithOpts(key.hash, key.path, true)
+		} else if loader != nil {
+			patch, err = loader(key.hash, key.path)
+		} else {
+			patch, err = loaderWithOpts(key.hash, key.path, false)
+		}
 		return commitPatchLoadedMsg{
 			seq:   seq,
 			key:   key,
@@ -617,7 +707,8 @@ func (m *AppModel) refreshDrillDetailViewport(resetScroll bool) {
 	if curr == nil || curr.IsDir {
 		return
 	}
-	if d.patchLoading && d.patchLoadingPath == curr.Path {
+	ignoreWS := m.effectiveDrillIgnoreWhitespace()
+	if d.patchLoading && d.patchLoadingPath == curr.Path && d.patchLoadingIgnoreWS == ignoreWS {
 		d.detailLines = nil
 		d.detailLineRowStart = nil
 		d.detailLineRowEnd = nil
@@ -628,7 +719,7 @@ func (m *AppModel) refreshDrillDetailViewport(resetScroll bool) {
 		}
 		return
 	}
-	key := commitPatchKey{hash: d.hash, path: curr.Path}
+	key := commitPatchKey{hash: d.hash, path: curr.Path, ignoreWhitespace: ignoreWS}
 	if entry, ok := m.commitPatchCache[key]; ok {
 		m.renderDrillDiffContent(curr.Path, entry, resetScroll)
 	}
@@ -798,6 +889,7 @@ func (m *AppModel) updateDrillKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "enter":
 			d.isSearching = false
+			d.searchPendingJump = false
 			d.searchInput.Blur()
 			d.searchQuery = d.searchInput.Value()
 			m.refreshDrillDetailViewport(false)
@@ -805,6 +897,7 @@ func (m *AppModel) updateDrillKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "esc":
 			d.isSearching = false
+			d.searchPendingJump = false
 			d.searchInput.Blur()
 			d.searchQuery = d.searchPrevQuery
 			d.searchInput.SetValue(d.searchPrevQuery)
@@ -890,6 +983,8 @@ func (m *AppModel) updateDrillDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.jumpDrillDiffHunk(-1)
 	case "]":
 		m.jumpDrillDiffHunk(1)
+	case "w":
+		return m, m.toggleDrillIgnoreWhitespace()
 	case "u", "ctrl+u":
 		step := d.detailViewport.Height / 2
 		if step < 1 {
@@ -927,6 +1022,7 @@ func (m *AppModel) updateDrillDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			d.searchPrevQuery = d.searchQuery
 			d.searchPrevCursor = d.detailCursor
 			d.searchAnchorCursor = d.detailCursor
+			d.searchPendingJump = false
 			d.isSearching = true
 			d.searchQuery = ""
 			m.syncDrillSearchInputWidth()
@@ -962,6 +1058,7 @@ func (m *AppModel) moveDrillDetailCursor(delta int) {
 		return
 	}
 	d.detailCursor = next
+	d.searchPendingJump = false
 	m.refreshDrillDetailViewport(false)
 	d.ensureDetailCursorVisible()
 }
@@ -971,6 +1068,7 @@ func (m *AppModel) jumpDrillSearchMatch(dir int) {
 	if d.searchQuery == "" || len(d.searchMatches) == 0 {
 		return
 	}
+	d.searchPendingJump = false
 	var target int
 	if dir >= 0 {
 		target = d.searchMatches[0]
@@ -1022,6 +1120,7 @@ func (m *AppModel) jumpDrillDiffHunk(dir int) {
 			}
 		}
 	}
+	d.searchPendingJump = false
 	d.setDetailCursor(target)
 	m.refreshDrillDetailViewport(false)
 	d.alignDetailCursorNearTop()
@@ -1131,6 +1230,8 @@ func (m *AppModel) updateDrillTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.drillAdjustScroll()
 		return m, m.onDrillSelectionChanged()
+	case "w":
+		return m, m.toggleDrillIgnoreWhitespace()
 	case "/":
 		d.isFiltering = true
 		d.filterInput.Focus()
@@ -1379,6 +1480,9 @@ func (m *AppModel) renderDrillDetailPane(width, height int) string {
 	headerTitle := "Commit / Info"
 	if curr != nil && !curr.IsDir {
 		headerTitle = "Commit / Diff"
+		if m.effectiveDrillIgnoreWhitespace() {
+			headerTitle += " [ignore-ws]"
+		}
 	}
 	lines = append(lines, m.styled(detailHeaderStyle, truncateToWidth(headerTitle, width)))
 
@@ -1594,7 +1698,15 @@ func (m *AppModel) renderDrillFooter() string {
 			badge := m.detailSearchStatusBadgeFor(d.searchQuery, d.searchMatches, d.detailCursor, false)
 			bar = fmt.Sprintf(" /%s %s  |  [n/N] Match  [Esc] Clear  [/] Search  [Tab] Files  [Bksp] Back  [?] Help  [q] Quit", displayQuery, badge)
 		} else if d.canSearchDetail() {
-			bar = " Commit Diff  |  [↑/↓/j/k] Line  [[/]] Hunk  [u/d/PgUp/PgDn] Page  [/] Search  [Tab/Esc] Files  [Bksp] Back  [?] Help  [q] Quit"
+			wsHint := ""
+			if m.canToggleDrillIgnoreWhitespace() {
+				if d.ignoreWhitespace {
+					wsHint = "  [w] IgnoreWS:on"
+				} else {
+					wsHint = "  [w] IgnoreWS"
+				}
+			}
+			bar = " Commit Diff  |  [↑/↓/j/k] Line  [[/]] Hunk" + wsHint + "  [u/d/PgUp/PgDn] Page  [/] Search  [Tab/Esc] Files  [Bksp] Back  [?] Help  [q] Quit"
 		} else {
 			bar = " Commit Info  |  [/] Filter  [Tab/Esc] Files  [Bksp] Back  [?] Help  [q] Quit"
 		}

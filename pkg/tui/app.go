@@ -30,6 +30,9 @@ type Options struct {
 	// DiffLoader loads the plain unified diff for a single repository-relative file path on demand.
 	// When nil, the detail pane falls back to displaying line-count summaries only.
 	DiffLoader func(path string) (model.FilePatch, error)
+	// DiffLoaderWithOptions optionally loads a unified diff with whitespace-ignore support.
+	// When nil, toggling ignore-whitespace (w) in the main Diff view is disabled.
+	DiffLoaderWithOptions func(path string, ignoreWhitespace bool) (model.FilePatch, error)
 	// ShowBlameDate includes commit date (YYYY-MM-DD) in the blame gutter when blame is enabled.
 	ShowBlameDate bool
 	// BlameLoader loads line-level blame metadata and full-file source lines for a single repository-relative file path on demand.
@@ -55,6 +58,9 @@ type Options struct {
 	CommitFilesLoader func(hash string) (model.CommitFilesReport, error)
 	// CommitPatchLoader optionally loads the single-commit unified diff for a repository-relative file path.
 	CommitPatchLoader func(hash, path string) (model.FilePatch, error)
+	// CommitPatchLoaderWithOptions optionally loads a single-commit unified diff with whitespace-ignore support.
+	// When nil, toggling ignore-whitespace (w) in the commit drill-down Diff view is disabled.
+	CommitPatchLoaderWithOptions func(hash, path string, ignoreWhitespace bool) (model.FilePatch, error)
 }
 
 type paneFocus int
@@ -104,10 +110,11 @@ type diffCacheEntry struct {
 }
 
 type diffLoadedMsg struct {
-	seq   int
-	path  string
-	patch model.FilePatch
-	err   error
+	seq              int
+	path             string
+	ignoreWhitespace bool
+	patch            model.FilePatch
+	err              error
 }
 
 type blameCacheEntry struct {
@@ -159,6 +166,78 @@ const (
 	riskModeBadge
 	riskModeFull
 )
+
+type thresholdMode int
+
+const (
+	thresholdOff thresholdMode = iota
+	thresholdPct1
+	thresholdPct5
+	thresholdLines10
+	thresholdLines50
+)
+
+func (t thresholdMode) Label() string {
+	switch t {
+	case thresholdPct1:
+		return ">=1%"
+	case thresholdPct5:
+		return ">=5%"
+	case thresholdLines10:
+		return ">=10L"
+	case thresholdLines50:
+		return ">=50L"
+	default:
+		return ""
+	}
+}
+
+func (t thresholdMode) Next() thresholdMode {
+	switch t {
+	case thresholdOff:
+		return thresholdPct1
+	case thresholdPct1:
+		return thresholdPct5
+	case thresholdPct5:
+		return thresholdLines10
+	case thresholdLines10:
+		return thresholdLines50
+	default:
+		return thresholdOff
+	}
+}
+
+func (t thresholdMode) Matches(node *model.TreeNode, totalChanges int) bool {
+	if node == nil {
+		return false
+	}
+	changes := node.Added + node.Deleted
+	switch t {
+	case thresholdOff:
+		return true
+	case thresholdPct1:
+		return totalChanges > 0 && changes*100 >= totalChanges
+	case thresholdPct5:
+		return totalChanges > 0 && changes*100 >= 5*totalChanges
+	case thresholdLines10:
+		return changes >= 10
+	case thresholdLines50:
+		return changes >= 50
+	default:
+		return true
+	}
+}
+
+func reportTotalChanges(r *model.TreeReport) int {
+	if r == nil {
+		return 0
+	}
+	total := r.Summary.TotalAdded + r.Summary.TotalDeleted
+	if total == 0 && r.Root != nil {
+		total = r.Root.Added + r.Root.Deleted
+	}
+	return total
+}
 
 type riskLoadedMsg struct {
 	report model.RiskReport
@@ -241,9 +320,12 @@ type AppModel struct {
 	focus                    paneFocus
 	detailViewport           viewport.Model
 	diffCache                map[string]diffCacheEntry
+	diffCacheIgnoreWS        map[string]diffCacheEntry
 	loadSeq                  int
 	diffLoading              bool
 	loadingPath              string
+	loadingIgnoreWS          bool
+	ignoreWhitespace         bool
 	activeDiffPath           string
 	activeIsDir              bool
 	lastDiffWidth            int
@@ -287,6 +369,8 @@ type AppModel struct {
 	summaryAuthorScroll      int
 	authorFilterKey          string
 	authorFilterName         string
+	threshold                thresholdMode
+	thresholdHiddenFiles     int
 	drill                    *commitDrillState
 	commitDrillCache         map[string]commitDrillCacheEntry
 	commitPatchCache         map[commitPatchKey]diffCacheEntry
@@ -353,6 +437,7 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		focus:               focusTree,
 		detailViewport:      viewport.New(30, 18),
 		diffCache:           make(map[string]diffCacheEntry),
+		diffCacheIgnoreWS:   make(map[string]diffCacheEntry),
 		showBlame:           opts.ShowBlameDate && opts.BlameLoader != nil && opts.DiffLoader != nil,
 		highlightSameCommit: true,
 		blameCache:          make(map[string]blameCacheEntry),
@@ -499,6 +584,7 @@ func (m *AppModel) fileRiskByPath(p string) (model.NodeRisk, bool) {
 func (m *AppModel) rebuildVisibleNodes() {
 	m.visibleNodes = nil
 	if m.report == nil || m.report.Root == nil {
+		m.thresholdHiddenFiles = 0
 		return
 	}
 
@@ -507,10 +593,12 @@ func (m *AppModel) rebuildVisibleNodes() {
 	if authorActive {
 		touched = m.activeAuthorTouchedFiles()
 	}
+	totalChanges := reportTotalChanges(m.report)
+	m.thresholdHiddenFiles = countThresholdHiddenFiles(m.report.Root, m.filterQuery, authorActive, touched, m.threshold, totalChanges)
 
 	var collect func(node *model.TreeNode, prefix string, isLast bool, isRoot bool)
 	collect = func(node *model.TreeNode, prefix string, isLast bool, isRoot bool) {
-		if !nodeMatchesActiveFiltersWith(node, m.filterQuery, authorActive, touched) {
+		if !nodeMatchesActiveFiltersWithThreshold(node, m.filterQuery, authorActive, touched, m.threshold, totalChanges) {
 			return
 		}
 
@@ -549,7 +637,7 @@ func (m *AppModel) rebuildVisibleNodes() {
 
 		var matchingChildren []*model.TreeNode
 		for _, child := range node.Children {
-			if nodeMatchesActiveFiltersWith(child, m.filterQuery, authorActive, touched) {
+			if nodeMatchesActiveFiltersWithThreshold(child, m.filterQuery, authorActive, touched, m.threshold, totalChanges) {
 				matchingChildren = append(matchingChildren, child)
 			}
 		}
@@ -568,6 +656,29 @@ func (m *AppModel) rebuildVisibleNodes() {
 	if m.cursor < 0 {
 		m.cursor = 0
 	}
+}
+
+func (m *AppModel) setThresholdMode(mode thresholdMode) tea.Cmd {
+	prevPath := ""
+	if curr := m.currentNode(); curr != nil {
+		prevPath = curr.Path
+	}
+	m.threshold = mode
+	m.rebuildVisibleNodes()
+	if prevPath != "" {
+		for i, fn := range m.visibleNodes {
+			if fn.node != nil && fn.node.Path == prevPath {
+				m.cursor = i
+				break
+			}
+		}
+	}
+	m.adjustScroll()
+	return m.onSelectionChanged()
+}
+
+func (m *AppModel) cycleThresholdMode() tea.Cmd {
+	return m.setThresholdMode(m.threshold.Next())
 }
 
 func (m *AppModel) currentNode() *model.TreeNode {
@@ -666,12 +777,28 @@ func (m *AppModel) resetCommitDetailState() {
 	m.commitLoadingHash = ""
 }
 
+func (m *AppModel) canToggleIgnoreWhitespace() bool {
+	return m.opts.DiffLoaderWithOptions != nil
+}
+
+func (m *AppModel) effectiveIgnoreWhitespace() bool {
+	return m.ignoreWhitespace && m.canToggleIgnoreWhitespace()
+}
+
+func (m *AppModel) diffCacheFor(ignoreWS bool) map[string]diffCacheEntry {
+	if ignoreWS {
+		return m.diffCacheIgnoreWS
+	}
+	return m.diffCache
+}
+
 func (m *AppModel) onSelectionChanged() tea.Cmd {
 	curr := m.currentNode()
 	if curr == nil {
 		m.loadSeq++
 		m.diffLoading = false
 		m.loadingPath = ""
+		m.loadingIgnoreWS = false
 		m.activeDiffPath = ""
 		m.activeIsDir = false
 		m.lastDiffWidth = 0
@@ -700,6 +827,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.loadSeq++ // Invalidate any in-flight diff load for a previously selected file.
 		m.diffLoading = false
 		m.loadingPath = ""
+		m.loadingIgnoreWS = false
 		m.activeDiffPath = curr.Path
 		m.activeIsDir = curr.IsDir
 		m.lastDiffWidth = 0
@@ -736,22 +864,27 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 	}
 
 	var diffCmd tea.Cmd
-	if entry, ok := m.diffCache[curr.Path]; ok {
+	ignoreWS := m.effectiveIgnoreWhitespace()
+	cache := m.diffCacheFor(ignoreWS)
+	if entry, ok := cache[curr.Path]; ok {
 		m.loadSeq++
 		m.diffLoading = false
 		m.loadingPath = ""
+		m.loadingIgnoreWS = false
 		m.activeDiffPath = curr.Path
 		m.activeIsDir = curr.IsDir
 		if m.logMode == logModeNone || m.opts.LogLoader == nil {
 			m.renderActiveDetail(curr.Path, entry, pathChanged)
 		}
-	} else if !(m.diffLoading && m.loadingPath == curr.Path) {
+	} else if !(m.diffLoading && m.loadingPath == curr.Path && m.loadingIgnoreWS == ignoreWS) {
 		m.loadSeq++
 		seq := m.loadSeq
 		path := curr.Path
 		loader := m.opts.DiffLoader
+		loaderWithOpts := m.opts.DiffLoaderWithOptions
 		m.diffLoading = true
 		m.loadingPath = path
+		m.loadingIgnoreWS = ignoreWS
 		m.activeDiffPath = path
 		m.activeIsDir = curr.IsDir
 		if m.logMode == logModeNone || m.opts.LogLoader == nil {
@@ -765,12 +898,21 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		}
 
 		diffCmd = func() tea.Msg {
-			patch, err := loader(path)
+			var (
+				patch model.FilePatch
+				err   error
+			)
+			if ignoreWS && loaderWithOpts != nil {
+				patch, err = loaderWithOpts(path, true)
+			} else {
+				patch, err = loader(path)
+			}
 			return diffLoadedMsg{
-				seq:   seq,
-				path:  path,
-				patch: patch,
-				err:   err,
+				seq:              seq,
+				path:             path,
+				ignoreWhitespace: ignoreWS,
+				patch:            patch,
+				err:              err,
 			}
 		}
 	}
@@ -1518,6 +1660,55 @@ func (m *AppModel) toggleSameCommitHighlight() {
 	m.refreshDetailViewport(false)
 }
 
+func (m *AppModel) toggleIgnoreWhitespace() tea.Cmd {
+	if !m.canToggleIgnoreWhitespace() || !m.isDiffViewActive() {
+		return nil
+	}
+	curr := m.currentNode()
+	m.ignoreWhitespace = !m.ignoreWhitespace
+	m.detailCursor = 0
+	m.pendingLineSync = pendingLineSync{}
+	m.detailViewport.SetYOffset(0)
+
+	ignoreWS := m.effectiveIgnoreWhitespace()
+	if entry, ok := m.diffCacheFor(ignoreWS)[curr.Path]; ok {
+		m.loadSeq++
+		m.diffLoading = false
+		m.loadingPath = ""
+		m.loadingIgnoreWS = false
+		m.renderActiveDetail(curr.Path, entry, true)
+		jumpCmd := m.applyDetailSearchAfterModeChange(true, false)
+		m.ensureDetailCursorVisible()
+		return batchCmds(jumpCmd, m.ensureSelectedCommitLoaded())
+	}
+
+	m.loadSeq++
+	seq := m.loadSeq
+	path := curr.Path
+	loader := m.opts.DiffLoaderWithOptions
+	m.diffLoading = true
+	m.loadingPath = path
+	m.loadingIgnoreWS = ignoreWS
+	m.activeDiffPath = path
+	m.activeIsDir = false
+	m.detailLines = nil
+	m.detailLineRowStart = nil
+	m.detailLineRowEnd = nil
+	m.detailSearchMatches = nil
+	m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
+	m.detailSearchPendingJump = m.detailSearchQuery != ""
+	return func() tea.Msg {
+		patch, err := loader(path, ignoreWS)
+		return diffLoadedMsg{
+			seq:              seq,
+			path:             path,
+			ignoreWhitespace: ignoreWS,
+			patch:            patch,
+			err:              err,
+		}
+	}
+}
+
 func (m *AppModel) ensureDetailCursorVisible() {
 	if len(m.detailLineRowStart) == 0 || m.detailCursor < 0 || m.detailCursor >= len(m.detailLineRowStart) {
 		return
@@ -1570,7 +1761,8 @@ func (m *AppModel) refreshDetailViewport(resetScroll bool) {
 		m.renderBlameSourceContent(curr.Path, resetScroll)
 		return
 	}
-	if m.diffLoading && m.loadingPath == curr.Path {
+	ignoreWS := m.effectiveIgnoreWhitespace()
+	if m.diffLoading && m.loadingPath == curr.Path && m.loadingIgnoreWS == ignoreWS {
 		m.detailLines = nil
 		m.detailLineRowStart = nil
 		m.detailLineRowEnd = nil
@@ -1581,7 +1773,7 @@ func (m *AppModel) refreshDetailViewport(resetScroll bool) {
 		}
 		return
 	}
-	if entry, ok := m.diffCache[curr.Path]; ok {
+	if entry, ok := m.diffCacheFor(ignoreWS)[curr.Path]; ok {
 		m.setDetailDiffContent(curr.Path, entry, resetScroll)
 	}
 }
@@ -2342,7 +2534,8 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handleCommitPatchLoaded(msg)
 
 	case diffLoadedMsg:
-		m.diffCache[msg.path] = diffCacheEntry{
+		cache := m.diffCacheFor(msg.ignoreWhitespace)
+		cache[msg.path] = diffCacheEntry{
 			patch: msg.patch,
 			err:   msg.err,
 		}
@@ -2350,16 +2543,17 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		curr := m.currentNode()
-		if curr == nil || curr.Path != msg.path {
+		if curr == nil || curr.Path != msg.path || msg.ignoreWhitespace != m.effectiveIgnoreWhitespace() {
 			return m, nil
 		}
 		m.diffLoading = false
 		m.loadingPath = ""
+		m.loadingIgnoreWS = false
 		m.activeDiffPath = msg.path
 		if m.logMode != logModeNone && m.opts.LogLoader != nil {
 			return m, nil
 		}
-		m.renderActiveDetail(msg.path, m.diffCache[msg.path], true)
+		m.renderActiveDetail(msg.path, cache[msg.path], true)
 		var jumpCmd tea.Cmd
 		if m.detailSearchQuery != "" {
 			jumpCmd = m.applyPendingDetailSearchJump()
@@ -2675,6 +2869,8 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "h":
 		m.toggleSameCommitHighlight()
 		return m, nil
+	case "w":
+		return m, m.toggleIgnoreWhitespace()
 	case "b":
 		return m, m.toggleBlameDate()
 	case "B":
@@ -2712,6 +2908,9 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.rebuildVisibleNodes()
 			m.adjustScroll()
 			return m, m.onSelectionChanged()
+		}
+		if m.threshold != thresholdOff {
+			return m, m.setThresholdMode(thresholdOff)
 		}
 
 	case "up", "k":
@@ -2787,6 +2986,12 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "c":
 		return m, m.cycleRiskMode()
+
+	case "t":
+		return m, m.cycleThresholdMode()
+
+	case "w":
+		return m, m.toggleIgnoreWhitespace()
 
 	case "b":
 		return m, m.toggleBlameDate()
@@ -3058,10 +3263,23 @@ func (m *AppModel) renderTreePane(width, height int) string {
 	if m.authorFilterKey != "" {
 		titleText += " [Author: " + sanitizeBlameField(m.authorFilterName) + "]"
 	}
+	if m.threshold != thresholdOff {
+		titleText += fmt.Sprintf(" [%s: %d hidden]", m.threshold.Label(), m.thresholdHiddenFiles)
+	}
 	title := m.styled(paneTitleStyle, truncateToWidth(titleText, width))
 	lines = append(lines, title)
 
 	if len(m.visibleNodes) == 0 {
+		if m.threshold != thresholdOff {
+			header := fmt.Sprintf("  (No files meet threshold %s)", m.threshold.Label())
+			hint := "  Press [t] to cycle or [Esc] to clear"
+			if m.filterQuery != "" || m.authorFilterKey != "" {
+				header = fmt.Sprintf("  (No matching files meet threshold %s)", m.threshold.Label())
+			}
+			lines = append(lines, wrapLine(header, width)...)
+			lines = append(lines, wrapLine(hint, width)...)
+			return strings.Join(lines, "\n")
+		}
 		lines = append(lines, "  (No matching directories or files)")
 		return strings.Join(lines, "\n")
 	}
@@ -3678,8 +3896,16 @@ func (m *AppModel) renderFooter() string {
 				searchHint = "[/] Search"
 			}
 			hunkHint := ""
+			wsHint := ""
 			if m.isDiffViewActive() {
 				hunkHint = "  [[/]] Hunk"
+				if m.canToggleIgnoreWhitespace() {
+					if m.ignoreWhitespace {
+						wsHint = "  [w] IgnoreWS:on"
+					} else {
+						wsHint = "  [w] IgnoreWS"
+					}
+				}
 			}
 			drillHint := ""
 			if m.opts.CommitFilesLoader != nil && ((logEnabled && m.logMode != logModeNone) || (blameEnabled && curr != nil && !curr.IsDir)) {
@@ -3710,20 +3936,23 @@ func (m *AppModel) renderFooter() string {
 				}
 			case blameEnabled:
 				if logEnabled {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hunkHint, drillHint, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s%s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hunkHint, wsHint, drillHint, searchHint)
 				} else {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, drillHint, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s%s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, wsHint, drillHint, searchHint)
 				}
 			case logEnabled:
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s%s  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, wsHint, searchHint)
 			default:
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s%s  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, wsHint, searchHint)
 			}
 		}
 	} else {
 		sortText := fmt.Sprintf("Sort: %s", m.opts.SortField)
 		if m.authorFilterKey != "" {
 			sortText += "  |  Author: " + sanitizeBlameField(m.authorFilterName) + " ([Esc] Clear)"
+		}
+		if m.threshold != thresholdOff {
+			sortText += fmt.Sprintf("  |  Min: %s (%d hidden)", m.threshold.Label(), m.thresholdHiddenFiles)
 		}
 		parts := []string{"[↑/↓/j/k] Move", "[Space/Enter] Toggle", "[Tab] Focus"}
 		if blameEnabled {
@@ -3743,8 +3972,8 @@ func (m *AppModel) renderFooter() string {
 				parts = append(parts, "[c] Risk")
 			}
 		}
-		parts = append(parts, "[S] Summary", "[/] Filter", "[?] Help", "[q] Quit")
-		bar = fmt.Sprintf(" %s  |  %s", sortText, strings.Join(parts, "  "))
+		parts = append(parts, "[S] Summary", "[t] Min", "[/] Filter", "[?] Help", "[q] Quit")
+		bar = fmt.Sprintf(" %s  |  %s", sortText, strings.Join(parts, " "))
 		if m.riskLoading && m.isRiskActive() {
 			bar += "  |  Analyzing risk..."
 		}
@@ -3811,6 +4040,7 @@ func helpPageBodyLines(page int) []string {
 		"  [, ]          Jump to prev / next hunk (Diff)",
 		"  S-↑, K/S-↓, J Jump to prev / next block with same commit ID (Blame)",
 		"  h             Toggle same-commit highlight (Blame)",
+		"  w             Toggle ignore whitespace in Diff view",
 		"  u, d          Move half page up / down",
 		"  PgUp, PgDn    Move full page up / down",
 		"  g, G          Jump to first / last line",
@@ -3831,6 +4061,7 @@ func helpPageBodyLines(page int) []string {
 		"  p             Toggle percentage column",
 		"  g             Toggle bar graph column (in Tree pane)",
 		"  c             Cycle risk display (Off → Badge → Badge+Churn) in Tree pane",
+		"  t             Cycle threshold filter (Off → >=1% → >=5% → >=10L → >=50L)",
 		"  S             Toggle release summary dashboard (Overview / Authors)",
 		"  /             Filter tree by path (Tree) / Search content (Detail)",
 		"  Esc           Clear filter / close modal",
@@ -4204,6 +4435,9 @@ func (m *AppModel) detailHeaderTitle(curr *model.TreeNode, width int) string {
 		return truncateToWidth("Details / Files", width)
 	}
 	if !m.showBlame || m.opts.BlameLoader == nil {
+		if m.effectiveIgnoreWhitespace() {
+			return truncateToWidth("Details / Diff [ignore-ws]", width)
+		}
 		return truncateToWidth("Details / Diff", width)
 	}
 

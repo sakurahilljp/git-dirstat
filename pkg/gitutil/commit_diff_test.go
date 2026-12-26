@@ -1058,3 +1058,170 @@ func TestCommitDiffProvider_ConcurrentRaceSafety(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_IgnoreWhitespace(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "WS", Email: "ws@example.com", When: time.Date(2026, 4, 11, 10, 0, 0, 0, time.UTC)}
+
+	rootHash := commitFiles(t, repo, dir, map[string][]byte{
+		"ws_only.go": []byte("func a() {\n\tfoo()\n}\n"),
+		"mixed.go":   []byte("func b() {\n\tx := 1\n\ty := 2\n}\n"),
+	}, nil, "root", sig, false)
+
+	c2Hash := commitFiles(t, repo, dir, map[string][]byte{
+		"ws_only.go": []byte("func a() {\r\n    foo()\r\n}\r\n"),
+		"mixed.go":   []byte("func b() {\n    x := 1\n    y := 99\n}\n"),
+	}, nil, "reformat and edit", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{
+		DiffOpts: FileDiffOptions{ContextLines: 1},
+	})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	// ws_only.go: normal has diff, ignoreWS has none.
+	normalWS, err := p.LoadCommitFilePatch(c2Hash.String(), "ws_only.go")
+	if err != nil {
+		t.Fatalf("normal ws_only: %v", err)
+	}
+	if normalWS.Diff == "" {
+		t.Fatalf("expected normal diff for ws_only.go")
+	}
+	ignWS, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "ws_only.go", true)
+	if err != nil {
+		t.Fatalf("ignoreWS ws_only: %v", err)
+	}
+	if ignWS.Diff != "" || ignWS.Message != "No non-whitespace changes" {
+		t.Errorf("unexpected ignoreWS patch for ws_only.go: %+v", ignWS)
+	}
+
+	// mixed.go: only logic change shown with original indentation and exact line numbers.
+	ignMixed, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "mixed.go", true)
+	if err != nil {
+		t.Fatalf("ignoreWS mixed: %v", err)
+	}
+	if !strings.Contains(ignMixed.Diff, "-\ty := 2") || !strings.Contains(ignMixed.Diff, "+    y := 99") {
+		t.Errorf("expected logic change with original indent, got:\n%s", ignMixed.Diff)
+	}
+	if strings.Contains(ignMixed.Diff, "-\tx := 1") || strings.Contains(ignMixed.Diff, "+    x := 1") {
+		t.Errorf("whitespace-only line x := 1 should be hidden:\n%s", ignMixed.Diff)
+	}
+
+	// Root commit with ignoreWS still emits added lines cleanly.
+	rootPatch, err := p.LoadCommitFilePatchWithOptions(rootHash.String(), "mixed.go", true)
+	if err != nil {
+		t.Fatalf("root ignoreWS: %v", err)
+	}
+	if !strings.Contains(rootPatch.Diff, "+\tx := 1") || !strings.Contains(rootPatch.Diff, "+\ty := 2") {
+		t.Errorf("unexpected root commit ignoreWS patch:\n%s", rootPatch.Diff)
+	}
+}
+
+func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testing.T) {
+	dir, repo := initTempRepoClean(t)
+	sig := object.Signature{Name: "Edge", Email: "edge@example.com", When: time.Date(2026, 4, 12, 10, 0, 0, 0, time.UTC)}
+
+	commitFiles(t, repo, dir, map[string][]byte{
+		"deleted.go": []byte("package p\n\tvar x = 1\n"),
+		"ws_only.go": []byte("package p\n\tvar y = 2\n"),
+		"bin.dat":    {0x00, 0x01, 0x02, 0x03},
+	}, nil, "base", sig, false)
+
+	c2Hash := commitFiles(t, repo, dir, map[string][]byte{
+		"ws_only.go": []byte("package p\r\n    var y = 2\r\n"),
+		"bin.dat":    {0x00, 0x01, 0x02, 0xff},
+	}, []string{"deleted.go"}, "del bin ws", sig, false)
+
+	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	t.Run("deleted file with ignoreWhitespace=true", func(t *testing.T) {
+		patch, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "deleted.go", true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		for _, want := range []string{"--- a/deleted.go", "+++ /dev/null", "-package p", "-\tvar x = 1"} {
+			if !strings.Contains(patch.Diff, want) {
+				t.Errorf("deleted file diff missing %q:\n%s", want, patch.Diff)
+			}
+		}
+	})
+
+	t.Run("binary file with ignoreWhitespace=true", func(t *testing.T) {
+		patch, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "bin.dat", true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !patch.IsBinary || patch.Diff != "" || !strings.Contains(patch.Message, "Binary file") {
+			t.Errorf("unexpected binary patch: %+v", patch)
+		}
+	})
+
+	t.Run("invalid hashes and empty/dir paths with ignoreWhitespace=true", func(t *testing.T) {
+		for _, badHash := range []string{"", "   ", "not-a-hash", c2Hash.String()[:7]} {
+			_, err := p.LoadCommitFilePatchWithOptions(badHash, "ws_only.go", true)
+			assertRuntimeErrorContains(t, err, "invalid commit hash")
+		}
+		_, err := p.LoadCommitFilePatchWithOptions(strings.Repeat("e", 40), "ws_only.go", true)
+		assertRuntimeErrorContains(t, err, "failed to load commit")
+
+		for _, emptyPath := range []string{"", ".", "./", "/"} {
+			patch, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), emptyPath, true)
+			if err != nil {
+				t.Fatalf("%q: unexpected error: %v", emptyPath, err)
+			}
+			if patch.Diff != "" || patch.Message != "No diff available for this path" {
+				t.Errorf("%q: unexpected patch %+v", emptyPath, patch)
+			}
+		}
+	})
+
+	t.Run("concurrent LoadCommitFilePatch and LoadCommitFilePatchWithOptions", func(t *testing.T) {
+		var wg sync.WaitGroup
+		errCh := make(chan error, 64)
+		for g := 0; g < 10; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 10; i++ {
+					normal, err := p.LoadCommitFilePatch(c2Hash.String(), "ws_only.go")
+					if err != nil {
+						errCh <- fmt.Errorf("g%d normal: %w", id, err)
+						return
+					}
+					if normal.Diff == "" {
+						errCh <- fmt.Errorf("g%d expected normal diff", id)
+						return
+					}
+					ign, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "ws_only.go", true)
+					if err != nil {
+						errCh <- fmt.Errorf("g%d ign: %w", id, err)
+						return
+					}
+					if ign.Diff != "" || ign.Message != "No non-whitespace changes" {
+						errCh <- fmt.Errorf("g%d unexpected ign patch: %+v", id, ign)
+						return
+					}
+					if _, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "deleted.go", true); err != nil {
+						errCh <- fmt.Errorf("g%d deleted: %w", id, err)
+						return
+					}
+					if _, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "bin.dat", true); err != nil {
+						errCh <- fmt.Errorf("g%d bin: %w", id, err)
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Error(err)
+		}
+	})
+}

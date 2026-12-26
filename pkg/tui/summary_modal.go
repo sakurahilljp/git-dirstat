@@ -118,6 +118,57 @@ func nodeMatchesActiveFiltersWith(node *model.TreeNode, query string, authorActi
 	return false
 }
 
+func nodeMatchesActiveFiltersWithThreshold(node *model.TreeNode, query string, authorActive bool, touched map[string]struct{}, threshold thresholdMode, totalChanges int) bool {
+	if node == nil {
+		return false
+	}
+	if threshold == thresholdOff {
+		return nodeMatchesActiveFiltersWith(node, query, authorActive, touched)
+	}
+	if !node.IsDir {
+		return nodeMatchesActiveFiltersWith(node, query, authorActive, touched) && threshold.Matches(node, totalChanges)
+	}
+	for _, ch := range node.Children {
+		if nodeMatchesActiveFiltersWithThreshold(ch, query, authorActive, touched, threshold, totalChanges) {
+			return true
+		}
+	}
+	return false
+}
+
+func countThresholdHiddenFiles(root *model.TreeNode, query string, authorActive bool, touched map[string]struct{}, threshold thresholdMode, totalChanges int) int {
+	if root == nil || threshold == thresholdOff {
+		return 0
+	}
+	seen := make(map[string]struct{})
+	hidden := 0
+	var walk func(n *model.TreeNode)
+	walk = func(n *model.TreeNode) {
+		if n == nil {
+			return
+		}
+		if !n.IsDir {
+			key := model.NormalizeRiskFilePath(n.Path)
+			if key == "" {
+				key = n.Path
+			}
+			if _, ok := seen[key]; ok {
+				return
+			}
+			seen[key] = struct{}{}
+			if nodeMatchesActiveFiltersWith(n, query, authorActive, touched) && !threshold.Matches(n, totalChanges) {
+				hidden++
+			}
+			return
+		}
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+	}
+	walk(root)
+	return hidden
+}
+
 func (m *AppModel) summaryModalDims() (innerWidth, bodyHeight int) {
 	innerWidth = 76
 	if maxW := m.width - 6; maxW < innerWidth {
