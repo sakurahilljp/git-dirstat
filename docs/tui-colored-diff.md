@@ -78,7 +78,9 @@ sequenceDiagram
 | [pkg/gitutil/filediff.go](../pkg/gitutil/filediff.go) | 新規 | コミット間・ワーキングツリー両対応の `FileDiffProvider`。`utils/diff.Do` + `plumbing/format/diff.UnifiedEncoder`（コンテキスト 3 行）でプレーン unified diff を生成 |
 | [cmd/tui.go](../cmd/tui.go) | 更新 | `gitutil.NewFileDiffProvider` を初期化し、`diffProvider.Load` を `tui.Options.DiffLoader` へ注入 |
 | [pkg/tui/styles.go](../pkg/tui/styles.go) | 更新 | ファイルヘッダー、ハンクヘッダー、追加、削除、コンテキスト、メタ情報用の `lipgloss` スタイルを追加 |
-| [pkg/tui/app.go](../pkg/tui/app.go) | 更新 | 非同期ロード・キャッシュ、`Tab` フォーカス切替（80〜159 列は `60:40` ⇔ `30:70`、160 列以上は固定幅）、`bubbles/viewport` スクロール、行サニタイズ・折り返し・ハンク認識色付け、`--no-color` 完全対応、ヘルプ／フッター更新 |
+| [pkg/tui/app.go](../pkg/tui/app.go) | 更新 | 非同期ロード・キャッシュ、`Tab` フォーカス切替（80〜159 列は `60:40` ⇔ `30:70`、160 列以上は固定幅）、`bubbles/viewport` スクロール、行サニタイズ・折り返し・ハンク認識色付け、オプトイン式 Churn/Author リスク指標（`c` 3 段階切替: `Off` → `Badge` → `Badge+Churn`、初回 ON 時に遅延非同期ロード、ON 時のみ右ペインリスク行・`Top Risk Files`・`risk`/`commits` ソート有効、詳細は [tui-risk-guide.md](tui-risk-guide.md)）、固定サイズ・タブ形式ヘルプモーダル（`1 Keybindings` ⇄ `2 Risk Scoring`）、`--no-color` 完全対応、ヘルプ／フッター更新 |
+| [pkg/model/risk.go](../pkg/model/risk.go) | 新規 | リスクレベル（`LOW`/`MED`/`HIGH`）、`NodeRisk` / `RiskReport`、`ClassifyCommitSubject`、`ComputeFileRiskScore`、`NormalizeRiskDirPath` |
+| [pkg/gitutil/risk.go](../pkg/gitutil/risk.go) | 新規 | 独立 `*git.Repository` ハンドルを持つ非同期 `RiskProvider`（`object.DiffTree` のみ使用、マージ除外、コミット範囲／Working Tree 直近 90 日・200 件上限） |
 | [pkg/gitutil/filediff_test.go](../pkg/gitutil/filediff_test.go) | 新規 | コミット間・ワーキングツリー・境界値・パストラバーサル・symlink 脱出・並行実行の単体テスト |
 | [pkg/tui/app_test.go](../pkg/tui/app_test.go) | 更新 | 非同期ロード・キャッシュ・`seq` 競合防止・色付け・`NoColor`・折り返し・フォーカス切替・スクロール・サニタイズ等のテスト |
 | [README.md](../README.md) / [CHANGELOG.md](../CHANGELOG.md) / [docs/software-design.md](software-design.md) / [docs/git-dirstat-spec.md](git-dirstat-spec.md) | 更新 | ユーザー向け説明、変更履歴、設計書、仕様書を同期 |
@@ -100,7 +102,7 @@ sequenceDiagram
   - 折り返し・色付け前に末尾 `\r` と埋め込み ANSI/OSC エスケープを除去（`sanitizeDiffLine`）、タブを 4 スペースへ展開。
   - 折り返し後にスタイルを適用するため、長い `+`/`-` 行の折り返し2行目以降にも正しく色が付与され、ANSI シーケンスの途中切断が発生しない。
   - `inHunk` 状態を追跡し、ハンク内の `--- `（SQL コメントや Markdown 水平線削除など）や `+++ ` をファイルヘッダーとして誤判定しないように処理。
-  - `Path:` ヘッダーはペイン幅に収まるよう `truncateToWidth` で省略し、固定 4 行ヘッダーの崩れを防止。
+  - `Path:` ヘッダーはペイン幅に収まるよう `truncateToWidth` で省略し、固定 4 行ヘッダー（Risk モード ON かつ `contentHeight > 5` 時はリスク行を含む 5 行）の崩れを防止。
   - `--no-color` 指定時は全ペイン・ヘッダー・diff 行・ヘルプモーダル・フィルタ入力（`bubbles/cursor` の反転エスケープ含む）で ANSI カラー出力を完全に抑止。
 
 ---

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -46,6 +47,9 @@ type Options struct {
 	// RangeLabel optionally describes the comparison range (e.g. "Working Tree (main)" or
 	// "v0.9.0..v0.10.0") shown in the top TUI header.
 	RangeLabel string
+	// RiskLoader optionally loads churn/author risk metrics for the diff tree asynchronously.
+	// When nil, risk badges, churn metrics, and risk/commits sorting are disabled.
+	RiskLoader func() (model.RiskReport, error)
 }
 
 type paneFocus int
@@ -78,6 +82,9 @@ const (
 	minDiffBodyWidthForBlame = 16
 	maxCommitDetailHeight    = 14
 	minCodeViewportHeight    = 3
+	helpPageKeys             = 0
+	helpPageRisk             = 1
+	helpPageCount            = 2
 )
 
 type flatNode struct {
@@ -138,6 +145,19 @@ type logLoadedMsg struct {
 	key logCacheKey
 	log model.PathLog
 	err error
+}
+
+type riskDisplayMode int
+
+const (
+	riskModeOff riskDisplayMode = iota
+	riskModeBadge
+	riskModeFull
+)
+
+type riskLoadedMsg struct {
+	report model.RiskReport
+	err    error
 }
 
 type detailLineCommitKind int
@@ -211,6 +231,7 @@ type AppModel struct {
 	isFiltering              bool
 	filterQuery              string
 	showHelp                 bool
+	helpPage                 int
 	scrollOffset             int
 	focus                    paneFocus
 	detailViewport           viewport.Model
@@ -250,6 +271,11 @@ type AppModel struct {
 	detailSearchAnchorCursor int
 	detailSearchPendingJump  bool
 	pendingLineSync          pendingLineSync
+	riskReport               *model.RiskReport
+	riskLoading              bool
+	riskLoaded               bool
+	riskErr                  error
+	riskMode                 riskDisplayMode
 }
 
 var defaultSortFields = []string{
@@ -317,6 +343,7 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		blameCache:          make(map[string]blameCacheEntry),
 		logCache:            make(map[logCacheKey]logCacheEntry),
 		commitCache:         make(map[string]commitCacheEntry),
+		riskMode:            riskModeOff,
 	}
 
 	m.rebuildVisibleNodes()
@@ -326,6 +353,130 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 
 func (m *AppModel) Init() tea.Cmd {
 	return m.onSelectionChanged()
+}
+
+func (m *AppModel) isRiskActive() bool {
+	return m.opts.RiskLoader != nil && m.riskMode != riskModeOff
+}
+
+func (m *AppModel) cycleRiskMode() tea.Cmd {
+	if m.opts.RiskLoader == nil {
+		return nil
+	}
+	switch m.riskMode {
+	case riskModeOff:
+		m.riskMode = riskModeBadge
+	case riskModeBadge:
+		m.riskMode = riskModeFull
+	default:
+		m.riskMode = riskModeOff
+	}
+	m.syncSortFieldsForRiskMode()
+	m.syncDetailLayout()
+	m.refreshDetailViewport(false)
+	if m.riskMode != riskModeOff && !m.riskLoaded && !m.riskLoading {
+		m.riskLoading = true
+		return m.startRiskLoad()
+	}
+	return nil
+}
+
+func (m *AppModel) syncSortFieldsForRiskMode() {
+	if m.isRiskActive() {
+		fields := make([]string, len(defaultSortFields)+2)
+		copy(fields, defaultSortFields)
+		fields[len(defaultSortFields)] = model.SortRisk
+		fields[len(defaultSortFields)+1] = model.SortCommits
+		m.sortFields = fields
+	} else {
+		m.sortFields = defaultSortFields
+		if m.opts.SortField == model.SortRisk || m.opts.SortField == model.SortCommits {
+			m.opts.SortField = model.SortAdded
+			m.resortTreePreservingCursor()
+		}
+	}
+	m.sortIndex = 0
+	for i, f := range m.sortFields {
+		if f == m.opts.SortField {
+			m.sortIndex = i
+			break
+		}
+	}
+}
+
+func (m *AppModel) resortTreePreservingCursor() {
+	if m.report == nil {
+		return
+	}
+	prevPath := ""
+	if curr := m.currentNode(); curr != nil {
+		prevPath = curr.Path
+	}
+	m.resortTree(m.report.Root)
+	m.rebuildVisibleNodes()
+	if prevPath != "" {
+		for i, fn := range m.visibleNodes {
+			if fn.node != nil && fn.node.Path == prevPath {
+				m.cursor = i
+				break
+			}
+		}
+	}
+	m.adjustScroll()
+}
+
+func (m *AppModel) startRiskLoad() tea.Cmd {
+	if m.opts.RiskLoader == nil {
+		return nil
+	}
+	loader := m.opts.RiskLoader
+	return func() tea.Msg {
+		rep, err := loader()
+		return riskLoadedMsg{report: rep, err: err}
+	}
+}
+
+func (m *AppModel) hasRiskHeaderLine() bool {
+	return m.isRiskActive()
+}
+
+func (m *AppModel) showRiskHeaderLineForHeight(contentHeight int) bool {
+	return m.hasRiskHeaderLine() && contentHeight > detailHeaderLines+1
+}
+
+func (m *AppModel) detailHeaderLineCount(curr *model.TreeNode) int {
+	contentHeight, _, _, _ := m.paneDimensions()
+	return m.detailHeaderLineCountForHeight(curr, contentHeight)
+}
+
+func (m *AppModel) detailHeaderLineCountForHeight(curr *model.TreeNode, contentHeight int) int {
+	if curr != nil && m.showRiskHeaderLineForHeight(contentHeight) {
+		return detailHeaderLines + 1
+	}
+	return detailHeaderLines
+}
+
+func (m *AppModel) nodeRisk(n *model.TreeNode) (model.NodeRisk, bool) {
+	if m.riskReport == nil || n == nil {
+		return model.NodeRisk{}, false
+	}
+	if n.IsDir {
+		r, ok := m.riskReport.Dirs[model.NormalizeRiskDirPath(n.Path)]
+		return r, ok
+	}
+	return m.fileRiskByPath(n.Path)
+}
+
+func (m *AppModel) fileRiskByPath(p string) (model.NodeRisk, bool) {
+	if m.riskReport == nil {
+		return model.NodeRisk{}, false
+	}
+	clean := model.NormalizeRiskFilePath(p)
+	if clean == "" {
+		return model.NodeRisk{}, false
+	}
+	r, ok := m.riskReport.Files[clean]
+	return r, ok
 }
 
 func (m *AppModel) rebuildVisibleNodes() {
@@ -454,7 +605,7 @@ func (m *AppModel) commitDetailPanelHeight(contentHeight int) int {
 			return 0
 		}
 	}
-	avail := contentHeight - detailHeaderLines - minCodeViewportHeight
+	avail := contentHeight - m.detailHeaderLineCountForHeight(curr, contentHeight) - minCodeViewportHeight
 	if avail <= 0 {
 		return 0
 	}
@@ -497,7 +648,7 @@ func (m *AppModel) syncDetailLayout() {
 	}
 
 	panelHeight := m.commitDetailPanelHeight(contentHeight)
-	vpHeight := contentHeight - detailHeaderLines - panelHeight
+	vpHeight := contentHeight - m.detailHeaderLineCountForHeight(m.currentNode(), contentHeight) - panelHeight
 	if vpHeight < 1 {
 		vpHeight = 1
 	}
@@ -2269,6 +2420,23 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case riskLoadedMsg:
+		m.riskLoading = false
+		m.riskLoaded = true
+		if msg.err != nil {
+			m.riskErr = msg.err
+		} else {
+			rep := msg.report
+			m.riskReport = &rep
+			m.riskErr = nil
+		}
+		if m.isRiskActive() && msg.err == nil && (m.opts.SortField == model.SortRisk || m.opts.SortField == model.SortCommits) {
+			m.resortTreePreservingCursor()
+		}
+		m.syncDetailLayout()
+		m.refreshDetailViewport(false)
+		return m, nil
+
 	case tea.KeyMsg:
 		if m.isFiltering {
 			switch msg.String() {
@@ -2346,10 +2514,19 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "?":
 			m.showHelp = !m.showHelp
+			m.helpPage = helpPageKeys
 			return m, nil
 
 		case "tab", "shift+tab":
-			if !m.showHelp && m.width >= minTwoPaneWidth {
+			if m.showHelp {
+				if msg.String() == "shift+tab" {
+					m.helpPage = (m.helpPage - 1 + helpPageCount) % helpPageCount
+				} else {
+					m.helpPage = (m.helpPage + 1) % helpPageCount
+				}
+				return m, nil
+			}
+			if m.width >= minTwoPaneWidth {
 				if m.focus == focusTree {
 					m.focus = focusDetail
 				} else {
@@ -2363,8 +2540,18 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if m.showHelp {
-			if msg.String() == "esc" {
+			switch msg.String() {
+			case "esc":
 				m.showHelp = false
+				m.helpPage = helpPageKeys
+			case "right", "l":
+				m.helpPage = (m.helpPage + 1) % helpPageCount
+			case "left", "h":
+				m.helpPage = (m.helpPage - 1 + helpPageCount) % helpPageCount
+			case "1":
+				m.helpPage = helpPageKeys
+			case "2":
+				m.helpPage = helpPageRisk
 			}
 			return m, nil
 		}
@@ -2545,6 +2732,9 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "g":
 		m.opts.ShowGraph = !m.opts.ShowGraph
 
+	case "c":
+		return m, m.cycleRiskMode()
+
 	case "b":
 		return m, m.toggleBlameDate()
 
@@ -2594,13 +2784,28 @@ func (m *AppModel) resortTree(node *model.TreeNode) {
 	if node == nil {
 		return
 	}
-	sortTreeChildren(node.Children, m.opts.SortField, m.opts.Reverse)
+	m.sortTreeChildren(node.Children)
 	for _, child := range node.Children {
 		m.resortTree(child)
 	}
 }
 
+func (m *AppModel) sortTreeChildren(nodes []*model.TreeNode) {
+	sortTreeChildrenWithRisk(nodes, m.opts.SortField, m.opts.Reverse, m.nodeRisk)
+}
+
 func sortTreeChildren(nodes []*model.TreeNode, sortField string, reverse bool) {
+	sortTreeChildrenWithRisk(nodes, sortField, reverse, nil)
+}
+
+func sortTreeChildrenWithRisk(nodes []*model.TreeNode, sortField string, reverse bool, riskLookup func(*model.TreeNode) (model.NodeRisk, bool)) {
+	getRisk := func(n *model.TreeNode) model.NodeRisk {
+		if riskLookup == nil {
+			return model.NodeRisk{}
+		}
+		r, _ := riskLookup(n)
+		return r
+	}
 	sort.Slice(nodes, func(i, j int) bool {
 		a, b := nodes[i], nodes[j]
 		if a.IsDir != b.IsDir {
@@ -2633,6 +2838,32 @@ func sortTreeChildren(nodes []*model.TreeNode, sortField string, reverse bool) {
 			bChanges := b.Added + b.Deleted
 			if aChanges != bChanges {
 				cmp = aChanges > bChanges
+			} else {
+				cmp = a.Name < b.Name
+			}
+		case model.SortRisk:
+			ra, rb := getRisk(a), getRisk(b)
+			if ra.Score != rb.Score {
+				cmp = ra.Score > rb.Score
+			} else if ra.Level != rb.Level {
+				cmp = ra.Level > rb.Level
+			} else if ra.HighFiles != rb.HighFiles {
+				cmp = ra.HighFiles > rb.HighFiles
+			} else if ra.Commits != rb.Commits {
+				cmp = ra.Commits > rb.Commits
+			} else if aChanges, bChanges := a.Added+a.Deleted, b.Added+b.Deleted; aChanges != bChanges {
+				cmp = aChanges > bChanges
+			} else {
+				cmp = a.Name < b.Name
+			}
+		case model.SortCommits:
+			ra, rb := getRisk(a), getRisk(b)
+			if ra.Commits != rb.Commits {
+				cmp = ra.Commits > rb.Commits
+			} else if ra.Authors != rb.Authors {
+				cmp = ra.Authors > rb.Authors
+			} else if ra.Score != rb.Score {
+				cmp = ra.Score > rb.Score
 			} else {
 				cmp = a.Name < b.Name
 			}
@@ -2817,8 +3048,20 @@ func (m *AppModel) renderTreePane(width, height int) string {
 			graphPart = " " + strings.Repeat("■", barLen)
 		}
 
-		rowText := fmt.Sprintf("%s%s%s (%d files, %s%s%s)",
-			fn.prefix, icon, namePart, n.Files, diffPart, pctPart, graphPart)
+		riskPart := ""
+		if m.isRiskActive() {
+			if r, ok := m.nodeRisk(n); ok {
+				if badge := r.Level.Badge(); badge != "" {
+					riskPart += " " + m.styled(m.styleForRiskLevel(r.Level), badge)
+				}
+				if m.riskMode == riskModeFull {
+					riskPart += " " + m.styled(riskMetricStyle, fmt.Sprintf("%dc/%da", r.Commits, r.Authors))
+				}
+			}
+		}
+
+		rowText := fmt.Sprintf("%s%s%s (%d files, %s%s%s)%s",
+			fn.prefix, icon, namePart, n.Files, diffPart, pctPart, graphPart, riskPart)
 
 		if i == m.cursor {
 			rowText = m.styled(cursorStyle, "> "+rowText)
@@ -2846,13 +3089,16 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 
 	lines = append(lines, truncateToWidth(fmt.Sprintf("Path: %s", curr.Path), width))
 	if curr.IsDir {
-		lines = append(lines, fmt.Sprintf("Files: %d  |  Net: %+d", curr.Files, curr.Net))
+		lines = append(lines, truncateToWidth(fmt.Sprintf("Files: %d  |  Net: %+d", curr.Files, curr.Net), width))
 	} else {
 		diffSummary := fmt.Sprintf("%s / %s",
 			m.styled(addedStyle, fmt.Sprintf("+%d", curr.Added)),
 			m.styled(deletedStyle, fmt.Sprintf("-%d", curr.Deleted)),
 		)
 		lines = append(lines, fmt.Sprintf("Diff: %s  |  Net: %+d", diffSummary, curr.Net))
+	}
+	if m.showRiskHeaderLineForHeight(height) {
+		lines = append(lines, m.renderRiskHeaderLine(curr, width))
 	}
 	lines = append(lines, strings.Repeat("─", width))
 
@@ -2863,14 +3109,47 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 
 	if curr.IsDir {
 		if len(curr.FileDiffs) == 0 {
-			lines = append(lines, "  (No direct files in this directory)")
+			var topFiles []rankedRiskFile
+			if m.isRiskActive() {
+				topFiles = m.collectTopRiskFiles(curr)
+			}
+			if len(topFiles) == 0 {
+				if len(lines) < height {
+					lines = append(lines, truncateToWidth("  (No direct files in this directory)", width))
+				}
+			} else if len(lines) < height-1 {
+				lines = append(lines, m.styled(diffMetaStyle, truncateToWidth("Top Risk Files:", width)))
+				for i, f := range topFiles {
+					remaining := height - len(lines)
+					if remaining <= 0 {
+						break
+					}
+					if remaining == 1 && i < len(topFiles)-1 {
+						lines = append(lines, truncateToWidth("  ... (more files truncated)", width))
+						break
+					}
+					lines = append(lines, m.renderDirectoryRiskFileRow(f.diff, f.risk, curr.Path, width))
+				}
+			}
 		} else {
-			for _, f := range curr.FileDiffs {
-				diffInfo := fmt.Sprintf("+%d / -%d", f.Added, f.Deleted)
-				lines = append(lines, fmt.Sprintf("• %s (%s)", f.Path, diffInfo))
-				if len(lines) >= height-1 {
-					lines = append(lines, "  ... (more files truncated)")
+			diffs := make([]model.FileDiff, len(curr.FileDiffs))
+			copy(diffs, curr.FileDiffs)
+			m.sortFileDiffsForDetail(diffs)
+			for i, f := range diffs {
+				remaining := height - len(lines)
+				if remaining <= 0 {
 					break
+				}
+				if remaining == 1 && i < len(diffs)-1 {
+					lines = append(lines, truncateToWidth("  ... (more files truncated)", width))
+					break
+				}
+				if m.isRiskActive() && m.riskReport != nil {
+					r, _ := m.fileRiskByPath(f.Path)
+					lines = append(lines, m.renderDirectoryRiskFileRow(f, r, "", width))
+				} else {
+					diffInfo := fmt.Sprintf("+%d / -%d", f.Added, f.Deleted)
+					lines = append(lines, truncateToWidth(fmt.Sprintf("• %s (%s)", f.Path, diffInfo), width))
 				}
 			}
 		}
@@ -2887,10 +3166,264 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
+func (m *AppModel) styleForRiskLevel(level model.RiskLevel) lipgloss.Style {
+	switch level {
+	case model.RiskHigh:
+		return riskHighStyle
+	case model.RiskMedium:
+		return riskMedStyle
+	default:
+		return riskLowStyle
+	}
+}
+
+func formatCommitAuthorCounts(commits, authors int) string {
+	commitWord := "commits"
+	if commits == 1 {
+		commitWord = "commit"
+	}
+	authorWord := "authors"
+	if authors == 1 {
+		authorWord = "author"
+	}
+	return fmt.Sprintf("%d %s · %d %s", commits, commitWord, authors, authorWord)
+}
+
+func formatFixRevertSummary(fixCommits, revertCommits int) string {
+	var parts []string
+	if fixCommits > 0 {
+		parts = append(parts, fmt.Sprintf("%d fix", fixCommits))
+	}
+	if revertCommits > 0 {
+		parts = append(parts, fmt.Sprintf("%d revert", revertCommits))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatAuthorNamesSummary(names []string, total int) string {
+	if len(names) == 0 {
+		return ""
+	}
+	const maxShow = 3
+	shown := names
+	more := false
+	if len(shown) > maxShow {
+		shown = shown[:maxShow]
+		more = true
+	} else if total > len(shown) {
+		more = true
+	}
+	clean := make([]string, len(shown))
+	for i, n := range shown {
+		clean[i] = sanitizeBlameField(n)
+	}
+	joined := strings.Join(clean, ", ")
+	if more {
+		joined += ", …"
+	}
+	return " (" + joined + ")"
+}
+
+func (m *AppModel) renderRiskHeaderLine(curr *model.TreeNode, width int) string {
+	if m.riskLoading {
+		return m.styled(diffMetaStyle, truncateToWidth("Risk: analyzing...", width))
+	}
+	if m.riskErr != nil {
+		return m.styled(diffMetaStyle, truncateToWidth("Risk: unavailable", width))
+	}
+	r, ok := m.nodeRisk(curr)
+	if !ok {
+		return m.styled(diffMetaStyle, truncateToWidth("Risk: -", width))
+	}
+
+	label := r.Level.String()
+	if label == "" {
+		label = "LOW"
+	}
+	prefixPlain := "Risk: "
+	levelPlain := label
+	if lipgloss.Width(prefixPlain+levelPlain) >= width {
+		return m.styled(m.styleForRiskLevel(r.Level), truncateToWidth(prefixPlain+levelPlain, width))
+	}
+
+	var scorePart string
+	if curr.IsDir {
+		if r.HighFiles > 0 || r.MedFiles > 0 {
+			var counts []string
+			if r.HighFiles > 0 {
+				counts = append(counts, fmt.Sprintf("%d high", r.HighFiles))
+			}
+			if r.MedFiles > 0 {
+				counts = append(counts, fmt.Sprintf("%d med", r.MedFiles))
+			}
+			scorePart = " (" + strings.Join(counts, ", ") + ")"
+		}
+	} else {
+		scorePart = fmt.Sprintf(" (%d)", r.Score)
+	}
+
+	tail := fmt.Sprintf("%s  |  %s%s",
+		scorePart,
+		formatCommitAuthorCounts(r.Commits, r.Authors),
+		formatAuthorNamesSummary(r.AuthorNames, r.Authors),
+	)
+	if fr := formatFixRevertSummary(r.FixCommits, r.RevertCommits); fr != "" {
+		tail += " · " + fr
+	}
+	if m.riskReport != nil && m.riskReport.WindowLabel != "" {
+		tail += "  [" + sanitizeBlameField(m.riskReport.WindowLabel) + "]"
+	}
+
+	availTail := width - lipgloss.Width(prefixPlain+levelPlain)
+	tail = truncateToWidth(tail, availTail)
+	return m.styled(diffMetaStyle, prefixPlain) +
+		m.styled(m.styleForRiskLevel(r.Level), levelPlain) +
+		m.styled(riskMetricStyle, tail)
+}
+
+type rankedRiskFile struct {
+	diff model.FileDiff
+	risk model.NodeRisk
+}
+
+func (m *AppModel) collectTopRiskFiles(dir *model.TreeNode) []rankedRiskFile {
+	if m.riskReport == nil || dir == nil {
+		return nil
+	}
+	var out []rankedRiskFile
+	var walk func(n *model.TreeNode)
+	walk = func(n *model.TreeNode) {
+		if n == nil {
+			return
+		}
+		if !n.IsDir {
+			if r, ok := m.fileRiskByPath(n.Path); ok && r.Level >= model.RiskMedium {
+				out = append(out, rankedRiskFile{
+					diff: model.FileDiff{
+						Path:    n.Path,
+						Added:   n.Added,
+						Deleted: n.Deleted,
+					},
+					risk: r,
+				})
+			}
+			return
+		}
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+	}
+	walk(dir)
+
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.risk.Score != b.risk.Score {
+			return a.risk.Score > b.risk.Score
+		}
+		if a.risk.Commits != b.risk.Commits {
+			return a.risk.Commits > b.risk.Commits
+		}
+		return a.diff.Path < b.diff.Path
+	})
+	return out
+}
+
+func (m *AppModel) sortFileDiffsForDetail(diffs []model.FileDiff) {
+	if !m.isRiskActive() || m.riskReport == nil {
+		return
+	}
+	switch m.opts.SortField {
+	case model.SortRisk:
+		sort.Slice(diffs, func(i, j int) bool {
+			ra, _ := m.fileRiskByPath(diffs[i].Path)
+			rb, _ := m.fileRiskByPath(diffs[j].Path)
+			var cmp bool
+			if ra.Score != rb.Score {
+				cmp = ra.Score > rb.Score
+			} else if ra.Level != rb.Level {
+				cmp = ra.Level > rb.Level
+			} else if ra.Commits != rb.Commits {
+				cmp = ra.Commits > rb.Commits
+			} else if aChanges, bChanges := diffs[i].Added+diffs[i].Deleted, diffs[j].Added+diffs[j].Deleted; aChanges != bChanges {
+				cmp = aChanges > bChanges
+			} else {
+				cmp = diffs[i].Path < diffs[j].Path
+			}
+			if m.opts.Reverse {
+				return !cmp
+			}
+			return cmp
+		})
+	case model.SortCommits:
+		sort.Slice(diffs, func(i, j int) bool {
+			ra, _ := m.fileRiskByPath(diffs[i].Path)
+			rb, _ := m.fileRiskByPath(diffs[j].Path)
+			var cmp bool
+			if ra.Commits != rb.Commits {
+				cmp = ra.Commits > rb.Commits
+			} else if ra.Authors != rb.Authors {
+				cmp = ra.Authors > rb.Authors
+			} else if ra.Score != rb.Score {
+				cmp = ra.Score > rb.Score
+			} else {
+				cmp = diffs[i].Path < diffs[j].Path
+			}
+			if m.opts.Reverse {
+				return !cmp
+			}
+			return cmp
+		})
+	}
+}
+
+func (m *AppModel) renderDirectoryRiskFileRow(f model.FileDiff, r model.NodeRisk, baseDir string, width int) string {
+	displayPath := model.NormalizeRiskFilePath(f.Path)
+	if displayPath == "" {
+		displayPath = filepath.ToSlash(f.Path)
+	}
+	if baseDir != "" {
+		basePrefix := model.NormalizeRiskDirPath(baseDir)
+		if basePrefix != "" {
+			displayPath = strings.TrimPrefix(displayPath, basePrefix+"/")
+		}
+	}
+	displayPath = sanitizeBlameField(displayPath)
+
+	badge := r.Level.Badge()
+	var prefixRendered string
+	prefixWidth := 0
+	if badge != "" {
+		prefixPlain := badge + " "
+		prefixWidth = lipgloss.Width(prefixPlain)
+		prefixRendered = m.styled(m.styleForRiskLevel(r.Level), badge) + " "
+	} else {
+		prefixPlain := "• "
+		prefixWidth = lipgloss.Width(prefixPlain)
+		prefixRendered = prefixPlain
+	}
+
+	tail := fmt.Sprintf("%s (+%d / -%d)", displayPath, f.Added, f.Deleted)
+	if r.Commits > 0 || r.Authors > 0 || r.FixCommits > 0 || r.RevertCommits > 0 {
+		churn := "  " + formatCommitAuthorCounts(r.Commits, r.Authors)
+		if fr := formatFixRevertSummary(r.FixCommits, r.RevertCommits); fr != "" {
+			churn += " · " + fr
+		}
+		tail += churn
+	}
+
+	if width <= prefixWidth {
+		if badge != "" {
+			return m.styled(m.styleForRiskLevel(r.Level), truncateToWidth(badge, width))
+		}
+		return truncateToWidth(prefixRendered, width)
+	}
+	return prefixRendered + truncateToWidth(tail, width-prefixWidth)
+}
+
 func (m *AppModel) renderDetailViewportAndPanel(width, height int) []string {
 	// Keep viewport synchronized in case View is called directly in tests without WindowSizeMsg.
 	panelHeight := m.commitDetailPanelHeight(height)
-	vpHeight := height - detailHeaderLines - panelHeight
+	vpHeight := height - m.detailHeaderLineCountForHeight(m.currentNode(), height) - panelHeight
 	if vpHeight < 1 {
 		vpHeight = 1
 	}
@@ -3127,8 +3660,22 @@ func (m *AppModel) renderFooter() string {
 		if logEnabled {
 			parts = append(parts, "[l/L] Log")
 		}
-		parts = append(parts, "[o/O] All", "[s] Sort", "[p] %", "[g] Graph", "[/] Filter", "[?] Help", "[q] Quit")
+		parts = append(parts, "[o/O] All", "[s] Sort", "[p] %", "[g] Graph")
+		if m.opts.RiskLoader != nil {
+			switch m.riskMode {
+			case riskModeBadge:
+				parts = append(parts, "[c] Risk:badge")
+			case riskModeFull:
+				parts = append(parts, "[c] Risk:full")
+			default:
+				parts = append(parts, "[c] Risk")
+			}
+		}
+		parts = append(parts, "[/] Filter", "[?] Help", "[q] Quit")
 		bar = fmt.Sprintf(" %s  |  %s", sortText, strings.Join(parts, "  "))
+		if m.riskLoading && m.isRiskActive() {
+			bar += "  |  Analyzing risk..."
+		}
 	}
 	maxBarWidth := m.width
 	if !m.opts.NoColor && maxBarWidth > 2 {
@@ -3142,45 +3689,182 @@ func (m *AppModel) renderFooter() string {
 	return statusBarStyle.Width(m.width).Render(bar)
 }
 
+func helpPageBodyLines(page int) []string {
+	if page == helpPageRisk {
+		return []string{
+			"Activation & Display (c key in Tree pane):",
+			"  Off (default)  Original UI; zero startup history-walk cost",
+			"  Badge          [!] HIGH / [~] MED + right-pane Risk line & Top Risk Files",
+			"  Badge+Churn    Adds Nc/Na counts in Tree pane (cached after first load)",
+			"  While active, s sort cycle includes risk and commits (resets to added on Off).",
+			"",
+			"Analyzed History (non-merge commits only, uniform across all files):",
+			"  Commit range   From..To / ... commits in range",
+			"  Working Tree   HEAD history from last 90 days (capped at 200 non-merge commits)",
+			"",
+			"File Risk Score (additive, max 14 pts):",
+			"  Commits        2-3 (+1), 4-5 (+2), 6+ (+3)",
+			"  Authors        2 (+2), 3+ (+3)  [deduped by lowercase email]",
+			"  Fix commits    1 (+2), 2+ (+3)  [subject: fix/fixes/fixed/bugfix/bug/hotfix]",
+			"  Revert         1+ (+3)          [subject: Revert.../revert/reverted/rollback;",
+			"                                   not double-counted as fix]",
+			"  Diff lines     100-299 (+1), 300+ (+2)  [Added + Deleted]",
+			"",
+			"Risk Tiers:",
+			"  HIGH           score >= 6   [!]",
+			"  MED            score 3-5    [~]",
+			"  LOW            score 0-2    (no badge)",
+			"",
+			"Directory Rollup:",
+			"  Counts         Unique commits / authors / fix / revert across descendant files",
+			"  Score & Tier   Max descendant file risk (bubbles up to parent dirs)",
+			"  Right Pane     Shows HIGH / MED file counts and Top Risk Files",
+			"",
+			"Reference: docs/tui-risk-guide.md",
+		}
+	}
+	return []string{
+		"Navigation (Tree Pane):",
+		"  ↑, k          Move cursor up",
+		"  ↓, j          Move cursor down",
+		"  Space, Enter  Expand / collapse directory",
+		"  →             Expand directory",
+		"  ←, h          Collapse directory or step to parent",
+		"  o             Expand all directories",
+		"  O             Collapse all directories (except root)",
+		"",
+		"Focus & Detail Navigation (Diff / Blame / Log Pane):",
+		"  Tab           Switch focus between Tree and Diff/Blame/Log (fixed >=160 cols)",
+		"  ↑, k / ↓, j   Move line cursor up / down (bold active line)",
+		"  [, ]          Jump to prev / next hunk (Diff)",
+		"  S-↑, K/S-↓, J Jump to prev / next block with same commit ID (Blame)",
+		"  h             Toggle same-commit highlight (Blame)",
+		"  u, d          Move half page up / down",
+		"  PgUp, PgDn    Move full page up / down",
+		"  g, G          Jump to first / last line",
+		"  Space         Toggle commit detail panel (Diff / Blame / Oneline Log)",
+		"  /             Search in Diff / Blame / Log pane",
+		"  n, N          Jump to next / previous search match",
+		"  Esc           Clear search / return focus to Tree pane",
+		"",
+		"Display & Options:",
+		"  b             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)",
+		"  B             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)",
+		"  l             Toggle one-line commit log (Normal / Blame / Detail ⇄ Log)",
+		"  L             Toggle detailed commit log (Normal / Blame / Log ⇄ Detail)",
+		"  s             Cycle sort (added, deleted, net, percent, files, path;",
+		"                +risk, commits when Risk is ON)",
+		"  p             Toggle percentage column",
+		"  g             Toggle bar graph column (in Tree pane)",
+		"  c             Cycle risk display (Off → Badge → Badge+Churn) in Tree pane",
+		"  /             Filter tree by path (Tree) / Search content (Detail)",
+		"  Esc           Clear filter / close modal",
+		"  ?             Toggle this help modal",
+		"  q, Ctrl+C     Quit application",
+	}
+}
+
+func (m *AppModel) renderHelpTabBar(activePage, innerWidth int) []string {
+	const tabInnerWidth = 18
+	tabs := []struct {
+		page  int
+		label string
+	}{
+		{page: helpPageKeys, label: "  1 Keybindings   "},
+		{page: helpPageRisk, label: "  2 Risk Scoring  "},
+	}
+
+	topLine := strings.Repeat("─", tabInnerWidth)
+	openBottom := "╯" + strings.Repeat(" ", tabInnerWidth) + "╰"
+	closedBottom := "┴" + topLine + "┴"
+
+	var row0, row1, row2 strings.Builder
+	row0.WriteString(m.styled(helpTabInactiveStyle, "  "))
+	row1.WriteString(m.styled(helpTabInactiveStyle, "  "))
+	row2.WriteString(m.styled(helpTabInactiveStyle, "──"))
+
+	usedWidth := 2
+	for i, tab := range tabs {
+		if i > 0 {
+			row0.WriteString(m.styled(helpTabInactiveStyle, " "))
+			row1.WriteString(m.styled(helpTabInactiveStyle, " "))
+			row2.WriteString(m.styled(helpTabInactiveStyle, "─"))
+			usedWidth++
+		}
+		isActive := activePage == tab.page
+		borderStyle := helpTabInactiveStyle
+		labelStyle := helpTabInactiveStyle
+		if isActive {
+			borderStyle = helpTabActiveBorderStyle
+			labelStyle = helpTabActiveLabelStyle
+		}
+		label := padRightToWidth(tab.label, tabInnerWidth)
+		row0.WriteString(m.styled(borderStyle, "╭"+topLine+"╮"))
+		row1.WriteString(m.styled(borderStyle, "│"))
+		row1.WriteString(m.styled(labelStyle, label))
+		row1.WriteString(m.styled(borderStyle, "│"))
+		if isActive {
+			row2.WriteString(m.styled(borderStyle, openBottom))
+		} else {
+			row2.WriteString(m.styled(helpTabInactiveStyle, closedBottom))
+		}
+		usedWidth += tabInnerWidth + 2
+	}
+
+	if rightFill := innerWidth - usedWidth; rightFill > 0 {
+		row0.WriteString(m.styled(helpTabInactiveStyle, strings.Repeat(" ", rightFill)))
+		row1.WriteString(m.styled(helpTabInactiveStyle, strings.Repeat(" ", rightFill)))
+		row2.WriteString(m.styled(helpTabInactiveStyle, strings.Repeat("─", rightFill)))
+	}
+
+	return []string{row0.String(), row1.String(), row2.String()}
+}
+
 func (m *AppModel) renderHelpOverlay(background string) string {
-	helpText := `git-dirstat Interactive TUI Help
+	const (
+		title  = "git-dirstat Interactive TUI Help"
+		footer = "[Tab / ← / → / 1 / 2] Switch tab   [Esc / ?] Close"
+	)
 
-Navigation (Tree Pane):
-  ↑, k          Move cursor up
-  ↓, j          Move cursor down
-  Space, Enter  Expand / collapse directory
-  →             Expand directory
-  ←, h          Collapse directory or step to parent
-  o             Expand all directories
-  O             Collapse all directories (except root)
+	innerWidth := 45
+	if w := lipgloss.Width(title); w > innerWidth {
+		innerWidth = w
+	}
+	if w := lipgloss.Width(footer); w > innerWidth {
+		innerWidth = w
+	}
+	bodyHeight := 0
+	for p := 0; p < helpPageCount; p++ {
+		lines := helpPageBodyLines(p)
+		if len(lines) > bodyHeight {
+			bodyHeight = len(lines)
+		}
+		for _, line := range lines {
+			if w := lipgloss.Width(line); w > innerWidth {
+				innerWidth = w
+			}
+		}
+	}
 
-Focus & Detail Navigation (Diff / Blame / Log Pane):
-  Tab           Switch focus between Tree and Diff/Blame/Log (fixed >=160 cols)
-  ↑, k / ↓, j   Move line cursor up / down (bold active line)
-  [, ]          Jump to prev / next hunk (Diff)
-  S-↑, K/S-↓, J Jump to prev / next block with same commit ID (Blame)
-  h             Toggle same-commit highlight (Blame)
-  u, d          Move half page up / down
-  PgUp, PgDn    Move full page up / down
-  g, G          Jump to first / last line
-  Space         Toggle commit detail panel (Diff / Blame / Oneline Log)
-  /             Search in Diff / Blame / Log pane
-  n, N          Jump to next / previous search match
-  Esc           Clear search / return focus to Tree pane
+	blankLine := m.styled(helpBodyStyle, strings.Repeat(" ", innerWidth))
+	rows := make([]string, 0, bodyHeight+8)
+	rows = append(rows, m.styled(helpTitleStyle, padRightToWidth(title, innerWidth)))
+	rows = append(rows, blankLine)
+	rows = append(rows, m.renderHelpTabBar(m.helpPage, innerWidth)...)
+	rows = append(rows, blankLine)
 
-Display & Options:
-  b             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)
-  B             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)
-  l             Toggle one-line commit log (Normal / Blame / Detail ⇄ Log)
-  L             Toggle detailed commit log (Normal / Blame / Log ⇄ Detail)
-  s             Cycle sort field (added, deleted, net, percent, files, path)
-  p             Toggle percentage column
-  g             Toggle bar graph column (in Tree pane)
-  /             Filter tree by path (Tree) / Search content (Detail)
-  Esc           Clear filter / close modal
-  ?             Toggle this help modal
-  q, Ctrl+C     Quit application
-`
+	bodyLines := helpPageBodyLines(m.helpPage)
+	for i := 0; i < bodyHeight; i++ {
+		line := ""
+		if i < len(bodyLines) {
+			line = bodyLines[i]
+		}
+		rows = append(rows, m.styled(helpBodyStyle, padRightToWidth(line, innerWidth)))
+	}
+	rows = append(rows, blankLine)
+	rows = append(rows, m.styled(helpFooterStyle, padRightToWidth(footer, innerWidth)))
+
+	helpText := strings.Join(rows, "\n")
 
 	if m.opts.NoColor {
 		modal := lipgloss.NewStyle().

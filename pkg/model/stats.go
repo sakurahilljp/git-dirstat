@@ -9,6 +9,7 @@ const (
 	SortPercent = "percent"
 	SortCommits = "commits"
 	SortChurn   = "churn"
+	SortRisk    = "risk"
 )
 
 const (

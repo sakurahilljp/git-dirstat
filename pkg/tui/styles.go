@@ -60,6 +60,20 @@ var (
 	deletedStyle = lipgloss.NewStyle().
 			Foreground(colorRed)
 
+	riskHighStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(colorRed)
+
+	riskMedStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("214"))
+
+	riskLowStyle = lipgloss.NewStyle().
+			Foreground(colorSecondary)
+
+	riskMetricStyle = lipgloss.NewStyle().
+			Foreground(colorSecondary)
+
 	// Detail Pane Styles
 	detailHeaderStyle = lipgloss.NewStyle().
 				Bold(true).
@@ -156,9 +170,38 @@ var (
 			Foreground(colorSecondary)
 
 	// Overlay / Help Modal Styles
+	helpModalBg = lipgloss.Color("235")
+
 	helpModalStyle = lipgloss.NewStyle().
 			Border(lipgloss.DoubleBorder()).
 			BorderForeground(colorPrimary).
-			Background(lipgloss.Color("235")).
+			Background(helpModalBg).
 			Padding(1, 2)
+
+	helpTitleStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("15")).
+			Background(helpModalBg)
+
+	helpTabActiveBorderStyle = lipgloss.NewStyle().
+					Bold(true).
+					Foreground(colorPrimary).
+					Background(helpModalBg)
+
+	helpTabActiveLabelStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("15")).
+				Background(helpModalBg)
+
+	helpTabInactiveStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("244")).
+				Background(helpModalBg)
+
+	helpBodyStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("252")).
+			Background(helpModalBg)
+
+	helpFooterStyle = lipgloss.NewStyle().
+			Foreground(colorSecondary).
+			Background(helpModalBg)
 )

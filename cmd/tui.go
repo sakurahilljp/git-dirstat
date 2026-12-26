@@ -128,6 +128,14 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 	}
 	defer func() { _ = logProvider.Close() }()
 
+	riskProvider, err := gitutil.NewRiskProvider(resolved, repoCtx.RepoRoot, gitutil.RiskOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = riskProvider.Close() }()
+
+	fileChanges := collectTreeFileChanges(report.Root)
+
 	return tui.Run(report, tui.Options{
 		ShowPercent:   cfg.ShowPercent,
 		ShowGraph:     cfg.ShowGraph,
@@ -140,5 +148,29 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		LogLoader:     logProvider.Load,
 		LogRangeLabel: logProvider.RangeLabel(),
 		RangeLabel:    gitutil.FormatComparisonRange(repoCtx.Repo, cfg.CommitOpts, resolved),
+		RiskLoader: func() (model.RiskReport, error) {
+			return riskProvider.Load(fileChanges)
+		},
 	})
+}
+
+func collectTreeFileChanges(root *model.TreeNode) map[string]int {
+	changes := make(map[string]int)
+	var walk func(n *model.TreeNode)
+	walk = func(n *model.TreeNode) {
+		if n == nil {
+			return
+		}
+		if !n.IsDir {
+			if p := model.NormalizeRiskFilePath(n.Path); p != "" {
+				changes[p] = n.Added + n.Deleted
+			}
+			return
+		}
+		for _, child := range n.Children {
+			walk(child)
+		}
+	}
+	walk(root)
+	return changes
 }
