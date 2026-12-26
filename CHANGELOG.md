@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Display resolved comparison range and branch/tag annotations in the TUI top header via `gitutil.FormatComparisonRange` and `tui.Options.RangeLabel` (`Working Tree (main)`, `v0.9.0..v0.10.0`, `main...feature`, detached HEAD/SHA shortening, ANSI sanitization, and width-safe truncation) (`pkg/gitutil/resolver.go`, `cmd/tui.go`, `pkg/tui/app.go`, `pkg/tui/styles.go`).
+- Added Diff hunk navigation keybindings `]` (next hunk) and `[` (previous hunk) with wrap-around, viewport top alignment, footer hint (`[[/]] Hunk`), and help modal documentation (`pkg/tui/app.go`).
+
+### Changed
+- Switching between `Diff` and `Blame` / `Blame+Date` (`b` / `B`) now synchronizes the cursor to the corresponding source line number (preferring exact matches, falling back to nearest line, honoring deleted files, centering viewport context, and deferring across async loads) instead of resetting to line 0 (`pkg/tui/app.go`). Active right-pane search queries still take precedence.
+
 ## [0.10.0] - 2026-12-26
 
 ### Changed

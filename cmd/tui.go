@@ -139,5 +139,6 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		CommitLoader:  blameProvider.LoadCommit,
 		LogLoader:     logProvider.Load,
 		LogRangeLabel: logProvider.RangeLabel(),
+		RangeLabel:    gitutil.FormatComparisonRange(repoCtx.Repo, cfg.CommitOpts, resolved),
 	})
 }

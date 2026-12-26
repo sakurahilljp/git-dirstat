@@ -22,6 +22,10 @@ var (
 	headerInfoStyle = lipgloss.NewStyle().
 			Foreground(colorSecondary)
 
+	headerRangeStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("252"))
+
 	// Tree Pane Styles
 	paneStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).

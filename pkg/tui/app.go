@@ -43,6 +43,9 @@ type Options struct {
 	// LogRangeLabel optionally describes the commit-diff log range (e.g. "abc1234..def5678")
 	// shown in the right-pane header when Log view is active.
 	LogRangeLabel string
+	// RangeLabel optionally describes the comparison range (e.g. "Working Tree (main)" or
+	// "v0.9.0..v0.10.0") shown in the top TUI header.
+	RangeLabel string
 }
 
 type paneFocus int
@@ -143,8 +146,22 @@ const (
 )
 
 type detailLogicalLine struct {
-	commitKind detailLineCommitKind
-	commitHash string
+	commitKind   detailLineCommitKind
+	commitHash   string
+	diffKind     diffLineKind
+	oldLineNo    int
+	newLineNo    int
+	sourceLineNo int
+}
+
+type pendingLineSync struct {
+	active        bool
+	toBlame       bool // true: Diff->Blame, false: Blame->Diff
+	oldLineNo     int
+	newLineNo     int
+	sourceLineNo  int
+	fromDeleted   bool
+	fromTopCursor bool
 }
 
 type textSpan struct {
@@ -229,6 +246,7 @@ type AppModel struct {
 	detailSearchPrevCursor   int
 	detailSearchAnchorCursor int
 	detailSearchPendingJump  bool
+	pendingLineSync          pendingLineSync
 }
 
 var defaultSortFields = []string{
@@ -511,6 +529,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.detailLineRowStart = nil
 		m.detailLineRowEnd = nil
 		m.clearDetailSearch()
+		m.pendingLineSync = pendingLineSync{}
 		m.resetCommitDetailState()
 		m.detailViewport.SetContent("")
 		m.detailViewport.SetYOffset(0)
@@ -536,6 +555,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 			m.detailLineRowStart = nil
 			m.detailLineRowEnd = nil
 			m.clearDetailSearch()
+			m.pendingLineSync = pendingLineSync{}
 			m.resetCommitDetailState()
 			m.detailViewport.SetYOffset(0)
 		}
@@ -553,6 +573,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 	if pathChanged {
 		m.detailCursor = 0
 		m.clearDetailSearch()
+		m.pendingLineSync = pendingLineSync{}
 		m.resetCommitDetailState()
 		m.syncDetailLayout()
 	}
@@ -689,6 +710,7 @@ func (m *AppModel) setLogMode(next logMode) tea.Cmd {
 	}
 	if modeChanged {
 		m.detailCursor = 0
+		m.pendingLineSync = pendingLineSync{}
 		if next == logModeDetail || next == logModeNone || prev == logModeNone {
 			m.resetCommitDetailState()
 		}
@@ -815,7 +837,8 @@ func (m *AppModel) setBlameMode(showBlame, showDate bool) tea.Cmd {
 		return nil
 	}
 	curr := m.currentNode()
-	if m.logMode != logModeNone {
+	fromLog := m.logMode != logModeNone
+	if fromLog {
 		if curr == nil || curr.IsDir {
 			return nil
 		}
@@ -828,9 +851,40 @@ func (m *AppModel) setBlameMode(showBlame, showDate bool) tea.Cmd {
 		m.syncDetailLayout()
 	}
 	wasBlame := m.showBlame
+	modeKindChanged := wasBlame != showBlame
+
+	var syncReq pendingLineSync
+	if !fromLog && modeKindChanged && m.detailSearchQuery == "" && curr != nil && !curr.IsDir && m.detailCursor >= 0 && m.detailCursor < len(m.detailLines) {
+		curLine := m.detailLines[m.detailCursor]
+		if showBlame {
+			if curLine.oldLineNo > 0 || curLine.newLineNo > 0 {
+				syncReq = pendingLineSync{
+					active:    true,
+					toBlame:   true,
+					oldLineNo: curLine.oldLineNo,
+					newLineNo: curLine.newLineNo,
+				}
+			}
+		} else if curLine.sourceLineNo > 0 {
+			fromDeleted := false
+			if bEntry, ok := m.blameCache[curr.Path]; ok && bEntry.err == nil {
+				fromDeleted = bEntry.blame.IsDeleted
+			}
+			syncReq = pendingLineSync{
+				active:        true,
+				toBlame:       false,
+				sourceLineNo:  curLine.sourceLineNo,
+				fromDeleted:   fromDeleted,
+				fromTopCursor: m.detailCursor == 0,
+			}
+		}
+	}
+	if fromLog || modeKindChanged {
+		m.pendingLineSync = pendingLineSync{}
+	}
+
 	m.showBlame = showBlame
 	m.opts.ShowBlameDate = showDate
-	modeKindChanged := wasBlame != showBlame
 	if modeKindChanged {
 		m.detailCursor = 0
 	}
@@ -841,20 +895,36 @@ func (m *AppModel) setBlameMode(showBlame, showDate bool) tea.Cmd {
 			m.blameLoadingPath = ""
 		}
 		m.refreshDetailViewport(true)
-		jumpCmd := m.applyDetailSearchAfterModeChange(modeKindChanged, m.diffLoading)
+		var postCmd tea.Cmd
+		if m.detailSearchQuery != "" {
+			postCmd = m.applyDetailSearchAfterModeChange(modeKindChanged, m.diffLoading)
+		} else if syncReq.active {
+			m.pendingLineSync = syncReq
+			if !m.diffLoading {
+				postCmd = m.applyPendingLineSync()
+			}
+		}
 		m.ensureDetailCursorVisible()
 		var commitCmd tea.Cmd
 		if m.showCommitDetail {
 			commitCmd = m.ensureSelectedCommitLoaded()
 		}
-		return batchCmds(jumpCmd, commitCmd)
+		return batchCmds(postCmd, commitCmd)
 	}
 	blameCmd := m.ensureBlameLoaded(curr)
 	m.refreshDetailViewport(modeKindChanged)
-	jumpCmd := m.applyDetailSearchAfterModeChange(modeKindChanged, m.blameLoading)
+	var postCmd tea.Cmd
+	if m.detailSearchQuery != "" {
+		postCmd = m.applyDetailSearchAfterModeChange(modeKindChanged, m.blameLoading)
+	} else if syncReq.active {
+		m.pendingLineSync = syncReq
+		if !m.blameLoading {
+			postCmd = m.applyPendingLineSync()
+		}
+	}
 	m.ensureDetailCursorVisible()
 	commitCmd := m.ensureSelectedCommitLoaded()
-	return batchCmds(blameCmd, jumpCmd, commitCmd)
+	return batchCmds(blameCmd, postCmd, commitCmd)
 }
 
 func (m *AppModel) toggleBlame() tea.Cmd {
@@ -917,6 +987,7 @@ func (m *AppModel) toggleCommitDetail() tea.Cmd {
 }
 
 func (m *AppModel) moveDetailCursor(delta int) tea.Cmd {
+	m.pendingLineSync = pendingLineSync{}
 	if len(m.detailLines) == 0 {
 		m.detailCursor = 0
 		return nil
@@ -940,6 +1011,7 @@ func (m *AppModel) moveDetailCursor(delta int) tea.Cmd {
 }
 
 func (m *AppModel) setDetailCursor(index int) tea.Cmd {
+	m.pendingLineSync = pendingLineSync{}
 	if len(m.detailLines) == 0 {
 		m.detailCursor = 0
 		return nil
@@ -1019,6 +1091,255 @@ func (m *AppModel) jumpSameCommitBlock(dir int) tea.Cmd {
 		targetIdx = (curBlockIdx - 1 + len(starts)) % len(starts)
 	}
 	return m.setDetailCursor(starts[targetIdx])
+}
+
+func (m *AppModel) isDiffViewActive() bool {
+	if (m.showBlame && m.opts.BlameLoader != nil) || (m.logMode != logModeNone && m.opts.LogLoader != nil) || m.opts.DiffLoader == nil {
+		return false
+	}
+	curr := m.currentNode()
+	return curr != nil && !curr.IsDir
+}
+
+func diffHunkStarts(lines []detailLogicalLine) []int {
+	var starts []int
+	for i, l := range lines {
+		if l.diffKind == diffLineHunkHeader {
+			starts = append(starts, i)
+		}
+	}
+	return starts
+}
+
+func (m *AppModel) jumpDiffHunk(dir int) tea.Cmd {
+	if !m.isDiffViewActive() || len(m.detailLines) == 0 {
+		return nil
+	}
+	hunks := diffHunkStarts(m.detailLines)
+	if len(hunks) == 0 {
+		return nil
+	}
+
+	var target int
+	if dir >= 0 {
+		target = hunks[0]
+		for _, idx := range hunks {
+			if idx > m.detailCursor {
+				target = idx
+				break
+			}
+		}
+	} else {
+		target = hunks[len(hunks)-1]
+		for i := len(hunks) - 1; i >= 0; i-- {
+			if hunks[i] < m.detailCursor {
+				target = hunks[i]
+				break
+			}
+		}
+	}
+
+	cmd := m.setDetailCursor(target)
+	m.alignDetailCursorNearTop()
+	m.ensureDetailCursorVisible()
+	return cmd
+}
+
+func (m *AppModel) alignDetailCursorNearTop() {
+	if len(m.detailLineRowStart) == 0 || m.detailCursor < 0 || m.detailCursor >= len(m.detailLineRowStart) {
+		return
+	}
+	vpHeight := m.detailViewport.Height
+	if vpHeight <= 0 {
+		return
+	}
+	startRow := m.detailLineRowStart[m.detailCursor]
+	maxOff := m.detailViewport.TotalLineCount() - vpHeight
+	if maxOff < 0 {
+		maxOff = 0
+	}
+	if startRow > maxOff {
+		startRow = maxOff
+	}
+	if startRow < 0 {
+		startRow = 0
+	}
+	m.detailViewport.SetYOffset(startRow)
+}
+
+func (m *AppModel) centerDetailCursor() {
+	if len(m.detailLineRowStart) == 0 || m.detailCursor < 0 || m.detailCursor >= len(m.detailLineRowStart) {
+		return
+	}
+	vpHeight := m.detailViewport.Height
+	if vpHeight <= 0 {
+		return
+	}
+	startRow := m.detailLineRowStart[m.detailCursor]
+	targetOff := startRow - vpHeight/3
+	if targetOff < 0 {
+		targetOff = 0
+	}
+	maxOff := m.detailViewport.TotalLineCount() - vpHeight
+	if maxOff < 0 {
+		maxOff = 0
+	}
+	if targetOff > maxOff {
+		targetOff = maxOff
+	}
+	m.detailViewport.SetYOffset(targetOff)
+}
+
+func findBlameIndexForSync(sourceLines []model.SourceBlameLine, isDeleted bool, oldLineNo, newLineNo int) (int, bool) {
+	target := newLineNo
+	if isDeleted {
+		target = oldLineNo
+	}
+	if target <= 0 || len(sourceLines) == 0 {
+		return 0, false
+	}
+
+	bestIdx := 0
+	bestDist := -1
+	for i, sl := range sourceLines {
+		if sl.LineNo == target {
+			return i, true
+		}
+		dist := sl.LineNo - target
+		if dist < 0 {
+			dist = -dist
+		}
+		if bestDist < 0 || dist < bestDist {
+			bestDist = dist
+			bestIdx = i
+		}
+	}
+	return bestIdx, true
+}
+
+func findDiffIndexForSync(lines []detailLogicalLine, targetLine int, useOld bool, fromTopCursor bool) (int, bool) {
+	if targetLine <= 0 || len(lines) == 0 {
+		return 0, false
+	}
+
+	if !useOld {
+		for i, l := range lines {
+			if (l.diffKind == diffLineAdded || l.diffKind == diffLineContext) && l.newLineNo == targetLine {
+				return i, true
+			}
+		}
+		for i, l := range lines {
+			if l.diffKind == diffLineDeleted && l.newLineNo == targetLine {
+				return i, true
+			}
+		}
+		for i, l := range lines {
+			if l.diffKind == diffLineHunkHeader && l.newLineNo == targetLine {
+				return i, true
+			}
+		}
+	} else {
+		for i, l := range lines {
+			if (l.diffKind == diffLineDeleted || l.diffKind == diffLineContext) && l.oldLineNo == targetLine {
+				return i, true
+			}
+		}
+		for i, l := range lines {
+			if l.diffKind == diffLineHunkHeader && l.oldLineNo == targetLine {
+				return i, true
+			}
+		}
+	}
+
+	if fromTopCursor {
+		return 0, false
+	}
+
+	bestIdx := 0
+	bestDist := -1
+	bestIsContent := false
+	for i, l := range lines {
+		var isContent bool
+		switch l.diffKind {
+		case diffLineAdded, diffLineContext, diffLineDeleted:
+			isContent = true
+		case diffLineHunkHeader:
+			isContent = false
+		default:
+			continue
+		}
+		ln := l.newLineNo
+		if useOld {
+			ln = l.oldLineNo
+		}
+		if ln <= 0 {
+			continue
+		}
+		dist := ln - targetLine
+		if dist < 0 {
+			dist = -dist
+		}
+		if bestDist < 0 || dist < bestDist || (dist == bestDist && isContent && !bestIsContent) {
+			bestDist = dist
+			bestIdx = i
+			bestIsContent = isContent
+		}
+	}
+	if bestDist < 0 {
+		return 0, false
+	}
+	return bestIdx, true
+}
+
+func (m *AppModel) applyPendingLineSync() tea.Cmd {
+	if !m.pendingLineSync.active {
+		return nil
+	}
+	req := m.pendingLineSync
+	m.pendingLineSync = pendingLineSync{}
+	if m.detailSearchQuery != "" {
+		return nil
+	}
+
+	curr := m.currentNode()
+	if curr == nil || curr.IsDir {
+		return nil
+	}
+
+	target := 0
+	matched := false
+	if req.toBlame {
+		if !m.showBlame {
+			return nil
+		}
+		bEntry, ok := m.blameCache[curr.Path]
+		if !ok || bEntry.err != nil || bEntry.blame.IsBinary || bEntry.blame.Skipped || len(bEntry.blame.SourceLines) == 0 {
+			return nil
+		}
+		target, matched = findBlameIndexForSync(bEntry.blame.SourceLines, bEntry.blame.IsDeleted, req.oldLineNo, req.newLineNo)
+	} else {
+		if m.showBlame || m.logMode != logModeNone || len(m.detailLines) == 0 {
+			return nil
+		}
+		target, matched = findDiffIndexForSync(m.detailLines, req.sourceLineNo, req.fromDeleted, req.fromTopCursor)
+	}
+
+	if !matched {
+		return nil
+	}
+	if target < 0 {
+		target = 0
+	}
+	if len(m.detailLines) > 0 && target >= len(m.detailLines) {
+		target = len(m.detailLines) - 1
+	}
+	if target != m.detailCursor {
+		m.detailCursor = target
+		m.refreshDetailViewport(false)
+	}
+	m.centerDetailCursor()
+	m.ensureDetailCursorVisible()
+	return m.ensureSelectedCommitLoaded()
 }
 
 func (m *AppModel) isBlameViewActive() bool {
@@ -1565,11 +1886,14 @@ func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 
 	m.detailLines = make([]detailLogicalLine, len(sourceLines))
 	for i, sl := range sourceLines {
+		line := detailLogicalLine{sourceLineNo: sl.LineNo}
 		if sl.IsLocal {
-			m.detailLines[i] = detailLogicalLine{commitKind: commitKindLocal}
+			line.commitKind = commitKindLocal
 		} else if sl.Blame.FullHash != "" {
-			m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: sl.Blame.FullHash}
+			line.commitKind = commitKindCommit
+			line.commitHash = sl.Blame.FullHash
 		}
+		m.detailLines[i] = line
 	}
 	m.clampDetailCursor()
 
@@ -1718,30 +2042,66 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 			}
 
 			switch kind {
+			case diffLineHunkHeader:
+				m.detailLines[i] = detailLogicalLine{
+					diffKind:  kind,
+					oldLineNo: oldLine,
+					newLineNo: newLine,
+				}
 			case diffLineContext:
+				if i == len(rawLines)-1 && clean == "" {
+					// Trailing empty element produced by splitting a diff ending in '\n';
+					// do not treat it as a real source line during line-number sync.
+					kinds[i] = diffLineMeta
+					m.detailLines[i] = detailLogicalLine{diffKind: diffLineMeta}
+					continue
+				}
+				line := detailLogicalLine{
+					diffKind:  kind,
+					oldLineNo: oldLine,
+					newLineNo: newLine,
+				}
 				if hasBlame {
 					if idx := oldLine - 1; idx >= 0 && idx < len(blameData.OldLines) && blameData.OldLines[idx].FullHash != "" {
-						m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: blameData.OldLines[idx].FullHash}
+						line.commitKind = commitKindCommit
+						line.commitHash = blameData.OldLines[idx].FullHash
 					}
 				}
+				m.detailLines[i] = line
 				oldLine++
 				newLine++
 			case diffLineDeleted:
+				line := detailLogicalLine{
+					diffKind:  kind,
+					oldLineNo: oldLine,
+					newLineNo: newLine,
+				}
 				if hasBlame {
 					if idx := oldLine - 1; idx >= 0 && idx < len(blameData.OldLines) && blameData.OldLines[idx].FullHash != "" {
-						m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: blameData.OldLines[idx].FullHash}
+						line.commitKind = commitKindCommit
+						line.commitHash = blameData.OldLines[idx].FullHash
 					}
 				}
+				m.detailLines[i] = line
 				oldLine++
 			case diffLineAdded:
+				line := detailLogicalLine{
+					diffKind:  kind,
+					oldLineNo: 0,
+					newLineNo: newLine,
+				}
 				if hasBlame {
 					if blameData.IsWorkingTree {
-						m.detailLines[i] = detailLogicalLine{commitKind: commitKindLocal}
+						line.commitKind = commitKindLocal
 					} else if idx := newLine - 1; idx >= 0 && idx < len(blameData.NewLines) && blameData.NewLines[idx].FullHash != "" {
-						m.detailLines[i] = detailLogicalLine{commitKind: commitKindCommit, commitHash: blameData.NewLines[idx].FullHash}
+						line.commitKind = commitKindCommit
+						line.commitHash = blameData.NewLines[idx].FullHash
 					}
 				}
+				m.detailLines[i] = line
 				newLine++
+			default:
+				m.detailLines[i] = detailLogicalLine{diffKind: kind}
 			}
 		}
 
@@ -1819,7 +2179,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.renderActiveDetail(msg.path, m.diffCache[msg.path], true)
-		jumpCmd := m.applyPendingDetailSearchJump()
+		var jumpCmd tea.Cmd
+		if m.detailSearchQuery != "" {
+			jumpCmd = m.applyPendingDetailSearchJump()
+		} else if !m.showBlame && m.pendingLineSync.active && !m.pendingLineSync.toBlame {
+			jumpCmd = m.applyPendingLineSync()
+		}
 		m.ensureDetailCursorVisible()
 		return m, batchCmds(jumpCmd, m.ensureSelectedCommitLoaded())
 
@@ -1844,7 +2209,11 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showBlame || m.showCommitDetail {
 			m.refreshDetailViewport(false)
 			if m.showBlame {
-				jumpCmd = m.applyPendingDetailSearchJump()
+				if m.detailSearchQuery != "" {
+					jumpCmd = m.applyPendingDetailSearchJump()
+				} else if m.pendingLineSync.active && m.pendingLineSync.toBlame {
+					jumpCmd = m.applyPendingLineSync()
+				}
 			}
 			m.ensureDetailCursorVisible()
 		}
@@ -2026,6 +2395,10 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.jumpSameCommitBlock(-1)
 	case "shift+down", "J":
 		return m, m.jumpSameCommitBlock(1)
+	case "[":
+		return m, m.jumpDiffHunk(-1)
+	case "]":
+		return m, m.jumpDiffHunk(1)
 	case "u", "ctrl+u":
 		step := m.detailViewport.Height / 2
 		if step < 1 {
@@ -2323,9 +2696,37 @@ func (m *AppModel) renderHeader() string {
 		sum = m.report.Summary
 	}
 
-	stats := fmt.Sprintf("Target: %s  |  Files: %d  Added: +%d  Deleted: -%d  Net: %+d",
-		target, sum.TotalFiles, sum.TotalAdded, sum.TotalDeleted, sum.Net)
-	info := m.styled(headerInfoStyle, stats)
+	rangeLabel := strings.TrimSpace(sanitizeBlameField(m.opts.RangeLabel))
+	availWidth := 0
+	if m.width > 0 {
+		availWidth = m.width - lipgloss.Width(title) - 2
+		if availWidth <= 0 {
+			return title + "\n"
+		}
+	}
+
+	var info string
+	if rangeLabel == "" {
+		stats := fmt.Sprintf("Target: %s  |  Files: %d  Added: +%d  Deleted: -%d  Net: %+d",
+			target, sum.TotalFiles, sum.TotalAdded, sum.TotalDeleted, sum.Net)
+		if availWidth > 0 {
+			stats = truncateToWidth(stats, availWidth)
+		}
+		info = m.styled(headerInfoStyle, stats)
+	} else {
+		rangeText := "Range: " + rangeLabel
+		stats := fmt.Sprintf("  |  Target: %s  |  Files: %d  Added: +%d  Deleted: -%d  Net: %+d",
+			target, sum.TotalFiles, sum.TotalAdded, sum.TotalDeleted, sum.Net)
+		if availWidth > 0 && lipgloss.Width(rangeText) >= availWidth {
+			info = m.styled(headerRangeStyle, truncateToWidth(rangeText, availWidth))
+		} else {
+			statsText := stats
+			if availWidth > 0 {
+				statsText = truncateToWidth(stats, availWidth-lipgloss.Width(rangeText))
+			}
+			info = m.styled(headerRangeStyle, rangeText) + m.styled(headerInfoStyle, statsText)
+		}
+	}
 
 	return lipgloss.JoinHorizontal(lipgloss.Center, title, "  ", info) + "\n"
 }
@@ -2668,6 +3069,10 @@ func (m *AppModel) renderFooter() string {
 			if m.canSearchDetail() {
 				searchHint = "[/] Search"
 			}
+			hunkHint := ""
+			if m.isDiffViewActive() {
+				hunkHint = "  [[/]] Hunk"
+			}
 			switch {
 			case logEnabled && m.logMode == logModeOneline:
 				logKeys := "[↑/↓/j/k] Line  [Space] Commit  [l] Log  [L] Detail"
@@ -2693,14 +3098,14 @@ func (m *AppModel) renderFooter() string {
 				}
 			case blameEnabled:
 				if logEnabled {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [Space] Commit  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
 				} else {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [Space] Commit  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, searchHint)
+					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [Space] Commit  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
 				}
 			case logEnabled:
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, searchHint)
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
 			default:
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, searchHint)
+				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, searchHint)
 			}
 		}
 	} else {
@@ -2742,6 +3147,7 @@ Navigation (Tree Pane):
 Focus & Detail Navigation (Diff / Blame / Log Pane):
   Tab           Switch focus between Tree (60:40) and Diff/Blame/Log (30:70)
   ↑, k / ↓, j   Move line cursor up / down (bold active line)
+  [, ]          Jump to prev / next hunk (Diff)
   S-↑, K/S-↓, J Jump to prev / next block with same commit ID (Blame)
   h             Toggle same-commit highlight (Blame)
   u, d          Move half page up / down
@@ -3377,6 +3783,7 @@ func (m *AppModel) startDetailSearch() tea.Cmd {
 	m.detailSearchPrevCursor = m.detailCursor
 	m.detailSearchAnchorCursor = m.detailCursor
 	m.detailSearchPendingJump = false
+	m.pendingLineSync = pendingLineSync{}
 	m.isDetailSearching = true
 	m.detailSearchQuery = ""
 	m.syncDetailSearchInputWidth()
