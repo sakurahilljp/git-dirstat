@@ -184,6 +184,11 @@ var (
 			Background(lipgloss.Color("236")).
 			Padding(0, 1)
 
+	keyHintBarStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("246")).
+			Background(lipgloss.Color("234")).
+			Padding(0, 1)
+
 	helpKeyStyle = lipgloss.NewStyle().
 			Bold(true).
 			Foreground(colorPrimary)

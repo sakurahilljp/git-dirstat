@@ -722,6 +722,15 @@ func (m *AppModel) commitDetailPanelHeight(contentHeight int) int {
 	return avail
 }
 
+func (m *AppModel) syncFilterInputWidth() {
+	// Reserve prompt width + trailing cursor cell (1 col) + 1 col margin.
+	inputWidth := m.width - lipgloss.Width(m.filterInput.Prompt) - 2
+	if inputWidth < 1 {
+		inputWidth = 1
+	}
+	m.filterInput.Width = inputWidth
+}
+
 func (m *AppModel) syncDetailSearchInputWidth() {
 	const maxBadgeReserve = 12 // len("  [No match]")
 	inputWidth := m.width - lipgloss.Width(m.detailSearchInput.Prompt) - maxBadgeReserve - 2
@@ -747,6 +756,7 @@ func (m *AppModel) syncDetailLayout() {
 			m.clampDetailCursor()
 		}
 	}
+	m.syncFilterInputWidth()
 	m.syncDetailSearchInputWidth()
 
 	contentHeight, _, _, rightInnerWidth := m.paneDimensions()
@@ -768,6 +778,7 @@ func (m *AppModel) syncDetailLayout() {
 		m.refreshDetailViewport(false)
 	}
 	m.ensureDetailCursorVisible()
+	m.adjustScroll()
 }
 
 func (m *AppModel) resetCommitDetailState() {
@@ -2662,6 +2673,8 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if m.isFiltering {
 			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
 			case "enter", "esc":
 				m.isFiltering = false
 				m.filterInput.Blur()
@@ -3007,6 +3020,7 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "/":
 		m.isFiltering = true
+		m.syncFilterInputWidth()
 		m.filterInput.Focus()
 		return m, textinput.Blink
 	}
@@ -3015,14 +3029,18 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *AppModel) adjustScroll() {
-	contentHeight := m.height - 7 // Header, footer, margins
-	if contentHeight <= 0 {
-		contentHeight = 10
+	contentHeight, _, _, _ := m.paneDimensions()
+	visibleRows := contentHeight - 2
+	if visibleRows < 1 {
+		visibleRows = 1
 	}
 	if m.cursor < m.scrollOffset {
 		m.scrollOffset = m.cursor
-	} else if m.cursor >= m.scrollOffset+contentHeight {
-		m.scrollOffset = m.cursor - contentHeight + 1
+	} else if m.cursor >= m.scrollOffset+visibleRows {
+		m.scrollOffset = m.cursor - visibleRows + 1
+	}
+	if m.scrollOffset < 0 {
+		m.scrollOffset = 0
 	}
 }
 
@@ -3848,147 +3866,6 @@ func wrapCommitMessage(msg string, width, maxLines int) []string {
 }
 
 var ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-
-func (m *AppModel) renderFooter() string {
-	if m.isFiltering {
-		view := m.filterInput.View()
-		if m.opts.NoColor {
-			return ansiEscapePattern.ReplaceAllString(view, "")
-		}
-		return view
-	}
-
-	if m.isDetailSearching {
-		badge := m.detailSearchStatusBadge()
-		view := m.detailSearchInput.View()
-		if m.opts.NoColor {
-			view = ansiEscapePattern.ReplaceAllString(view, "")
-		}
-		if badge != "" {
-			badgeText := badge
-			if !m.opts.NoColor {
-				badgeText = diffMetaStyle.Render(badge)
-			}
-			view = view + "  " + badgeText
-		}
-		return view
-	}
-
-	blameEnabled := m.opts.BlameLoader != nil && m.opts.DiffLoader != nil
-	logEnabled := m.opts.LogLoader != nil
-	var bar string
-	if m.focus == focusDetail {
-		if m.detailSearchQuery != "" {
-			displayQuery := truncateToWidth(sanitizeBlameField(m.detailSearchQuery), 20)
-			badge := m.detailSearchStatusBadge()
-			bar = fmt.Sprintf(" /%s %s  |  [n/N] Match  [Esc] Clear  [/] Search  [Tab] Tree  [?] Help  [q] Quit", displayQuery, badge)
-		} else {
-			focusLabel := "Diff"
-			if logEnabled && m.logMode != logModeNone {
-				focusLabel = "Log"
-			} else if m.showBlame && blameEnabled {
-				focusLabel = "Blame"
-			}
-			curr := m.currentNode()
-			blameSwitchable := blameEnabled && curr != nil && !curr.IsDir
-			searchHint := "[/] Filter"
-			if m.canSearchDetail() {
-				searchHint = "[/] Search"
-			}
-			hunkHint := ""
-			wsHint := ""
-			if m.isDiffViewActive() {
-				hunkHint = "  [[/]] Hunk"
-				if m.canToggleIgnoreWhitespace() {
-					if m.ignoreWhitespace {
-						wsHint = "  [w] IgnoreWS:on"
-					} else {
-						wsHint = "  [w] IgnoreWS"
-					}
-				}
-			}
-			drillHint := ""
-			if m.opts.CommitFilesLoader != nil && ((logEnabled && m.logMode != logModeNone) || (blameEnabled && curr != nil && !curr.IsDir)) {
-				drillHint = "  [Enter] Files"
-			}
-			switch {
-			case logEnabled && m.logMode == logModeOneline:
-				logKeys := "[↑/↓/j/k] Line  [Space] Commit" + drillHint + "  [l] Log  [L] Detail"
-				if blameSwitchable {
-					logKeys += "  [b/B] Blame"
-				}
-				bar = fmt.Sprintf(" Focus: %s  |  %s  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys, searchHint)
-			case logEnabled && m.logMode == logModeDetail:
-				logKeys := "[↑/↓/j/k] Line  [d/u/PgUp/PgDn] Page" + drillHint + "  [l] Log  [L] Detail"
-				if blameSwitchable {
-					logKeys += "  [b/B] Blame"
-				}
-				bar = fmt.Sprintf(" Focus: %s  |  %s  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, logKeys, searchHint)
-			case blameEnabled && m.showBlame:
-				hlHint := "[h] Highlight"
-				if !m.highlightSameCommit {
-					hlHint = "[h] Highlight:off"
-				}
-				if logEnabled {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  %s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hlHint, drillHint, searchHint)
-				} else {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line  [S-↑/↓/K/J] Same  %s  [Space] Commit%s  [b] Blame+Date  [B] Blame  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hlHint, drillHint, searchHint)
-				}
-			case blameEnabled:
-				if logEnabled {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s%s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [l/L] Log  %s  [Tab/Esc] Tree  [?] Help  [q] Quit", focusLabel, hunkHint, wsHint, drillHint, searchHint)
-				} else {
-					bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s%s  [Space] Commit%s  [b] Blame+Date  [B] Blame  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, wsHint, drillHint, searchHint)
-				}
-			case logEnabled:
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s%s  [l] Log  [L] Detail  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, wsHint, searchHint)
-			default:
-				bar = fmt.Sprintf(" Focus: %s  |  [↑/↓/j/k] Line%s%s  [d/u/PgUp/PgDn] Page  [g/G] Top/End  [Tab/Esc] Tree  %s  [?] Help  [q] Quit", focusLabel, hunkHint, wsHint, searchHint)
-			}
-		}
-	} else {
-		sortText := fmt.Sprintf("Sort: %s", m.opts.SortField)
-		if m.authorFilterKey != "" {
-			sortText += "  |  Author: " + sanitizeBlameField(m.authorFilterName) + " ([Esc] Clear)"
-		}
-		if m.threshold != thresholdOff {
-			sortText += fmt.Sprintf("  |  Min: %s (%d hidden)", m.threshold.Label(), m.thresholdHiddenFiles)
-		}
-		parts := []string{"[↑/↓/j/k] Move", "[Space/Enter] Toggle", "[Tab] Focus"}
-		if blameEnabled {
-			parts = append(parts, "[b/B] Blame")
-		}
-		if logEnabled {
-			parts = append(parts, "[l/L] Log")
-		}
-		parts = append(parts, "[o/O] All", "[s] Sort", "[p] %", "[g] Graph")
-		if m.opts.RiskLoader != nil {
-			switch m.riskMode {
-			case riskModeBadge:
-				parts = append(parts, "[c] Risk:badge")
-			case riskModeFull:
-				parts = append(parts, "[c] Risk:full")
-			default:
-				parts = append(parts, "[c] Risk")
-			}
-		}
-		parts = append(parts, "[S] Summary", "[t] Min", "[/] Filter", "[?] Help", "[q] Quit")
-		bar = fmt.Sprintf(" %s  |  %s", sortText, strings.Join(parts, " "))
-		if m.riskLoading && m.isRiskActive() {
-			bar += "  |  Analyzing risk..."
-		}
-	}
-	maxBarWidth := m.width
-	if !m.opts.NoColor && maxBarWidth > 2 {
-		maxBarWidth -= 2
-	}
-	bar = truncateToWidth(bar, maxBarWidth)
-
-	if m.opts.NoColor {
-		return bar
-	}
-	return statusBarStyle.Width(m.width).Render(bar)
-}
 
 func helpPageBodyLines(page int) []string {
 	if page == helpPageRisk {

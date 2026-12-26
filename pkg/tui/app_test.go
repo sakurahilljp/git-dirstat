@@ -2494,12 +2494,19 @@ func TestAppModel_BlameHelpAndFooterKeybindings(t *testing.T) {
 		}
 	}
 
-	// Narrow terminal truncates footer cleanly to terminal width.
+	// Narrow terminal produces a 2-row footer within terminal width, pinning Help/Quit.
 	_, _ = app.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
 	footerLines := strings.Split(app.renderFooter(), "\n")
-	if len(footerLines) != 1 || lipgloss.Width(footerLines[0]) > 90 {
-		t.Errorf("expected single-line footer <= 90 cols, got %d lines (width %d): %q",
-			len(footerLines), lipgloss.Width(footerLines[0]), footerLines[0])
+	if len(footerLines) != 2 {
+		t.Errorf("expected 2-row footer <= 90 cols, got %d lines: %q", len(footerLines), app.renderFooter())
+	}
+	for i, fl := range footerLines {
+		if lipgloss.Width(fl) > 90 {
+			t.Errorf("footer line %d width %d > 90: %q", i, lipgloss.Width(fl), fl)
+		}
+	}
+	if len(footerLines) == 2 && (!strings.Contains(footerLines[1], "[?] Help") || !strings.Contains(footerLines[1], "[q] Quit")) {
+		t.Errorf("expected right-pinned Help/Quit on row 2: %q", footerLines[1])
 	}
 
 	// Without BlameLoader, blame bindings are omitted from footer.
@@ -3041,14 +3048,19 @@ func TestAppModel_FooterColorWidthAndBlameLabel(t *testing.T) {
 				app.showBlame = tc.showBlame
 				footer := app.renderFooter()
 				lines := strings.Split(footer, "\n")
-				if len(lines) != 1 {
-					t.Errorf("expected single-line footer, got %d lines: %q", len(lines), footer)
+				if len(lines) != 2 {
+					t.Errorf("expected 2-row footer, got %d lines: %q", len(lines), footer)
 				}
-				if gotW := lipgloss.Width(footer); gotW > w {
-					t.Errorf("color footer width = %d, exceeds terminal width %d: %q", gotW, w, footer)
+				for i, line := range lines {
+					if gotW := lipgloss.Width(line); gotW > w {
+						t.Errorf("color footer line %d width = %d, exceeds terminal width %d: %q", i, gotW, w, line)
+					}
 				}
 				if w >= 90 && !strings.Contains(footer, tc.wantLabel) {
 					t.Errorf("expected footer to contain %q at width %d: %q", tc.wantLabel, w, footer)
+				}
+				if len(lines) == 2 && (!strings.Contains(lines[1], "[?] Help") || !strings.Contains(lines[1], "[q] Quit")) {
+					t.Errorf("expected Help/Quit pinned on row 2 at width %d: %q", w, lines[1])
 				}
 			})
 		}
@@ -4173,20 +4185,22 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 			t.Errorf("blame footer with both loaders missing/unexpected bindings: %q", f)
 		}
 
-		// Oneline log footer includes [b/B] Blame and fits single line <= width.
+		// Oneline log footer includes [b/B] Blame and fits 2 rows <= width.
 		_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
 		deliverLogTestCmd(app, cmd)
 		fOneline := app.renderFooter()
-		if !strings.Contains(fOneline, "[b/B] Blame") || strings.Contains(fOneline, "\n") || lipgloss.Width(fOneline) > 160 {
-			t.Errorf("unexpected oneline log color footer (w=%d): %q", lipgloss.Width(fOneline), fOneline)
+		onelineRows := strings.Split(fOneline, "\n")
+		if !strings.Contains(fOneline, "[b/B] Blame") || len(onelineRows) != 2 || lipgloss.Width(fOneline) > 160 {
+			t.Errorf("unexpected oneline log color footer (rows=%d w=%d): %q", len(onelineRows), lipgloss.Width(fOneline), fOneline)
 		}
 
-		// Detail log footer includes [b/B] Blame and fits single line <= width.
+		// Detail log footer includes [b/B] Blame and fits 2 rows <= width.
 		_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
 		deliverLogTestCmd(app, cmd)
 		fDetail := app.renderFooter()
-		if !strings.Contains(fDetail, "[b/B] Blame") || strings.Contains(fDetail, "\n") || lipgloss.Width(fDetail) > 160 {
-			t.Errorf("unexpected detail log color footer (w=%d): %q", lipgloss.Width(fDetail), fDetail)
+		detailRows := strings.Split(fDetail, "\n")
+		if !strings.Contains(fDetail, "[b/B] Blame") || len(detailRows) != 2 || lipgloss.Width(fDetail) > 160 {
+			t.Errorf("unexpected detail log color footer (rows=%d w=%d): %q", len(detailRows), lipgloss.Width(fDetail), fDetail)
 		}
 
 		// Help modal documents l, L, Space, and →.
@@ -4252,8 +4266,8 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 		}{
 			{name: "nocolor_90", noColor: true, width: 90, wantTrunc: true},
 			{name: "color_90", noColor: false, width: 90, wantTrunc: true},
-			{name: "nocolor_160", noColor: true, width: 160, wantTrunc: true},
-			{name: "color_160", noColor: false, width: 160, wantTrunc: true},
+			{name: "nocolor_160", noColor: true, width: 160, wantComplete: true},
+			{name: "color_160", noColor: false, width: 160, wantComplete: true},
 			{name: "nocolor_180", noColor: true, width: 180, wantComplete: true},
 			{name: "color_180", noColor: false, width: 180, wantComplete: true},
 		} {
@@ -4261,11 +4275,14 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 				app := newBothLoadersApp(tc.noColor)
 				_, _ = app.Update(tea.WindowSizeMsg{Width: tc.width, Height: 30})
 				f := app.renderFooter()
-				if strings.Contains(f, "\n") {
-					t.Errorf("expected single-line footer, got: %q", f)
+				rows := strings.Split(f, "\n")
+				if len(rows) != 2 {
+					t.Errorf("expected 2-row footer, got %d lines: %q", len(rows), f)
 				}
-				if w := lipgloss.Width(f); w > tc.width {
-					t.Errorf("footer width = %d, want <= %d: %q", w, tc.width, f)
+				for i, row := range rows {
+					if w := lipgloss.Width(row); w > tc.width {
+						t.Errorf("footer row %d width = %d, want <= %d: %q", i, w, tc.width, row)
+					}
 				}
 				if !strings.Contains(f, "[b/B] Blame") {
 					t.Errorf("tree footer missing '[b/B] Blame': %q", f)
@@ -4274,7 +4291,7 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 					t.Errorf("tree footer contained obsolete blame label: %q", f)
 				}
 				if tc.wantTrunc && !strings.Contains(f, "…") {
-					t.Errorf("expected truncated footer with ellipsis at width %d: %q", tc.width, f)
+					t.Errorf("expected omitted low-priority hint ellipsis at width %d: %q", tc.width, f)
 				}
 				if tc.wantComplete {
 					for _, want := range []string{"[l/L] Log", "[q] Quit"} {
@@ -4317,11 +4334,14 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 				deliverLogTestCmd(app, cmd)
 
 				f := app.renderFooter()
-				if strings.Contains(f, "\n") {
-					t.Errorf("expected single-line log footer, got: %q", f)
+				rows := strings.Split(f, "\n")
+				if len(rows) != 2 {
+					t.Errorf("expected 2-row log footer, got %d lines: %q", len(rows), f)
 				}
-				if w := lipgloss.Width(f); w > tc.width {
-					t.Errorf("log footer width = %d, want <= %d: %q", w, tc.width, f)
+				for i, row := range rows {
+					if w := lipgloss.Width(row); w > tc.width {
+						t.Errorf("log footer row %d width = %d, want <= %d: %q", i, w, tc.width, row)
+					}
 				}
 				if !strings.Contains(f, "Focus: Log") {
 					t.Errorf("log footer missing 'Focus: Log': %q", f)
@@ -4330,7 +4350,7 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 					t.Errorf("log footer contained obsolete blame label: %q", f)
 				}
 				if tc.wantTrunc && !strings.Contains(f, "…") {
-					t.Errorf("expected truncated log footer with ellipsis at width %d: %q", tc.width, f)
+					t.Errorf("expected omitted low-priority hint ellipsis at width %d: %q", tc.width, f)
 				}
 				if tc.wantFull {
 					if !strings.Contains(f, "[b/B] Blame") || !strings.Contains(f, "[q] Quit") || strings.Contains(f, "…") {
@@ -6103,11 +6123,14 @@ func TestAppModel_DetailSearchVisualFooterAndHelp(t *testing.T) {
 					app.detailSearchQuery = q
 					app.refreshDetailViewport(false)
 					footer := app.renderFooter()
-					if strings.Contains(footer, "\n") {
-						t.Errorf("noColor=%v width=%d query=%q produced multiline footer: %q", noColor, w, q, footer)
+					rows := strings.Split(footer, "\n")
+					if len(rows) != 2 {
+						t.Errorf("noColor=%v width=%d query=%q expected 2-row footer: %q", noColor, w, q, footer)
 					}
-					if gw := lipgloss.Width(footer); gw > w {
-						t.Errorf("noColor=%v width=%d query=%q footer width=%d > %d: %q", noColor, w, q, gw, w, footer)
+					for i, row := range rows {
+						if gw := lipgloss.Width(row); gw > w {
+							t.Errorf("noColor=%v width=%d query=%q footer row %d width=%d > %d: %q", noColor, w, q, i, gw, w, row)
+						}
 					}
 					if (q == longASCII || q == longCJK) && !strings.Contains(footer, "…") {
 						t.Errorf("noColor=%v width=%d long query=%q missing ellipsis in %q", noColor, w, q, footer)
@@ -6116,17 +6139,20 @@ func TestAppModel_DetailSearchVisualFooterAndHelp(t *testing.T) {
 			}
 		}
 
-		// Typing mode with very long query must stay single-line and fit within minTwoPaneWidth (80).
+		// Typing mode with very long query must stay 2 rows and fit within minTwoPaneWidth (80).
 		for _, noColor := range []bool{false, true} {
 			app := newDetailSearchTestApp(t, noColor, minTwoPaneWidth, 30, diffText, blameLines, logEntries, nil)
 			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 			typeDetailSearch(app, strings.Repeat("x", 120))
 			footer := app.renderFooter()
-			if strings.Contains(footer, "\n") {
-				t.Errorf("typing noColor=%v produced multiline footer: %q", noColor, footer)
+			rows := strings.Split(footer, "\n")
+			if len(rows) != 2 {
+				t.Errorf("typing noColor=%v expected 2-row footer: %q", noColor, footer)
 			}
-			if gw := lipgloss.Width(footer); gw > minTwoPaneWidth {
-				t.Errorf("typing noColor=%v footer width=%d > %d: %q", noColor, gw, minTwoPaneWidth, footer)
+			for i, row := range rows {
+				if gw := lipgloss.Width(row); gw > minTwoPaneWidth {
+					t.Errorf("typing noColor=%v footer row %d width=%d > %d: %q", noColor, i, gw, minTwoPaneWidth, row)
+				}
 			}
 			if !strings.Contains(footer, "[No match]") {
 				t.Errorf("typing noColor=%v footer missing [No match]: %q", noColor, footer)
@@ -7001,11 +7027,14 @@ func TestAppModel_BlameHighlightFooterHeaderAndHelp(t *testing.T) {
 
 							// ON state
 							footerOn := app.renderFooter()
-							if strings.Contains(footerOn, "\n") {
-								t.Errorf("ON footer is multiline: %q", footerOn)
+							rowsOn := strings.Split(footerOn, "\n")
+							if len(rowsOn) != 2 {
+								t.Errorf("ON footer expected 2 rows: %q", footerOn)
 							}
-							if gw := lipgloss.Width(footerOn); gw > w {
-								t.Errorf("ON footer width=%d > %d: %q", gw, w, footerOn)
+							for i, row := range rowsOn {
+								if gw := lipgloss.Width(row); gw > w {
+									t.Errorf("ON footer row %d width=%d > %d: %q", i, gw, w, row)
+								}
 							}
 							if noColor && strings.Contains(footerOn, "\x1b[") {
 								t.Errorf("ON footer contains ANSI escapes under NoColor: %q", footerOn)
@@ -7021,11 +7050,14 @@ func TestAppModel_BlameHighlightFooterHeaderAndHelp(t *testing.T) {
 							// OFF state
 							_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
 							footerOff := app.renderFooter()
-							if strings.Contains(footerOff, "\n") {
-								t.Errorf("OFF footer is multiline: %q", footerOff)
+							rowsOff := strings.Split(footerOff, "\n")
+							if len(rowsOff) != 2 {
+								t.Errorf("OFF footer expected 2 rows: %q", footerOff)
 							}
-							if gw := lipgloss.Width(footerOff); gw > w {
-								t.Errorf("OFF footer width=%d > %d: %q", gw, w, footerOff)
+							for i, row := range rowsOff {
+								if gw := lipgloss.Width(row); gw > w {
+									t.Errorf("OFF footer row %d width=%d > %d: %q", i, gw, w, row)
+								}
 							}
 							if noColor && strings.Contains(footerOff, "\x1b[") {
 								t.Errorf("OFF footer contains ANSI escapes under NoColor: %q", footerOff)
@@ -8174,14 +8206,17 @@ func TestAppModel_DiffHunkJump_FooterAndHelp(t *testing.T) {
 						t.Errorf("NoColor footer contains escape sequence: %q", footer)
 					}
 
-					// At minTwoPaneWidth, footer stays single-line and within width.
+					// At minTwoPaneWidth, footer stays 2 rows and within width.
 					_, _ = app.Update(tea.WindowSizeMsg{Width: minTwoPaneWidth, Height: 30})
 					narrowFooter := app.renderFooter()
-					if strings.Contains(narrowFooter, "\n") {
-						t.Errorf("narrow footer multiline: %q", narrowFooter)
+					narrowRows := strings.Split(narrowFooter, "\n")
+					if len(narrowRows) != 2 {
+						t.Errorf("narrow footer expected 2 rows: %q", narrowFooter)
 					}
-					if gw := lipgloss.Width(narrowFooter); gw > minTwoPaneWidth {
-						t.Errorf("narrow footer width %d > %d", gw, minTwoPaneWidth)
+					for i, row := range narrowRows {
+						if gw := lipgloss.Width(row); gw > minTwoPaneWidth {
+							t.Errorf("narrow footer row %d width %d > %d", i, gw, minTwoPaneWidth)
+						}
 					}
 				})
 			}

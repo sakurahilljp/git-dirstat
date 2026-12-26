@@ -426,6 +426,19 @@ func (m *AppModel) drillDetailHeaderLines(contentHeight int) int {
 	return 4 // Title, Path, Diff/Files summary, separator
 }
 
+func (m *AppModel) syncDrillFilterInputWidth() {
+	d := m.drill
+	if d == nil {
+		return
+	}
+	// Reserve prompt width + trailing cursor cell (1 col) + 1 col margin.
+	inputWidth := m.width - lipgloss.Width(d.filterInput.Prompt) - 2
+	if inputWidth < 1 {
+		inputWidth = 1
+	}
+	d.filterInput.Width = inputWidth
+}
+
 func (m *AppModel) syncDrillSearchInputWidth() {
 	d := m.drill
 	if d == nil {
@@ -458,6 +471,7 @@ func (m *AppModel) syncDrillLayout() {
 			d.clampDetailCursor()
 		}
 	}
+	m.syncDrillFilterInputWidth()
 	m.syncDrillSearchInputWidth()
 
 	contentHeight, _, _, rightInnerWidth := m.paneDimensionsForFocus(d.focus)
@@ -475,6 +489,7 @@ func (m *AppModel) syncDrillLayout() {
 		m.refreshDrillDetailViewport(false)
 	}
 	d.ensureDetailCursorVisible()
+	m.drillAdjustScroll()
 }
 
 func (m *AppModel) paneDimensionsForFocus(focus paneFocus) (contentHeight, leftWidth, rightWidth, rightInnerWidth int) {
@@ -1234,6 +1249,7 @@ func (m *AppModel) updateDrillTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.toggleDrillIgnoreWhitespace()
 	case "/":
 		d.isFiltering = true
+		m.syncDrillFilterInputWidth()
 		d.filterInput.Focus()
 		return m, textinput.Blink
 	}
@@ -1671,9 +1687,11 @@ func (m *AppModel) renderDrillFooter() string {
 	if d.isFiltering {
 		view := d.filterInput.View()
 		if m.opts.NoColor {
-			return sanitizeDiffLine(view)
+			view = sanitizeDiffLine(view)
 		}
-		return view
+		return m.renderInputTwoRowFooter(view, []footerHint{
+			{text: "[Enter/Esc] Done", priority: 1},
+		})
 	}
 	if d.isSearching {
 		badge := m.detailSearchStatusBadgeFor(d.searchQuery, d.searchMatches, d.detailCursor, d.isSearching)
@@ -1681,48 +1699,80 @@ func (m *AppModel) renderDrillFooter() string {
 		if m.opts.NoColor {
 			view = sanitizeDiffLine(view)
 		}
-		if badge != "" {
+		if badge != "" && lipgloss.Width(view)+2+lipgloss.Width(badge) <= m.width {
 			badgeText := badge
 			if !m.opts.NoColor {
 				badgeText = diffMetaStyle.Render(badge)
 			}
 			view = view + "  " + badgeText
 		}
-		return view
+		return m.renderInputTwoRowFooter(view, []footerHint{
+			{text: "[Enter] Confirm", priority: 1},
+			{text: "[Esc] Cancel", priority: 1},
+		})
 	}
 
-	var bar string
+	var statusLine string
+	var hints []footerHint
 	if d.focus == focusDetail {
 		if d.searchQuery != "" {
 			displayQuery := truncateToWidth(sanitizeBlameField(d.searchQuery), 20)
 			badge := m.detailSearchStatusBadgeFor(d.searchQuery, d.searchMatches, d.detailCursor, false)
-			bar = fmt.Sprintf(" /%s %s  |  [n/N] Match  [Esc] Clear  [/] Search  [Tab] Files  [Bksp] Back  [?] Help  [q] Quit", displayQuery, badge)
-		} else if d.canSearchDetail() {
-			wsHint := ""
-			if m.canToggleDrillIgnoreWhitespace() {
-				if d.ignoreWhitespace {
-					wsHint = "  [w] IgnoreWS:on"
-				} else {
-					wsHint = "  [w] IgnoreWS"
-				}
+			statusLine = fmt.Sprintf("Commit Diff  |  /%s %s", displayQuery, badge)
+			hints = []footerHint{
+				{text: "[n/N] Match", priority: 1},
+				{text: "[Esc] Clear", priority: 1},
+				{text: "[/] Search", priority: 2},
+				{text: "[Tab] Files", priority: 2},
+				{text: "[Bksp] Back", priority: 1},
 			}
-			bar = " Commit Diff  |  [↑/↓/j/k] Line  [[/]] Hunk" + wsHint + "  [u/d/PgUp/PgDn] Page  [/] Search  [Tab/Esc] Files  [Bksp] Back  [?] Help  [q] Quit"
+		} else if d.canSearchDetail() {
+			statusLine = "Commit Diff"
+			if m.effectiveDrillIgnoreWhitespace() {
+				statusLine += "  |  IgnoreWS: on"
+			}
+			hints = append(hints,
+				footerHint{text: "[↑/↓/j/k] Line", priority: 3},
+				footerHint{text: "[[/]] Hunk", priority: 1},
+			)
+			if m.canToggleDrillIgnoreWhitespace() {
+				wsHint := "[w] IgnoreWS"
+				if d.ignoreWhitespace {
+					wsHint = "[w] IgnoreWS:on"
+				}
+				hints = append(hints, footerHint{text: wsHint, priority: 1})
+			}
+			hints = append(hints,
+				footerHint{text: "[u/d/PgUp/PgDn] Page", priority: 3},
+				footerHint{text: "[/] Search", priority: 1},
+				footerHint{text: "[Tab/Esc] Files", priority: 2},
+				footerHint{text: "[Bksp] Back", priority: 1},
+			)
 		} else {
-			bar = " Commit Info  |  [/] Filter  [Tab/Esc] Files  [Bksp] Back  [?] Help  [q] Quit"
+			statusLine = "Commit Info"
+			hints = []footerHint{
+				{text: "[/] Filter", priority: 1},
+				{text: "[Tab/Esc] Files", priority: 2},
+				{text: "[Bksp] Back", priority: 1},
+			}
 		}
 	} else {
-		bar = fmt.Sprintf(" Commit Files (Sort: %s)  |  [↑/↓/j/k] Move  [Enter/Space] Toggle  [o/O] All  [s] Sort  [/] Filter  [Tab] Diff  [Esc/Bksp] Back  [?] Help  [q] Quit", d.sortField)
+		statusLine = fmt.Sprintf("Commit Files  |  Sort: %s", d.sortField)
+		if d.filterQuery != "" {
+			statusLine += fmt.Sprintf("  |  Filter: %q ([Esc] Clear)", truncateToWidth(sanitizeBlameField(d.filterQuery), 20))
+		}
+		hints = []footerHint{
+			{text: "[↑/↓/j/k] Move", priority: 3},
+			{text: "[Enter/Space] Toggle", priority: 3},
+			{text: "[o/O] All", priority: 3},
+			{text: "[s] Sort", priority: 2},
+			{text: "[/] Filter", priority: 1},
+			{text: "[Tab] Diff", priority: 1},
+			{text: "[Esc/Bksp] Back", priority: 1},
+		}
 	}
 
-	maxBarWidth := m.width
-	if !m.opts.NoColor && maxBarWidth > 2 {
-		maxBarWidth -= 2
-	}
-	bar = truncateToWidth(bar, maxBarWidth)
-	if m.opts.NoColor {
-		return bar
-	}
-	return statusBarStyle.Width(m.width).Render(bar)
+	return m.renderTwoRowFooter(statusLine, hints, footerRightPinnedDefault)
 }
 
 func firstLine(s string) string {

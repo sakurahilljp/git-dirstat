@@ -573,11 +573,14 @@ func TestIgnoreWhitespaceAndThreshold_ResponsiveWidthsAndNoColor(t *testing.T) {
 				_, _ = app.Update(tea.WindowSizeMsg{Width: w, Height: 28})
 				_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
 				footer := app.renderFooter()
-				if strings.Contains(footer, "\n") {
-					t.Errorf("footer wrapped at width %d: %q", w, footer)
+				rows := strings.Split(footer, "\n")
+				if len(rows) != 2 {
+					t.Errorf("expected 2-row footer at width %d: %q", w, footer)
 				}
-				if lipgloss.Width(footer) > w {
-					t.Errorf("footer width %d exceeds terminal width %d: %q", lipgloss.Width(footer), w, footer)
+				for i, row := range rows {
+					if lipgloss.Width(row) > w {
+						t.Errorf("footer row %d width %d exceeds terminal width %d: %q", i, lipgloss.Width(row), w, row)
+					}
 				}
 				if noColor && strings.Contains(footer, "\x1b[") {
 					t.Errorf("unexpected ANSI escape in NoColor footer: %q", footer)
@@ -1106,11 +1109,14 @@ func TestCommitDrilldown_IgnoreWhitespace_EdgeCases(t *testing.T) {
 				_, _ = app.Update(cmd())
 			}
 			footer := app.renderFooter()
-			if strings.Contains(footer, "\n") {
-				t.Errorf("noColor=%v: detail footer wrapped at 80 cols: %q", noColor, footer)
+			rows := strings.Split(footer, "\n")
+			if len(rows) != 2 {
+				t.Errorf("noColor=%v: detail footer expected 2 rows at 80 cols: %q", noColor, footer)
 			}
-			if lipgloss.Width(footer) > 80 {
-				t.Errorf("noColor=%v: detail footer width %d > 80: %q", noColor, lipgloss.Width(footer), footer)
+			for i, row := range rows {
+				if lipgloss.Width(row) > 80 {
+					t.Errorf("noColor=%v: detail footer row %d width %d > 80: %q", noColor, i, lipgloss.Width(row), row)
+				}
 			}
 			if !strings.Contains(footer, "[w] IgnoreWS:on") {
 				t.Errorf("noColor=%v: detail footer missing [w] IgnoreWS:on: %q", noColor, footer)
