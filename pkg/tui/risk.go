@@ -377,14 +377,18 @@ func (m *AppModel) renderDirectoryRiskFileRow(f model.FileDiff, r model.NodeRisk
 		prefixRendered = prefixPlain
 	}
 
-	tail := fmt.Sprintf("%s (+%d / -%d)", displayPath, f.Added, f.Deleted)
+	tailSegs := make([]styledSegment, 0, 6)
+	tailSegs = append(tailSegs, styledSegment{text: displayPath + " ("})
+	tailSegs = append(tailSegs, m.diffStatSegments(f.Added, f.Deleted, " / ", lipgloss.Style{})...)
+	closeText := ")"
 	if r.Commits > 0 || r.Authors > 0 || r.FixCommits > 0 || r.RevertCommits > 0 {
 		churn := "  " + formatCommitAuthorCounts(r.Commits, r.Authors)
 		if fr := formatFixRevertSummary(r.FixCommits, r.RevertCommits); fr != "" {
 			churn += " · " + fr
 		}
-		tail += churn
+		closeText += churn
 	}
+	tailSegs = append(tailSegs, styledSegment{text: closeText})
 
 	if width <= prefixWidth {
 		if badge != "" {
@@ -392,5 +396,5 @@ func (m *AppModel) renderDirectoryRiskFileRow(f model.FileDiff, r model.NodeRisk
 		}
 		return truncateToWidth(prefixRendered, width)
 	}
-	return prefixRendered + truncateToWidth(tail, width-prefixWidth)
+	return prefixRendered + renderTruncatedSegments(tailSegs, width-prefixWidth, m.opts.NoColor)
 }

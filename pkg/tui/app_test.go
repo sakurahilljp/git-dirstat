@@ -1436,3 +1436,719 @@ func assertValidANSISequences(t *testing.T, s string) {
 		}
 	}
 }
+
+func TestRenderTruncatedSegments(t *testing.T) {
+	setTrueColorProfile(t)
+
+	// Sanity check that TrueColor emits ANSI for our styles.
+	if !strings.Contains(addedStyle.Render("+1"), "\x1b[") || !strings.Contains(deletedStyle.Render("-1"), "\x1b[") {
+		t.Fatalf("expected lipgloss TrueColor profile to emit ANSI escape codes")
+	}
+
+	t.Run("empty and all-empty segments return empty string", func(t *testing.T) {
+		cases := []struct {
+			name string
+			segs []styledSegment
+		}{
+			{name: "nil slice", segs: nil},
+			{name: "empty slice", segs: []styledSegment{}},
+			{name: "single empty segment", segs: []styledSegment{{text: "", style: addedStyle}}},
+			{name: "multiple empty segments", segs: []styledSegment{{text: "", style: addedStyle}, {text: "", style: deletedStyle}}},
+		}
+		for _, tc := range cases {
+			for _, noColor := range []bool{false, true} {
+				for _, maxW := range []int{-1, 0, 1, 10} {
+					if got := renderTruncatedSegments(tc.segs, maxW, noColor); got != "" {
+						t.Errorf("%s (noColor=%v, maxW=%d) = %q, want empty", tc.name, noColor, maxW, got)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("maxWidth <= 0 renders all segments without truncation", func(t *testing.T) {
+		segs := []styledSegment{
+			{text: "Diff: ", style: headerInfoStyle},
+			{text: "+12", style: addedStyle},
+			{text: " / ", style: lipgloss.Style{}},
+			{text: "-3", style: deletedStyle},
+		}
+		for _, maxW := range []int{0, -1, -42} {
+			gotColor := renderTruncatedSegments(segs, maxW, false)
+			wantColor := headerInfoStyle.Render("Diff: ") + addedStyle.Render("+12") + " / " + deletedStyle.Render("-3")
+			if gotColor != wantColor {
+				t.Errorf("maxW=%d color got %q, want %q", maxW, gotColor, wantColor)
+			}
+			assertValidANSISequences(t, gotColor)
+
+			gotNoColor := renderTruncatedSegments(segs, maxW, true)
+			if gotNoColor != "Diff: +12 / -3" {
+				t.Errorf("maxW=%d noColor got %q, want %q", maxW, gotNoColor, "Diff: +12 / -3")
+			}
+			if strings.ContainsRune(gotNoColor, '\x1b') {
+				t.Errorf("maxW=%d noColor leaked ESC: %q", maxW, gotNoColor)
+			}
+		}
+	})
+
+	t.Run("maxWidth == 1 uses first non-empty segment style", func(t *testing.T) {
+		segs := []styledSegment{
+			{text: "", style: addedStyle},
+			{text: "abc", style: deletedStyle},
+			{text: "def", style: headerInfoStyle},
+		}
+		gotColor := renderTruncatedSegments(segs, 1, false)
+		wantColor := deletedStyle.Render("…")
+		if gotColor != wantColor {
+			t.Errorf("color got %q, want %q", gotColor, wantColor)
+		}
+		assertValidANSISequences(t, gotColor)
+
+		gotNoColor := renderTruncatedSegments(segs, 1, true)
+		if gotNoColor != "…" {
+			t.Errorf("noColor got %q, want %q", gotNoColor, "…")
+		}
+	})
+
+	t.Run("exact fit and empty trailing segments omit ellipsis", func(t *testing.T) {
+		segs := []styledSegment{
+			{text: "+5", style: addedStyle},
+			{text: "/", style: headerInfoStyle},
+			{text: "-3", style: deletedStyle},
+			{text: "", style: dirStyle},
+		}
+		wantPlain := "+5/-3"
+		wantColor := addedStyle.Render("+5") + headerInfoStyle.Render("/") + deletedStyle.Render("-3")
+
+		if got := renderTruncatedSegments(segs, 5, false); got != wantColor {
+			t.Errorf("exact fit color = %q, want %q", got, wantColor)
+		}
+		if got := renderTruncatedSegments(segs, 5, true); got != wantPlain {
+			t.Errorf("exact fit noColor = %q, want %q", got, wantPlain)
+		}
+		if got := renderTruncatedSegments(segs, 6, false); got != wantColor {
+			t.Errorf("oversized maxWidth color = %q, want %q", got, wantColor)
+		}
+	})
+
+	t.Run("truncation mid-segment and across multi-segment boundaries", func(t *testing.T) {
+		segs := []styledSegment{
+			{text: "ab", style: headerInfoStyle},
+			{text: "+123", style: addedStyle},
+			{text: "", style: dirStyle},
+			{text: "-456", style: deletedStyle},
+		}
+		cases := []struct {
+			name      string
+			maxWidth  int
+			wantPlain string
+			wantColor string
+		}{
+			{
+				name:      "mid first segment",
+				maxWidth:  2,
+				wantPlain: "a…",
+				wantColor: headerInfoStyle.Render("a") + headerInfoStyle.Render("…"),
+			},
+			{
+				name:      "exact boundary at end of first segment",
+				maxWidth:  3,
+				wantPlain: "ab…",
+				// target=2 fits seg1 completely; seg2 breaks with empty part and owns ellipsis style.
+				wantColor: headerInfoStyle.Render("ab") + addedStyle.Render("…"),
+			},
+			{
+				name:      "mid second segment",
+				maxWidth:  5,
+				wantPlain: "ab+1…",
+				wantColor: headerInfoStyle.Render("ab") + addedStyle.Render("+1") + addedStyle.Render("…"),
+			},
+			{
+				name:      "exact boundary skipping empty segment to third non-empty segment",
+				maxWidth:  7,
+				wantPlain: "ab+123…",
+				wantColor: headerInfoStyle.Render("ab") + addedStyle.Render("+123") + deletedStyle.Render("…"),
+			},
+			{
+				name:      "mid third non-empty segment",
+				maxWidth:  9,
+				wantPlain: "ab+123-4…",
+				wantColor: headerInfoStyle.Render("ab") + addedStyle.Render("+123") + deletedStyle.Render("-4") + deletedStyle.Render("…"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotColor := renderTruncatedSegments(segs, tc.maxWidth, false)
+				assertValidANSISequences(t, gotColor)
+				if gotColor != tc.wantColor {
+					t.Errorf("color = %q, want %q", gotColor, tc.wantColor)
+				}
+				if gotPlain := stripANSI(gotColor); gotPlain != tc.wantPlain {
+					t.Errorf("stripped = %q, want %q", gotPlain, tc.wantPlain)
+				}
+				if gotW := lipgloss.Width(stripANSI(gotColor)); gotW > tc.maxWidth {
+					t.Errorf("display width %d > maxWidth %d", gotW, tc.maxWidth)
+				}
+
+				gotNoColor := renderTruncatedSegments(segs, tc.maxWidth, true)
+				if gotNoColor != tc.wantPlain {
+					t.Errorf("noColor = %q, want %q", gotNoColor, tc.wantPlain)
+				}
+				if strings.ContainsRune(gotNoColor, '\x1b') {
+					t.Errorf("noColor leaked ESC: %q", gotNoColor)
+				}
+			})
+		}
+	})
+
+	t.Run("CJK wide runes respect display width and never split ANSI", func(t *testing.T) {
+		segs := []styledSegment{
+			{text: "a", style: headerInfoStyle},
+			{text: "日本語", style: addedStyle},
+			{text: "-9", style: deletedStyle},
+		}
+		cases := []struct {
+			maxWidth  int
+			wantPlain string
+			wantColor string
+		}{
+			{
+				maxWidth:  1,
+				wantPlain: "…",
+				wantColor: headerInfoStyle.Render("…"),
+			},
+			{
+				maxWidth:  2,
+				wantPlain: "a…",
+				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("…"),
+			},
+			{
+				maxWidth:  3,
+				wantPlain: "a…",
+				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("…"),
+			},
+			{
+				maxWidth:  4,
+				wantPlain: "a日…",
+				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("日") + addedStyle.Render("…"),
+			},
+			{
+				maxWidth:  6,
+				wantPlain: "a日本…",
+				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("日本") + addedStyle.Render("…"),
+			},
+			{
+				maxWidth:  8,
+				wantPlain: "a日本語…",
+				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("日本語") + deletedStyle.Render("…"),
+			},
+			{
+				maxWidth:  9,
+				wantPlain: "a日本語-9",
+				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("日本語") + deletedStyle.Render("-9"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("w=%d", tc.maxWidth), func(t *testing.T) {
+				gotColor := renderTruncatedSegments(segs, tc.maxWidth, false)
+				assertValidANSISequences(t, gotColor)
+				if gotColor != tc.wantColor {
+					t.Errorf("color = %q, want %q", gotColor, tc.wantColor)
+				}
+				if gotW := lipgloss.Width(stripANSI(gotColor)); gotW > tc.maxWidth {
+					t.Errorf("display width %d > %d (%q)", gotW, tc.maxWidth, stripANSI(gotColor))
+				}
+
+				gotNoColor := renderTruncatedSegments(segs, tc.maxWidth, true)
+				if gotNoColor != tc.wantPlain {
+					t.Errorf("noColor = %q, want %q", gotNoColor, tc.wantPlain)
+				}
+				if strings.ContainsRune(gotNoColor, '\x1b') {
+					t.Errorf("noColor leaked ESC: %q", gotNoColor)
+				}
+			})
+		}
+
+		// Leading wide rune with maxWidth=2 cannot fit rune (width 2) + ellipsis (width 1).
+		wideOnly := []styledSegment{{text: "日本", style: addedStyle}}
+		gotWide2 := renderTruncatedSegments(wideOnly, 2, false)
+		assertValidANSISequences(t, gotWide2)
+		if gotWide2 != addedStyle.Render("…") {
+			t.Errorf("leading wide rune maxWidth=2 got %q, want %q", gotWide2, addedStyle.Render("…"))
+		}
+		if got := renderTruncatedSegments(wideOnly, 2, true); got != "…" {
+			t.Errorf("leading wide rune maxWidth=2 noColor got %q, want %q", got, "…")
+		}
+	})
+}
+
+func TestAppModel_HeaderStatColors(t *testing.T) {
+	setTrueColorProfile(t)
+
+	cases := []struct {
+		name      string
+		added     int
+		deleted   int
+		net       int
+		rangeLbl  string
+		wantAdd   string
+		wantDel   string
+		wantNet   string
+		forbidAdd string
+		forbidDel string
+	}{
+		{
+			name:    "no range mixed positive net",
+			added:   15,
+			deleted: 5,
+			net:     10,
+			wantAdd: addedStyle.Render("+15"),
+			wantDel: deletedStyle.Render("-5"),
+			wantNet: addedStyle.Render("+10"),
+		},
+		{
+			name:     "with range negative net",
+			added:    3,
+			deleted:  12,
+			net:      -9,
+			rangeLbl: "v1.0.0..v2.0.0",
+			wantAdd:  addedStyle.Render("+3"),
+			wantDel:  deletedStyle.Render("-12"),
+			wantNet:  deletedStyle.Render("-9"),
+		},
+		{
+			name:      "added only keeps deleted zero uncolored",
+			added:     7,
+			deleted:   0,
+			net:       7,
+			rangeLbl:  "HEAD~1..HEAD",
+			wantAdd:   addedStyle.Render("+7"),
+			wantDel:   headerInfoStyle.Render("-0"),
+			wantNet:   addedStyle.Render("+7"),
+			forbidDel: deletedStyle.Render("-0"),
+		},
+		{
+			name:      "deleted only keeps added zero uncolored",
+			added:     0,
+			deleted:   9,
+			net:       -9,
+			wantAdd:   headerInfoStyle.Render("+0"),
+			wantDel:   deletedStyle.Render("-9"),
+			wantNet:   deletedStyle.Render("-9"),
+			forbidAdd: addedStyle.Render("+0"),
+		},
+		{
+			name:      "all zero leaves stats headerInfoStyle",
+			added:     0,
+			deleted:   0,
+			net:       0,
+			rangeLbl:  "v1..v1",
+			wantAdd:   headerInfoStyle.Render("+0"),
+			wantDel:   headerInfoStyle.Render("-0"),
+			wantNet:   headerInfoStyle.Render("+0"),
+			forbidAdd: addedStyle.Render("+0"),
+			forbidDel: deletedStyle.Render("-0"),
+		},
+		{
+			name:    "balanced non-zero keeps net zero headerInfoStyle",
+			added:   4,
+			deleted: 4,
+			net:     0,
+			wantAdd: addedStyle.Render("+4"),
+			wantDel: deletedStyle.Render("-4"),
+			wantNet: headerInfoStyle.Render("+0"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := &model.TreeReport{
+				Target: "pkg",
+				Summary: model.Summary{
+					TotalFiles:   2,
+					TotalAdded:   tc.added,
+					TotalDeleted: tc.deleted,
+					Net:          tc.net,
+				},
+				Root: &model.TreeNode{Name: ".", Path: ".", IsDir: true, Expanded: true},
+			}
+
+			app := NewAppModel(rep, Options{NoColor: false, RangeLabel: tc.rangeLbl})
+			app.width = 160
+			header := app.renderHeader()
+			assertValidANSISequences(t, header)
+
+			if tc.rangeLbl != "" {
+				wantRange := headerRangeStyle.Render("Range: " + tc.rangeLbl)
+				if !strings.Contains(header, wantRange) {
+					t.Errorf("header missing headerRangeStyle range %q; got %q", wantRange, header)
+				}
+			}
+			wantPrefix := "Target: pkg"
+			if tc.rangeLbl != "" {
+				wantPrefix = "  |  Target: pkg"
+			}
+			wantStats := headerInfoStyle.Render(fmt.Sprintf("%s  |  Files: 2  Added: ", wantPrefix)) +
+				tc.wantAdd +
+				headerInfoStyle.Render("  Deleted: ") +
+				tc.wantDel +
+				headerInfoStyle.Render("  Net: ") +
+				tc.wantNet
+			if !strings.Contains(header, wantStats) {
+				t.Errorf("header missing stats %q;\ngot %q", wantStats, header)
+			}
+			if tc.forbidAdd != "" && strings.Contains(header, tc.forbidAdd) {
+				t.Errorf("header unexpectedly colored zero added: %q", header)
+			}
+			if tc.forbidDel != "" && strings.Contains(header, tc.forbidDel) {
+				t.Errorf("header unexpectedly colored zero deleted: %q", header)
+			}
+
+			appNC := NewAppModel(rep, Options{NoColor: true, RangeLabel: tc.rangeLbl})
+			appNC.width = 160
+			ncHeader := appNC.renderHeader()
+			if strings.ContainsRune(ncHeader, '\x1b') {
+				t.Errorf("NoColor header leaked ESC: %q", ncHeader)
+			}
+		})
+	}
+
+	t.Run("narrow widths sweep never splits ANSI", func(t *testing.T) {
+		rep := &model.TreeReport{
+			Target: "very/long/target/path",
+			Summary: model.Summary{
+				TotalFiles:   42,
+				TotalAdded:   1234,
+				TotalDeleted: 567,
+				Net:          667,
+			},
+			Root: &model.TreeNode{Name: ".", Path: ".", IsDir: true, Expanded: true},
+		}
+		for _, rangeLbl := range []string{"", "main..feature/stat-colors"} {
+			for _, noColor := range []bool{false, true} {
+				for w := 1; w <= 120; w += 3 {
+					app := NewAppModel(rep, Options{NoColor: noColor, RangeLabel: rangeLbl})
+					app.width = w
+					header := app.renderHeader()
+					line := strings.TrimSuffix(header, "\n")
+					if strings.Count(header, "\n") != 1 {
+						t.Fatalf("range=%q noColor=%v w=%d expected single line, got %q", rangeLbl, noColor, w, header)
+					}
+					if noColor {
+						if strings.ContainsRune(line, '\x1b') {
+							t.Errorf("range=%q w=%d NoColor leaked ESC: %q", rangeLbl, w, line)
+						}
+					} else {
+						assertValidANSISequences(t, line)
+					}
+					titleW := lipgloss.Width(app.styled(titleStyle, "git-dirstat TUI"))
+					if w > titleW+2 && lipgloss.Width(stripANSI(line)) > w {
+						t.Errorf("range=%q noColor=%v w=%d width %d > %d: %q",
+							rangeLbl, noColor, w, lipgloss.Width(stripANSI(line)), w, stripANSI(line))
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestAppModel_TreePaneStatColors(t *testing.T) {
+	setTrueColorProfile(t)
+
+	root := &model.TreeNode{
+		Name:     ".",
+		Path:     ".",
+		IsDir:    true,
+		Files:    4,
+		Added:    10,
+		Deleted:  8,
+		Net:      2,
+		Expanded: true,
+		Children: []*model.TreeNode{
+			{Name: "del_only.go", Path: "del_only.go", Files: 1, Added: 0, Deleted: 5, Net: -5},
+			{Name: "add_only.go", Path: "add_only.go", Files: 1, Added: 5, Deleted: 0, Net: 5},
+			{Name: "mixed.go", Path: "mixed.go", Files: 1, Added: 5, Deleted: 3, Net: 2},
+			{Name: "zero.bin", Path: "zero.bin", Files: 1, Added: 0, Deleted: 0, Net: 0},
+		},
+	}
+	rep := &model.TreeReport{
+		Target:  ".",
+		Summary: model.Summary{TotalFiles: 4, TotalAdded: 10, TotalDeleted: 8, Net: 2},
+		Root:    root,
+	}
+
+	app := NewAppModel(rep, Options{NoColor: false})
+	app.width = 120
+	app.height = 24
+	app.cursor = 0 // keep cursor on root so all child rows are rendered without cursorStyle wrapper
+
+	rendered := app.renderTreePane(80, 20)
+	assertValidANSISequences(t, rendered)
+	lines := strings.Split(rendered, "\n")
+
+	findRow := func(all []string, name string) string {
+		for _, l := range all {
+			if strings.Contains(stripANSI(l), name) {
+				return l
+			}
+		}
+		t.Fatalf("row containing %q not found in:\n%s", name, strings.Join(all, "\n"))
+		return ""
+	}
+
+	cases := []struct {
+		name      string
+		wantSub   string
+		forbidSub []string
+	}{
+		{
+			name:      "del_only.go",
+			wantSub:   "+0/" + deletedStyle.Render("-5"),
+			forbidSub: []string{addedStyle.Render("+0")},
+		},
+		{
+			name:      "add_only.go",
+			wantSub:   addedStyle.Render("+5") + "/-0",
+			forbidSub: []string{deletedStyle.Render("-0")},
+		},
+		{
+			name:    "mixed.go",
+			wantSub: addedStyle.Render("+5") + "/" + deletedStyle.Render("-3"),
+		},
+		{
+			name:      "zero.bin",
+			wantSub:   "+0/-0",
+			forbidSub: []string{addedStyle.Render("+0"), deletedStyle.Render("-0")},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			row := findRow(lines, tc.name)
+			if !strings.Contains(row, tc.wantSub) {
+				t.Errorf("row %q missing %q", row, tc.wantSub)
+			}
+			for _, f := range tc.forbidSub {
+				if strings.Contains(row, f) {
+					t.Errorf("row %q unexpectedly contains %q", row, f)
+				}
+			}
+		})
+	}
+
+	appNC := NewAppModel(rep, Options{NoColor: true})
+	appNC.width = 120
+	appNC.height = 24
+	appNC.cursor = 0
+	ncRendered := appNC.renderTreePane(80, 20)
+	if strings.ContainsRune(ncRendered, '\x1b') {
+		t.Errorf("NoColor tree pane leaked ESC: %q", ncRendered)
+	}
+	for _, want := range []string{"+0/-5", "+5/-0", "+5/-3", "+0/-0"} {
+		if !strings.Contains(ncRendered, want) {
+			t.Errorf("NoColor tree pane missing %q:\n%s", want, ncRendered)
+		}
+	}
+}
+
+func TestAppModel_DetailPaneStatColors(t *testing.T) {
+	setTrueColorProfile(t)
+
+	t.Run("directory summary Net colors and direct file rows when risk OFF", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			net     int
+			wantNet string
+		}{
+			{name: "positive net", net: 8, wantNet: addedStyle.Render("+8")},
+			{name: "negative net", net: -4, wantNet: deletedStyle.Render("-4")},
+			{name: "zero net", net: 0, wantNet: "+0"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := &model.TreeNode{
+					Name:     "pkg/",
+					Path:     "pkg/",
+					IsDir:    true,
+					Files:    4,
+					Added:    10,
+					Deleted:  10 - tc.net,
+					Net:      tc.net,
+					Expanded: true,
+					FileDiffs: []model.FileDiff{
+						{Path: "pkg/mixed.go", Added: 5, Deleted: 3},
+						{Path: "pkg/add.go", Added: 5, Deleted: 0},
+						{Path: "pkg/del.go", Added: 0, Deleted: 5},
+						{Path: "pkg/zero.bin", Added: 0, Deleted: 0},
+					},
+				}
+				rep := &model.TreeReport{Target: ".", Root: dir}
+				app := NewAppModel(rep, Options{NoColor: false})
+				app.cursor = 0
+
+				rendered := app.renderDetailPane(80, 16)
+				assertValidANSISequences(t, rendered)
+				lines := strings.Split(rendered, "\n")
+				if len(lines) < 3 {
+					t.Fatalf("expected >=3 header lines, got %d: %q", len(lines), rendered)
+				}
+				wantSummary := "Files: 4  |  Net: " + tc.wantNet
+				if lines[2] != wantSummary {
+					t.Errorf("dir summary line = %q, want %q", lines[2], wantSummary)
+				}
+				if tc.net == 0 && (strings.Contains(lines[2], addedStyle.Render("+0")) || strings.Contains(lines[2], deletedStyle.Render("+0"))) {
+					t.Errorf("zero net should be uncolored: %q", lines[2])
+				}
+
+				for _, wantRow := range []string{
+					"• pkg/mixed.go (" + addedStyle.Render("+5") + " / " + deletedStyle.Render("-3") + ")",
+					"• pkg/add.go (" + addedStyle.Render("+5") + " / -0)",
+					"• pkg/del.go (+0 / " + deletedStyle.Render("-5") + ")",
+					"• pkg/zero.bin (+0 / -0)",
+				} {
+					if !strings.Contains(rendered, wantRow) {
+						t.Errorf("detail pane missing direct file row %q;\ngot:\n%s", wantRow, rendered)
+					}
+				}
+
+				// Narrow widths must not split ANSI or overflow width.
+				for w := 1; w <= 36; w++ {
+					narrow := app.renderDetailPane(w, 16)
+					for _, l := range strings.Split(narrow, "\n") {
+						assertValidANSISequences(t, l)
+						if lipgloss.Width(stripANSI(l)) > w {
+							t.Errorf("w=%d line overflowed (%d > %d): %q", w, lipgloss.Width(stripANSI(l)), w, stripANSI(l))
+						}
+					}
+				}
+
+				appNC := NewAppModel(rep, Options{NoColor: true})
+				nc := appNC.renderDetailPane(80, 16)
+				if strings.ContainsRune(nc, '\x1b') {
+					t.Errorf("NoColor dir detail pane leaked ESC: %q", nc)
+				}
+			})
+		}
+	})
+
+	t.Run("file summary Diff and Net plus no-DiffLoader fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			added     int
+			deleted   int
+			net       int
+			wantAdd   string
+			wantDel   string
+			wantNet   string
+			forbidAdd string
+			forbidDel string
+		}{
+			{
+				name:    "mixed positive net",
+				added:   5,
+				deleted: 3,
+				net:     2,
+				wantAdd: addedStyle.Render("+5"),
+				wantDel: deletedStyle.Render("-3"),
+				wantNet: addedStyle.Render("+2"),
+			},
+			{
+				name:    "mixed negative net",
+				added:   2,
+				deleted: 7,
+				net:     -5,
+				wantAdd: addedStyle.Render("+2"),
+				wantDel: deletedStyle.Render("-7"),
+				wantNet: deletedStyle.Render("-5"),
+			},
+			{
+				name:    "balanced net zero",
+				added:   4,
+				deleted: 4,
+				net:     0,
+				wantAdd: addedStyle.Render("+4"),
+				wantDel: deletedStyle.Render("-4"),
+				wantNet: "+0",
+			},
+			{
+				name:      "added only",
+				added:     5,
+				deleted:   0,
+				net:       5,
+				wantAdd:   addedStyle.Render("+5"),
+				wantDel:   "-0",
+				wantNet:   addedStyle.Render("+5"),
+				forbidDel: deletedStyle.Render("-0"),
+			},
+			{
+				name:      "deleted only",
+				added:     0,
+				deleted:   5,
+				net:       -5,
+				wantAdd:   "+0",
+				wantDel:   deletedStyle.Render("-5"),
+				wantNet:   deletedStyle.Render("-5"),
+				forbidAdd: addedStyle.Render("+0"),
+			},
+			{
+				name:      "all zero",
+				added:     0,
+				deleted:   0,
+				net:       0,
+				wantAdd:   "+0",
+				wantDel:   "-0",
+				wantNet:   "+0",
+				forbidAdd: addedStyle.Render("+0"),
+				forbidDel: deletedStyle.Render("-0"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fileNode := &model.TreeNode{
+					Name:    "file.go",
+					Path:    "pkg/file.go",
+					IsDir:   false,
+					Files:   1,
+					Added:   tc.added,
+					Deleted: tc.deleted,
+					Net:     tc.net,
+				}
+				rep := &model.TreeReport{Target: ".", Root: fileNode}
+				app := NewAppModel(rep, Options{NoColor: false, DiffLoader: nil})
+
+				rendered := app.renderDetailPane(80, 10)
+				assertValidANSISequences(t, rendered)
+				lines := strings.Split(rendered, "\n")
+				if len(lines) < 5 {
+					t.Fatalf("expected >=5 lines, got %d: %q", len(lines), rendered)
+				}
+				wantSummary := "Diff: " + tc.wantAdd + " / " + tc.wantDel + "  |  Net: " + tc.wantNet
+				if lines[2] != wantSummary {
+					t.Errorf("file summary line = %q, want %q", lines[2], wantSummary)
+				}
+				wantFallback := "  File diff: " + tc.wantAdd + " / " + tc.wantDel
+				if lines[4] != wantFallback {
+					t.Errorf("no-DiffLoader line = %q, want %q", lines[4], wantFallback)
+				}
+				if tc.forbidAdd != "" && (strings.Contains(lines[2], tc.forbidAdd) || strings.Contains(lines[4], tc.forbidAdd)) {
+					t.Errorf("unexpectedly colored zero added: %q / %q", lines[2], lines[4])
+				}
+				if tc.forbidDel != "" && (strings.Contains(lines[2], tc.forbidDel) || strings.Contains(lines[4], tc.forbidDel)) {
+					t.Errorf("unexpectedly colored zero deleted: %q / %q", lines[2], lines[4])
+				}
+
+				for w := 1; w <= 30; w++ {
+					narrow := app.renderDetailPane(w, 10)
+					for _, l := range strings.Split(narrow, "\n") {
+						assertValidANSISequences(t, l)
+						if lipgloss.Width(stripANSI(l)) > w {
+							t.Errorf("w=%d line overflowed (%d > %d): %q", w, lipgloss.Width(stripANSI(l)), w, stripANSI(l))
+						}
+					}
+				}
+
+				appNC := NewAppModel(rep, Options{NoColor: true, DiffLoader: nil})
+				if nc := appNC.renderDetailPane(80, 10); strings.ContainsRune(nc, '\x1b') {
+					t.Errorf("NoColor file detail pane leaked ESC: %q", nc)
+				}
+			})
+		}
+	})
+}

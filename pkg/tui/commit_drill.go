@@ -1414,25 +1414,30 @@ func (m *AppModel) renderDrillHeader() string {
 	if !c.Date.IsZero() {
 		dateStr = " (" + c.Date.Format("2006-01-02") + ")"
 	}
-	stats := fmt.Sprintf("  |  %s%s  |  Files: %d  +%d / -%d",
-		sanitizeBlameField(c.AuthorName), dateStr, sum.TotalFiles, sum.TotalAdded, sum.TotalDeleted)
+	statsSegs := []styledSegment{
+		{text: fmt.Sprintf("  |  %s%s  |  Files: %d  ", sanitizeBlameField(c.AuthorName), dateStr, sum.TotalFiles), style: headerInfoStyle},
+	}
+	statsSegs = append(statsSegs, m.diffStatSegments(sum.TotalAdded, sum.TotalDeleted, " / ", headerInfoStyle)...)
 	if d.report.Truncated {
 		shown := sum.TotalFiles
 		if d.report.TotalMatched > 0 && shown > d.report.TotalMatched {
 			shown = d.report.TotalMatched
 		}
-		stats += fmt.Sprintf(" [first %d/%d]", shown, d.report.TotalMatched)
+		statsSegs = append(statsSegs, styledSegment{
+			text:  fmt.Sprintf(" [first %d/%d]", shown, d.report.TotalMatched),
+			style: headerInfoStyle,
+		})
 	}
 
 	var info string
 	if availWidth > 0 && lipgloss.Width(commitText) >= availWidth {
 		info = m.styled(headerRangeStyle, truncateToWidth(commitText, availWidth))
 	} else {
-		statsText := stats
+		statsAvail := 0
 		if availWidth > 0 {
-			statsText = truncateToWidth(stats, availWidth-lipgloss.Width(commitText))
+			statsAvail = availWidth - lipgloss.Width(commitText)
 		}
-		info = m.styled(headerRangeStyle, commitText) + m.styled(headerInfoStyle, statsText)
+		info = m.styled(headerRangeStyle, commitText) + renderTruncatedSegments(statsSegs, statsAvail, m.opts.NoColor)
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Center, title, "  ", info) + "\n"
 }
@@ -1547,18 +1552,7 @@ func (m *AppModel) renderDrillTreePane(width, height int) string {
 			namePart = m.styled(dirStyle, sanitizeBlameField(n.Name))
 		}
 
-		diffPart := fmt.Sprintf("+%d/-%d", n.Added, n.Deleted)
-		if n.Added > 0 || n.Deleted > 0 {
-			addStr := fmt.Sprintf("+%d", n.Added)
-			delStr := fmt.Sprintf("-%d", n.Deleted)
-			if n.Added > 0 {
-				addStr = m.styled(addedStyle, addStr)
-			}
-			if n.Deleted > 0 {
-				delStr = m.styled(deletedStyle, delStr)
-			}
-			diffPart = addStr + "/" + delStr
-		}
+		diffPart := m.formatDiffStat(n.Added, n.Deleted, "/")
 
 		pctPart := ""
 		if m.opts.ShowPercent {
@@ -1629,32 +1623,29 @@ func (m *AppModel) renderDrillDetailPane(width, height int) string {
 
 	lines = append(lines, truncateToWidth("Path: "+sanitizeBlameField(curr.Path), width))
 	if curr.IsDir {
-		lines = append(lines, truncateToWidth(fmt.Sprintf("Files: %d  |  Net: %+d", curr.Files, curr.Net), width))
+		segs := []styledSegment{
+			{text: fmt.Sprintf("Files: %d  |  Net: ", curr.Files)},
+			{text: fmt.Sprintf("%+d", curr.Net), style: m.netStatStyle(curr.Net, lipgloss.Style{})},
+		}
+		lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 	} else {
-		plainBadge := ""
+		segs := make([]styledSegment, 0, 10)
 		if curr.Status != model.FileStatusUnknown {
-			plainBadge += "[" + string(curr.Status) + "]"
+			segs = append(segs, styledSegment{text: "[" + string(curr.Status) + "]", style: m.styleForFileStatus(curr.Status)})
 		}
 		if curr.IsBinary {
-			plainBadge += "[B]"
+			segs = append(segs, styledSegment{text: "[B]", style: statusBinaryStyle})
 		}
-		if plainBadge != "" {
-			plainBadge += "  "
+		if len(segs) > 0 {
+			segs = append(segs, styledSegment{text: "  "})
 		}
-		plainDiffSummary := fmt.Sprintf("%sDiff: +%d / -%d  |  Net: %+d", plainBadge, curr.Added, curr.Deleted, curr.Net)
-		if lipgloss.Width(plainDiffSummary) > width {
-			lines = append(lines, truncateToWidth(plainDiffSummary, width))
-		} else {
-			badge := ""
-			if b := m.renderStatusBadge(curr.Status, curr.IsBinary); b != "" {
-				badge = b + "  "
-			}
-			diffSummary := fmt.Sprintf("%s / %s",
-				m.styled(addedStyle, fmt.Sprintf("+%d", curr.Added)),
-				m.styled(deletedStyle, fmt.Sprintf("-%d", curr.Deleted)),
-			)
-			lines = append(lines, fmt.Sprintf("%sDiff: %s  |  Net: %+d", badge, diffSummary, curr.Net))
-		}
+		segs = append(segs, styledSegment{text: "Diff: "})
+		segs = append(segs, m.diffStatSegments(curr.Added, curr.Deleted, " / ", lipgloss.Style{})...)
+		segs = append(segs,
+			styledSegment{text: "  |  Net: "},
+			styledSegment{text: fmt.Sprintf("%+d", curr.Net), style: m.netStatStyle(curr.Net, lipgloss.Style{})},
+		)
+		lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 	}
 	lines = append(lines, strings.Repeat("─", width))
 
@@ -1759,13 +1750,16 @@ func (m *AppModel) appendDrillDirInfo(lines *[]string, d *commitDrillState, curr
 			badge = b + " "
 			plainBadge += " "
 		}
-		tail := fmt.Sprintf("%s (+%d / -%d)", sanitizeBlameField(f.Path), f.Added, f.Deleted)
+		tailSegs := make([]styledSegment, 0, 5)
+		tailSegs = append(tailSegs, styledSegment{text: sanitizeBlameField(f.Path) + " ("})
+		tailSegs = append(tailSegs, m.diffStatSegments(f.Added, f.Deleted, " / ", lipgloss.Style{})...)
+		tailSegs = append(tailSegs, styledSegment{text: ")"})
 		badgeWidth := lipgloss.Width(plainBadge)
 		if width <= badgeWidth {
 			*lines = append(*lines, truncateToWidth(plainBadge, width))
 			continue
 		}
-		*lines = append(*lines, badge+truncateToWidth(tail, width-badgeWidth))
+		*lines = append(*lines, badge+renderTruncatedSegments(tailSegs, width-badgeWidth, m.opts.NoColor))
 	}
 }
 

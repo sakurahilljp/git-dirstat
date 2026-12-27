@@ -16,6 +16,58 @@ func (m *AppModel) styled(s lipgloss.Style, text string) string {
 	return s.Render(text)
 }
 
+func (m *AppModel) diffStatStyle(added bool, count int, base lipgloss.Style) lipgloss.Style {
+	if count <= 0 {
+		return base
+	}
+	if added {
+		return addedStyle
+	}
+	return deletedStyle
+}
+
+func (m *AppModel) diffStatSegments(added, deleted int, sep string, base lipgloss.Style) []styledSegment {
+	return []styledSegment{
+		{text: fmt.Sprintf("+%d", added), style: m.diffStatStyle(true, added, base)},
+		{text: sep, style: base},
+		{text: fmt.Sprintf("-%d", deleted), style: m.diffStatStyle(false, deleted, base)},
+	}
+}
+
+func (m *AppModel) netStatStyle(net int, base lipgloss.Style) lipgloss.Style {
+	if net > 0 {
+		return addedStyle
+	}
+	if net < 0 {
+		return deletedStyle
+	}
+	return base
+}
+
+func (m *AppModel) formatDiffStat(added, deleted int, sep string) string {
+	addStr := fmt.Sprintf("+%d", added)
+	delStr := fmt.Sprintf("-%d", deleted)
+	if added > 0 {
+		addStr = m.styled(addedStyle, addStr)
+	}
+	if deleted > 0 {
+		delStr = m.styled(deletedStyle, delStr)
+	}
+	return addStr + sep + delStr
+}
+
+func (m *AppModel) headerStatsSegments(prefix string, sum model.Summary) []styledSegment {
+	segs := []styledSegment{
+		{text: fmt.Sprintf("%s  |  Files: %d  Added: ", prefix, sum.TotalFiles), style: headerInfoStyle},
+		{text: fmt.Sprintf("+%d", sum.TotalAdded), style: m.diffStatStyle(true, sum.TotalAdded, headerInfoStyle)},
+		{text: "  Deleted: ", style: headerInfoStyle},
+		{text: fmt.Sprintf("-%d", sum.TotalDeleted), style: m.diffStatStyle(false, sum.TotalDeleted, headerInfoStyle)},
+		{text: "  Net: ", style: headerInfoStyle},
+		{text: fmt.Sprintf("%+d", sum.Net), style: m.netStatStyle(sum.Net, headerInfoStyle)},
+	}
+	return segs
+}
+
 func (m *AppModel) paneBoxStyle(focused bool) lipgloss.Style {
 	if m.opts.NoColor {
 		return lipgloss.NewStyle().
@@ -79,24 +131,19 @@ func (m *AppModel) renderHeader() string {
 
 	var info string
 	if rangeLabel == "" {
-		stats := fmt.Sprintf("Target: %s  |  Files: %d  Added: +%d  Deleted: -%d  Net: %+d",
-			target, sum.TotalFiles, sum.TotalAdded, sum.TotalDeleted, sum.Net)
-		if availWidth > 0 {
-			stats = truncateToWidth(stats, availWidth)
-		}
-		info = m.styled(headerInfoStyle, stats)
+		statsSegs := m.headerStatsSegments("Target: "+target, sum)
+		info = renderTruncatedSegments(statsSegs, availWidth, m.opts.NoColor)
 	} else {
 		rangeText := "Range: " + rangeLabel
-		stats := fmt.Sprintf("  |  Target: %s  |  Files: %d  Added: +%d  Deleted: -%d  Net: %+d",
-			target, sum.TotalFiles, sum.TotalAdded, sum.TotalDeleted, sum.Net)
 		if availWidth > 0 && lipgloss.Width(rangeText) >= availWidth {
 			info = m.styled(headerRangeStyle, truncateToWidth(rangeText, availWidth))
 		} else {
-			statsText := stats
+			statsAvail := 0
 			if availWidth > 0 {
-				statsText = truncateToWidth(stats, availWidth-lipgloss.Width(rangeText))
+				statsAvail = availWidth - lipgloss.Width(rangeText)
 			}
-			info = m.styled(headerRangeStyle, rangeText) + m.styled(headerInfoStyle, statsText)
+			statsSegs := m.headerStatsSegments("  |  Target: "+target, sum)
+			info = m.styled(headerRangeStyle, rangeText) + renderTruncatedSegments(statsSegs, statsAvail, m.opts.NoColor)
 		}
 	}
 
@@ -177,10 +224,7 @@ func (m *AppModel) renderTreePane(width, height int) string {
 			namePart = m.styled(dirStyle, n.Name)
 		}
 
-		diffPart := fmt.Sprintf("+%d/-%d", n.Added, n.Deleted)
-		if n.Added > 0 {
-			diffPart = m.styled(addedStyle, fmt.Sprintf("+%d", n.Added)) + "/" + m.styled(deletedStyle, fmt.Sprintf("-%d", n.Deleted))
-		}
+		diffPart := m.formatDiffStat(n.Added, n.Deleted, "/")
 
 		pctPart := ""
 		if m.opts.ShowPercent {
@@ -237,13 +281,20 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 
 	lines = append(lines, truncateToWidth(fmt.Sprintf("Path: %s", curr.Path), width))
 	if curr.IsDir {
-		lines = append(lines, truncateToWidth(fmt.Sprintf("Files: %d  |  Net: %+d", curr.Files, curr.Net), width))
+		segs := []styledSegment{
+			{text: fmt.Sprintf("Files: %d  |  Net: ", curr.Files)},
+			{text: fmt.Sprintf("%+d", curr.Net), style: m.netStatStyle(curr.Net, lipgloss.Style{})},
+		}
+		lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 	} else {
-		diffSummary := fmt.Sprintf("%s / %s",
-			m.styled(addedStyle, fmt.Sprintf("+%d", curr.Added)),
-			m.styled(deletedStyle, fmt.Sprintf("-%d", curr.Deleted)),
+		segs := make([]styledSegment, 0, 6)
+		segs = append(segs, styledSegment{text: "Diff: "})
+		segs = append(segs, m.diffStatSegments(curr.Added, curr.Deleted, " / ", lipgloss.Style{})...)
+		segs = append(segs,
+			styledSegment{text: "  |  Net: "},
+			styledSegment{text: fmt.Sprintf("%+d", curr.Net), style: m.netStatStyle(curr.Net, lipgloss.Style{})},
 		)
-		lines = append(lines, fmt.Sprintf("Diff: %s  |  Net: %+d", diffSummary, curr.Net))
+		lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 	}
 	if m.showRiskHeaderLineForHeight(height) {
 		lines = append(lines, m.renderRiskHeaderLine(curr, width))
@@ -296,8 +347,11 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 					r, _ := m.fileRiskByPath(f.Path)
 					lines = append(lines, m.renderDirectoryRiskFileRow(f, r, "", width))
 				} else {
-					diffInfo := fmt.Sprintf("+%d / -%d", f.Added, f.Deleted)
-					lines = append(lines, truncateToWidth(fmt.Sprintf("• %s (%s)", f.Path, diffInfo), width))
+					segs := make([]styledSegment, 0, 5)
+					segs = append(segs, styledSegment{text: fmt.Sprintf("• %s (", f.Path)})
+					segs = append(segs, m.diffStatSegments(f.Added, f.Deleted, " / ", lipgloss.Style{})...)
+					segs = append(segs, styledSegment{text: ")"})
+					lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 				}
 			}
 		}
@@ -306,7 +360,10 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 
 	// File selected
 	if m.opts.DiffLoader == nil {
-		lines = append(lines, fmt.Sprintf("  File diff: +%d / -%d", curr.Added, curr.Deleted))
+		segs := make([]styledSegment, 0, 4)
+		segs = append(segs, styledSegment{text: "  File diff: "})
+		segs = append(segs, m.diffStatSegments(curr.Added, curr.Deleted, " / ", lipgloss.Style{})...)
+		lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 		return strings.Join(lines, "\n")
 	}
 

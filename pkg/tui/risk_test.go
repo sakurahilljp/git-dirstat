@@ -1576,3 +1576,97 @@ func TestAppModel_CycleRiskModeAndSyncSortReset(t *testing.T) {
 		}
 	})
 }
+
+func TestAppModel_RenderDirectoryRiskFileRowStatColors(t *testing.T) {
+	setTrueColorProfile(t)
+
+	app := NewAppModel(createTestTreeReport(), Options{NoColor: false})
+	appNC := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+
+	cases := []struct {
+		name      string
+		diff      model.FileDiff
+		risk      model.NodeRisk
+		baseDir   string
+		wantRow   string
+		forbidSub []string
+	}{
+		{
+			name:    "high badge with mixed counts and churn",
+			diff:    model.FileDiff{Path: "pkg/tree.go", Added: 12, Deleted: 4},
+			risk:    model.NodeRisk{Level: model.RiskHigh, Commits: 5, Authors: 3, FixCommits: 2, RevertCommits: 1},
+			baseDir: "pkg",
+			wantRow: riskHighStyle.Render("[!]") + " tree.go (" +
+				addedStyle.Render("+12") + " / " + deletedStyle.Render("-4") +
+				")  5 commits · 3 authors · 2 fix, 1 revert",
+		},
+		{
+			name:      "med badge with deleted only keeps +0 uncolored",
+			diff:      model.FileDiff{Path: "pkg/app.go", Added: 0, Deleted: 7},
+			risk:      model.NodeRisk{Level: model.RiskMedium, Commits: 2, Authors: 1},
+			baseDir:   "pkg",
+			wantRow:   riskMedStyle.Render("[~]") + " app.go (+0 / " + deletedStyle.Render("-7") + ")  2 commits · 1 author",
+			forbidSub: []string{addedStyle.Render("+0")},
+		},
+		{
+			name:      "low unbadged with added only keeps -0 uncolored",
+			diff:      model.FileDiff{Path: "pkg/new.go", Added: 9, Deleted: 0},
+			risk:      model.NodeRisk{Level: model.RiskLow},
+			baseDir:   "pkg",
+			wantRow:   "• new.go (" + addedStyle.Render("+9") + " / -0)",
+			forbidSub: []string{deletedStyle.Render("-0")},
+		},
+		{
+			name:      "high badge with zero counts leaves both uncolored",
+			diff:      model.FileDiff{Path: "pkg/assets/icon.png", Added: 0, Deleted: 0},
+			risk:      model.NodeRisk{Level: model.RiskHigh},
+			baseDir:   "",
+			wantRow:   riskHighStyle.Render("[!]") + " pkg/assets/icon.png (+0 / -0)",
+			forbidSub: []string{addedStyle.Render("+0"), deletedStyle.Render("-0")},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := app.renderDirectoryRiskFileRow(tc.diff, tc.risk, tc.baseDir, 120)
+			assertValidANSISequences(t, got)
+			if got != tc.wantRow {
+				t.Errorf("row got %q\nwant    %q", got, tc.wantRow)
+			}
+			for _, f := range tc.forbidSub {
+				if strings.Contains(got, f) {
+					t.Errorf("row %q unexpectedly contains %q", got, f)
+				}
+			}
+
+			// Narrow truncation sweep including width <= prefixWidth, mid-path, mid-stat, mid-churn.
+			for w := 1; w <= 60; w++ {
+				narrow := app.renderDirectoryRiskFileRow(tc.diff, tc.risk, tc.baseDir, w)
+				assertValidANSISequences(t, narrow)
+				if gotW := lipgloss.Width(stripANSI(narrow)); gotW > w {
+					t.Errorf("w=%d overflowed (%d > %d): %q", w, gotW, w, stripANSI(narrow))
+				}
+				if badge := tc.risk.Level.Badge(); badge != "" && w >= lipgloss.Width(badge) {
+					wantBadge := app.styled(app.styleForRiskLevel(tc.risk.Level), badge)
+					if !strings.HasPrefix(narrow, wantBadge) {
+						t.Errorf("w=%d lost styled badge prefix %q: %q", w, wantBadge, narrow)
+					}
+				}
+			}
+
+			nc := appNC.renderDirectoryRiskFileRow(tc.diff, tc.risk, tc.baseDir, 120)
+			if strings.ContainsRune(nc, '\x1b') {
+				t.Errorf("NoColor row leaked ESC: %q", nc)
+			}
+			for w := 1; w <= 60; w++ {
+				ncNarrow := appNC.renderDirectoryRiskFileRow(tc.diff, tc.risk, tc.baseDir, w)
+				if strings.ContainsRune(ncNarrow, '\x1b') {
+					t.Errorf("NoColor narrow row w=%d leaked ESC: %q", w, ncNarrow)
+				}
+				if lipgloss.Width(ncNarrow) > w {
+					t.Errorf("NoColor narrow row w=%d overflowed: %q", w, ncNarrow)
+				}
+			}
+		})
+	}
+}

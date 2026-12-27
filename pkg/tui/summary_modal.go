@@ -333,9 +333,58 @@ func formatSummaryTargetFilesLine(target, stats string, innerWidth int) string {
 	return truncateToWidth(stats, innerWidth)
 }
 
+type summaryOverviewLine struct {
+	plain string
+	segs  []styledSegment
+}
+
+func helpDiffStatStyle(added bool, count int) lipgloss.Style {
+	if count <= 0 {
+		return helpBodyStyle
+	}
+	if added {
+		return helpAddedStyle
+	}
+	return helpDeletedStyle
+}
+
+func helpNetStatStyle(net int) lipgloss.Style {
+	if net > 0 {
+		return helpAddedStyle
+	}
+	if net < 0 {
+		return helpDeletedStyle
+	}
+	return helpBodyStyle
+}
+
+func plainSummaryLine(text string) summaryOverviewLine {
+	return summaryOverviewLine{plain: text}
+}
+
+func makeSummaryOverviewLine(segs []styledSegment, innerWidth int) summaryOverviewLine {
+	var b strings.Builder
+	for _, seg := range segs {
+		b.WriteString(seg.text)
+	}
+	return summaryOverviewLine{
+		plain: truncateToWidth(b.String(), innerWidth),
+		segs:  segs,
+	}
+}
+
 func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []string {
+	entries := m.summaryOverviewEntriesForHeight(innerWidth, bodyHeight)
+	lines := make([]string, len(entries))
+	for i, e := range entries {
+		lines[i] = e.plain
+	}
+	return lines
+}
+
+func (m *AppModel) summaryOverviewEntriesForHeight(innerWidth, bodyHeight int) []summaryOverviewLine {
 	summary := model.BuildReleaseSummary(m.report)
-	var lines []string
+	var lines []summaryOverviewLine
 
 	target := "."
 	if m.report != nil && m.report.Target != "" {
@@ -344,15 +393,35 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 	rangeLabel := strings.TrimSpace(sanitizeBlameField(m.opts.RangeLabel))
 	if rangeLabel != "" {
 		// Two spaces align the value column with "Target: " on the next line (both 8 cols).
-		lines = append(lines, truncateToWidth("Range:  "+rangeLabel, innerWidth))
+		lines = append(lines, plainSummaryLine(truncateToWidth("Range:  "+rangeLabel, innerWidth)))
 	}
 	stats := fmt.Sprintf("Files: %d  +%d / -%d (Net: %+d)",
 		summary.TotalFiles, summary.TotalAdded, summary.TotalDeleted, summary.Net)
-	lines = append(lines, formatSummaryTargetFilesLine(target, stats, innerWidth))
-	lines = append(lines, "")
+	statsSegs := []styledSegment{
+		{text: fmt.Sprintf("Files: %d  ", summary.TotalFiles), style: helpBodyStyle},
+		{text: fmt.Sprintf("+%d", summary.TotalAdded), style: helpDiffStatStyle(true, summary.TotalAdded)},
+		{text: " / ", style: helpBodyStyle},
+		{text: fmt.Sprintf("-%d", summary.TotalDeleted), style: helpDiffStatStyle(false, summary.TotalDeleted)},
+		{text: " (Net: ", style: helpBodyStyle},
+		{text: fmt.Sprintf("%+d", summary.Net), style: helpNetStatStyle(summary.Net)},
+		{text: ")", style: helpBodyStyle},
+	}
+	targetLine := formatSummaryTargetFilesLine(target, stats, innerWidth)
+	var targetSegs []styledSegment
+	if prefix, ok := strings.CutSuffix(targetLine, stats); ok {
+		targetSegs = make([]styledSegment, 0, len(statsSegs)+1)
+		if prefix != "" {
+			targetSegs = append(targetSegs, styledSegment{text: prefix, style: helpBodyStyle})
+		}
+		targetSegs = append(targetSegs, statsSegs...)
+	} else {
+		targetSegs = statsSegs
+	}
+	lines = append(lines, summaryOverviewLine{plain: targetLine, segs: targetSegs})
+	lines = append(lines, plainSummaryLine(""))
 
 	// Change status breakdown (A/M/D/Binary).
-	lines = append(lines, "Change Types:")
+	lines = append(lines, plainSummaryLine("Change Types:"))
 	barW := summaryBarWidth
 	if innerWidth < 60 {
 		barW = 8
@@ -360,10 +429,11 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 	statusRows := []struct {
 		label string
 		count int
+		style lipgloss.Style
 	}{
-		{"Added    (A)", summary.Status.Added},
-		{"Modified (M)", summary.Status.Modified},
-		{"Deleted  (D)", summary.Status.Deleted},
+		{"Added    (A)", summary.Status.Added, helpAddedStyle},
+		{"Modified (M)", summary.Status.Modified, helpModifiedStyle},
+		{"Deleted  (D)", summary.Status.Deleted, helpDeletedStyle},
 	}
 	for _, sr := range statusRows {
 		pct := 0.0
@@ -371,32 +441,53 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 			pct = math.Round((float64(sr.count)/float64(summary.TotalFiles))*1000) / 10
 		}
 		bar := renderInlineBar(pct, barW)
-		row := fmt.Sprintf("  %s  %4d  %5.1f%%  %s", sr.label, sr.count, pct, bar)
-		lines = append(lines, truncateToWidth(row, innerWidth))
+		filled := strings.TrimRight(bar, "·")
+		empty := bar[len(filled):]
+		labelStyle := helpBodyStyle
+		barStyle := helpBodyStyle
+		if sr.count > 0 {
+			labelStyle = sr.style
+			barStyle = sr.style
+		}
+		segs := []styledSegment{
+			{text: "  ", style: helpBodyStyle},
+			{text: sr.label, style: labelStyle},
+			{text: fmt.Sprintf("  %4d  %5.1f%%  ", sr.count, pct), style: helpBodyStyle},
+			{text: filled, style: barStyle},
+			{text: empty, style: helpBodyStyle},
+		}
+		lines = append(lines, makeSummaryOverviewLine(segs, innerWidth))
 	}
 	extraStatus := fmt.Sprintf("  Binary: %d", summary.Status.Binary)
 	if summary.Status.Unknown > 0 {
 		extraStatus += fmt.Sprintf("  |  Unknown: %d", summary.Status.Unknown)
 	}
-	lines = append(lines, truncateToWidth(extraStatus, innerWidth))
-	lines = append(lines, "")
+	lines = append(lines, plainSummaryLine(truncateToWidth(extraStatus, innerWidth)))
+	lines = append(lines, plainSummaryLine(""))
 
 	// Domain balance.
-	lines = append(lines, "Domain Balance (by changed lines):")
+	lines = append(lines, plainSummaryLine("Domain Balance (by changed lines):"))
 	for _, ds := range summary.Domains {
 		bar := renderInlineBar(ds.ChangePercent, barW)
 		label := padRightToWidth(ds.Category.Label(), 12)
-		row := fmt.Sprintf("  %s  %3df  +%-4d/-%-4d  %5.1f%%  %s",
-			label, ds.Files, ds.Added, ds.Deleted, ds.ChangePercent, bar)
-		lines = append(lines, truncateToWidth(row, innerWidth))
+		addText := fmt.Sprintf("+%-4d", ds.Added)
+		delText := fmt.Sprintf("-%-4d", ds.Deleted)
+		segs := []styledSegment{
+			{text: fmt.Sprintf("  %s  %3df  ", label, ds.Files), style: helpBodyStyle},
+			{text: addText, style: helpDiffStatStyle(true, ds.Added)},
+			{text: "/", style: helpBodyStyle},
+			{text: delText, style: helpDiffStatStyle(false, ds.Deleted)},
+			{text: fmt.Sprintf("  %5.1f%%  %s", ds.ChangePercent, bar), style: helpBodyStyle},
+		}
+		lines = append(lines, makeSummaryOverviewLine(segs, innerWidth))
 	}
-	lines = append(lines, "")
+	lines = append(lines, plainSummaryLine(""))
 
 	// Top directories.
-	topDirHeader := "Top Directories:"
-	topDirRows := make([]string, 0, max(len(summary.TopDirs), 1))
+	topDirHeader := plainSummaryLine("Top Directories:")
+	topDirRows := make([]summaryOverviewLine, 0, max(len(summary.TopDirs), 1))
 	if len(summary.TopDirs) == 0 {
-		topDirRows = append(topDirRows, "  (No changes)")
+		topDirRows = append(topDirRows, plainSummaryLine("  (No changes)"))
 	} else {
 		for _, td := range summary.TopDirs {
 			pathW := innerWidth - 30
@@ -404,18 +495,28 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 				pathW = 10
 			}
 			dirLabel := padRightToWidth(sanitizeBlameField(td.Path), pathW)
-			row := fmt.Sprintf("  %s  %3df  +%-4d/-%-4d  %5.1f%%",
-				dirLabel, td.Files, td.Added, td.Deleted, td.Percent)
-			topDirRows = append(topDirRows, truncateToWidth(row, innerWidth))
+			addText := fmt.Sprintf("+%-4d", td.Added)
+			delText := fmt.Sprintf("-%-4d", td.Deleted)
+			segs := []styledSegment{
+				{text: fmt.Sprintf("  %s  %3df  ", dirLabel, td.Files), style: helpBodyStyle},
+				{text: addText, style: helpDiffStatStyle(true, td.Added)},
+				{text: "/", style: helpBodyStyle},
+				{text: delText, style: helpDiffStatStyle(false, td.Deleted)},
+				{text: fmt.Sprintf("  %5.1f%%", td.Percent), style: helpBodyStyle},
+			}
+			topDirRows = append(topDirRows, makeSummaryOverviewLine(segs, innerWidth))
 		}
 	}
 
 	// Optional 1-line risk/author analysis summary when available.
-	var riskLine string
+	var riskLine summaryOverviewLine
+	hasRiskLine := false
 	switch {
 	case m.riskLoading:
-		riskLine = truncateToWidth("Analysis: loading author & risk history...", innerWidth)
+		hasRiskLine = true
+		riskLine = plainSummaryLine(truncateToWidth("Analysis: loading author & risk history...", innerWidth))
 	case m.riskReport != nil && m.riskErr == nil:
+		hasRiskLine = true
 		highCount, medCount := 0, 0
 		for _, fr := range m.riskReport.Files {
 			switch fr.Level {
@@ -425,28 +526,42 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 				medCount++
 			}
 		}
-		note := fmt.Sprintf("Risk: %d HIGH · %d MED  |  Authors: %d  |  Commits: %d",
-			highCount, medCount, len(m.riskReport.Authors), m.riskReport.AnalyzedCommits)
-		if m.riskReport.WindowLabel != "" {
-			note += " [" + sanitizeBlameField(m.riskReport.WindowLabel) + "]"
+		highStyle := helpBodyStyle
+		if highCount > 0 {
+			highStyle = helpRiskHighStyle
 		}
-		riskLine = truncateToWidth(note, innerWidth)
+		medStyle := helpBodyStyle
+		if medCount > 0 {
+			medStyle = helpRiskMedStyle
+		}
+		tail := fmt.Sprintf("  |  Authors: %d  |  Commits: %d", len(m.riskReport.Authors), m.riskReport.AnalyzedCommits)
+		if m.riskReport.WindowLabel != "" {
+			tail += " [" + sanitizeBlameField(m.riskReport.WindowLabel) + "]"
+		}
+		segs := []styledSegment{
+			{text: "Risk: ", style: helpBodyStyle},
+			{text: fmt.Sprintf("%d HIGH", highCount), style: highStyle},
+			{text: " · ", style: helpBodyStyle},
+			{text: fmt.Sprintf("%d MED", medCount), style: medStyle},
+			{text: tail, style: helpBodyStyle},
+		}
+		riskLine = makeSummaryOverviewLine(segs, innerWidth)
 	}
 
 	baseCount := len(lines) + 1 + len(topDirRows)
-	if riskLine != "" {
+	if hasRiskLine {
 		baseCount += 2 // blank + riskLine
 	}
 	if bodyHeight > 0 && baseCount > bodyHeight {
 		// Drop blank separator lines first when terminal height is tight.
-		compact := make([]string, 0, len(lines)+1+len(topDirRows)+1)
+		compact := make([]summaryOverviewLine, 0, len(lines)+1+len(topDirRows)+1)
 		for _, l := range lines {
-			if l != "" {
+			if l.plain != "" {
 				compact = append(compact, l)
 			}
 		}
 		reserveRisk := 0
-		if riskLine != "" {
+		if hasRiskLine {
 			reserveRisk = 1
 		}
 		maxTopDirs := bodyHeight - len(compact) - 1 - reserveRisk
@@ -456,11 +571,11 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 				topDirRows = topDirRows[:maxTopDirs]
 			}
 			compact = append(compact, topDirRows...)
-		} else if riskLine == "" && len(compact) < bodyHeight {
+		} else if !hasRiskLine && len(compact) < bodyHeight {
 			// Exactly one row remains (maxTopDirs == 0), so only the header fits.
 			compact = append(compact, topDirHeader)
 		}
-		if riskLine != "" {
+		if hasRiskLine {
 			compact = append(compact, riskLine)
 		}
 		return compact
@@ -468,8 +583,8 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 
 	lines = append(lines, topDirHeader)
 	lines = append(lines, topDirRows...)
-	if riskLine != "" {
-		lines = append(lines, "", riskLine)
+	if hasRiskLine {
+		lines = append(lines, plainSummaryLine(""), riskLine)
 	}
 	return lines
 }
@@ -595,21 +710,36 @@ func (m *AppModel) renderSummaryOverlay() string {
 	rows = append(rows, m.renderModalTabBar(tabs, m.summaryPage, innerWidth, 18)...)
 	rows = append(rows, blankLine)
 
-	var bodyLines []string
 	if m.summaryPage == summaryPageAuthors {
-		bodyLines = m.summaryAuthorsLines(innerWidth, bodyHeight)
-	} else {
-		bodyLines = m.summaryOverviewLinesForHeight(innerWidth, bodyHeight)
-	}
-	for i := 0; i < bodyHeight; i++ {
-		line := ""
-		if i < len(bodyLines) {
-			line = bodyLines[i]
+		bodyLines := m.summaryAuthorsLines(innerWidth, bodyHeight)
+		for i := 0; i < bodyHeight; i++ {
+			line := ""
+			if i < len(bodyLines) {
+				line = bodyLines[i]
+			}
+			if strings.ContainsRune(line, '\x1b') {
+				rows = append(rows, line)
+			} else {
+				rows = append(rows, m.styled(helpBodyStyle, padRightToWidth(line, innerWidth)))
+			}
 		}
-		if strings.ContainsRune(line, '\x1b') {
-			rows = append(rows, line)
-		} else {
-			rows = append(rows, m.styled(helpBodyStyle, padRightToWidth(line, innerWidth)))
+	} else {
+		entries := m.summaryOverviewEntriesForHeight(innerWidth, bodyHeight)
+		for i := 0; i < bodyHeight; i++ {
+			if i >= len(entries) {
+				rows = append(rows, blankLine)
+				continue
+			}
+			e := entries[i]
+			if !m.opts.NoColor && len(e.segs) > 0 {
+				rendered := renderTruncatedSegments(e.segs, innerWidth, false)
+				if pad := innerWidth - lipgloss.Width(rendered); pad > 0 {
+					rendered += m.styled(helpBodyStyle, strings.Repeat(" ", pad))
+				}
+				rows = append(rows, rendered)
+			} else {
+				rows = append(rows, m.styled(helpBodyStyle, padRightToWidth(e.plain, innerWidth)))
+			}
 		}
 	}
 	rows = append(rows, blankLine)

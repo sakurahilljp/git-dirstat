@@ -228,6 +228,28 @@ var (
 			Foreground(lipgloss.Color("252")).
 			Background(helpModalBg)
 
+	helpAddedStyle = lipgloss.NewStyle().
+			Foreground(colorGreen).
+			Background(helpModalBg)
+
+	helpDeletedStyle = lipgloss.NewStyle().
+				Foreground(colorRed).
+				Background(helpModalBg)
+
+	helpModifiedStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("214")).
+				Background(helpModalBg)
+
+	helpRiskHighStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(colorRed).
+				Background(helpModalBg)
+
+	helpRiskMedStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("214")).
+				Background(helpModalBg)
+
 	helpFooterStyle = lipgloss.NewStyle().
 			Foreground(colorSecondary).
 			Background(helpModalBg)

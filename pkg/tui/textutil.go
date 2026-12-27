@@ -42,6 +42,79 @@ func truncateToWidth(s string, maxWidth int) string {
 	return b.String()
 }
 
+// renderTruncatedSegments renders styled text segments truncated by display width
+// without ever splitting ANSI escape sequences. When maxWidth <= 0, no truncation
+// is applied (matching truncateToWidth).
+func renderTruncatedSegments(segs []styledSegment, maxWidth int, noColor bool) string {
+	renderChunk := func(st lipgloss.Style, text string) string {
+		if text == "" {
+			return ""
+		}
+		if noColor {
+			return text
+		}
+		return st.Render(text)
+	}
+
+	totalWidth := 0
+	var firstStyle lipgloss.Style
+	hasFirst := false
+	for _, seg := range segs {
+		if seg.text == "" {
+			continue
+		}
+		if !hasFirst {
+			firstStyle = seg.style
+			hasFirst = true
+		}
+		totalWidth += lipgloss.Width(seg.text)
+	}
+	if !hasFirst {
+		return ""
+	}
+	if maxWidth <= 0 || totalWidth <= maxWidth {
+		var b strings.Builder
+		for _, seg := range segs {
+			b.WriteString(renderChunk(seg.style, seg.text))
+		}
+		return b.String()
+	}
+	if maxWidth == 1 {
+		return renderChunk(firstStyle, "…")
+	}
+
+	target := maxWidth - 1
+	used := 0
+	var b strings.Builder
+	ellipsisStyle := firstStyle
+	for _, seg := range segs {
+		if seg.text == "" {
+			continue
+		}
+		segW := lipgloss.Width(seg.text)
+		if used+segW <= target {
+			b.WriteString(renderChunk(seg.style, seg.text))
+			used += segW
+			ellipsisStyle = seg.style
+			continue
+		}
+		var part strings.Builder
+		for _, r := range seg.text {
+			rw := lipgloss.Width(string(r))
+			if used+rw > target {
+				break
+			}
+			part.WriteRune(r)
+			used += rw
+		}
+		b.WriteString(renderChunk(seg.style, part.String()))
+		ellipsisStyle = seg.style
+		break
+	}
+	b.WriteString(renderChunk(ellipsisStyle, "…"))
+	return b.String()
+}
+
 func expandTabs(s string) string {
 	if !strings.ContainsRune(s, '\t') {
 		return s

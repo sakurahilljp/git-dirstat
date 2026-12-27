@@ -1477,3 +1477,334 @@ func TestSummaryModal_ANSISanitizationAndNoColorGuarantee(t *testing.T) {
 		t.Errorf("NoColor Authors error view leaked ESC byte")
 	}
 }
+
+func TestSummaryModal_OverviewStatColors(t *testing.T) {
+	setTrueColorProfile(t)
+
+	// Verify modal stat styles emit helpModalBg (color 235) and are distinct from non-modal styles.
+	for name, tok := range map[string]string{
+		"helpAddedStyle":    helpAddedStyle.Render("+1"),
+		"helpDeletedStyle":  helpDeletedStyle.Render("-1"),
+		"helpModifiedStyle": helpModifiedStyle.Render("M"),
+		"helpRiskHighStyle": helpRiskHighStyle.Render("1 HIGH"),
+		"helpRiskMedStyle":  helpRiskMedStyle.Render("1 MED"),
+	} {
+		if !strings.Contains(tok, "48;5;235") {
+			t.Fatalf("%s missing helpModalBg (48;5;235) in %q", name, tok)
+		}
+	}
+	if helpAddedStyle.Render("+1") == addedStyle.Render("+1") || helpDeletedStyle.Render("-1") == deletedStyle.Render("-1") {
+		t.Fatalf("expected modal stat styles to differ from non-modal styles")
+	}
+
+	makeOverviewApp := func(noColor bool, rep *model.TreeReport, risk *model.RiskReport, width, height int) *AppModel {
+		opts := Options{NoColor: noColor}
+		app := NewAppModel(rep, opts)
+		app.width = width
+		app.height = height
+		app.showSummary = true
+		app.summaryPage = summaryPageOverview
+		if risk != nil {
+			app.riskReport = risk
+			app.riskLoaded = true
+		}
+		return app
+	}
+
+	t.Run("colors totals, change types, domains, top dirs, and risk preserving helpModalBg", func(t *testing.T) {
+		rep := &model.TreeReport{
+			Target: "my-repo",
+			Root: &model.TreeNode{
+				Name:     ".",
+				Path:     ".",
+				IsDir:    true,
+				Files:    4,
+				Added:    50,
+				Deleted:  20,
+				Net:      30,
+				Percent:  100,
+				Expanded: true,
+				Children: []*model.TreeNode{
+					{
+						Name:    "pkg/",
+						Path:    "pkg/",
+						IsDir:   true,
+						Files:   2,
+						Added:   40,
+						Deleted: 0,
+						Net:     40,
+						Percent: 57.1,
+						Children: []*model.TreeNode{
+							{Name: "a.go", Path: "pkg/a.go", Files: 1, Added: 25, Deleted: 0, Net: 25, Status: model.FileStatusAdded},
+							{Name: "b.go", Path: "pkg/b.go", Files: 1, Added: 15, Deleted: 0, Net: 15, Status: model.FileStatusModified},
+						},
+					},
+					{
+						Name:    "old/",
+						Path:    "old/",
+						IsDir:   true,
+						Files:   1,
+						Added:   0,
+						Deleted: 20,
+						Net:     -20,
+						Percent: 28.6,
+						Children: []*model.TreeNode{
+							{Name: "gone.go", Path: "old/gone.go", Files: 1, Added: 0, Deleted: 20, Net: -20, Status: model.FileStatusDeleted},
+						},
+					},
+					{
+						Name:    "docs/",
+						Path:    "docs/",
+						IsDir:   true,
+						Files:   1,
+						Added:   10,
+						Deleted: 0,
+						Net:     10,
+						Percent: 14.3,
+						Children: []*model.TreeNode{
+							{Name: "README.md", Path: "docs/README.md", Files: 1, Added: 10, Deleted: 0, Net: 10, Status: model.FileStatusAdded},
+						},
+					},
+				},
+			},
+		}
+		risk := &model.RiskReport{
+			WindowLabel:     "last 90d",
+			AnalyzedCommits: 10,
+			Authors:         []model.AuthorSummary{{Key: "a@example.com", Name: "Alice", Commits: 10}},
+			Files: map[string]model.NodeRisk{
+				"pkg/a.go": {Level: model.RiskHigh},
+				"pkg/b.go": {Level: model.RiskMedium},
+			},
+		}
+
+		app := makeOverviewApp(false, rep, risk, 100, 32)
+		innerW, bodyH := app.summaryModalDims()
+		overlay := app.renderSummaryOverlay()
+		assertValidANSISequences(t, overlay)
+
+		// Totals line.
+		wantTotals := helpAddedStyle.Render("+50") +
+			helpBodyStyle.Render(" / ") +
+			helpDeletedStyle.Render("-20") +
+			helpBodyStyle.Render(" (Net: ") +
+			helpAddedStyle.Render("+30") +
+			helpBodyStyle.Render(")")
+		if !strings.Contains(overlay, wantTotals) {
+			t.Errorf("overview missing colored totals %q", wantTotals)
+		}
+
+		// Change Types labels & filled/empty bars.
+		barW := summaryBarWidth
+		if innerW < 60 {
+			barW = 8
+		}
+		for _, ct := range []struct {
+			label string
+			count int
+			style lipgloss.Style
+		}{
+			{"Added    (A)", 2, helpAddedStyle},
+			{"Modified (M)", 1, helpModifiedStyle},
+			{"Deleted  (D)", 1, helpDeletedStyle},
+		} {
+			pct := float64(ct.count) / 4.0 * 100.0
+			bar := renderInlineBar(pct, barW)
+			filled := strings.TrimRight(bar, "·")
+			empty := bar[len(filled):]
+			wantLabel := ct.style.Render(ct.label)
+			if !strings.Contains(overlay, wantLabel) {
+				t.Errorf("overview missing colored Change Type label %q", wantLabel)
+			}
+			wantBar := ct.style.Render(filled) + helpBodyStyle.Render(empty)
+			if !strings.Contains(overlay, wantBar) {
+				t.Errorf("overview missing colored Change Type bar %q for %s", wantBar, ct.label)
+			}
+		}
+
+		// Domain Balance: Source (+40/-20), Docs (+10/-0).
+		if !strings.Contains(overlay, helpAddedStyle.Render(fmt.Sprintf("+%-4d", 40))+helpBodyStyle.Render("/")+helpDeletedStyle.Render(fmt.Sprintf("-%-4d", 20))) {
+			t.Errorf("overview missing colored Source domain stats")
+		}
+		if !strings.Contains(overlay, helpAddedStyle.Render(fmt.Sprintf("+%-4d", 10))+helpBodyStyle.Render("/")+helpBodyStyle.Render(fmt.Sprintf("-%-4d", 0))) {
+			t.Errorf("overview missing Docs domain stats with uncolored -0")
+		}
+		if strings.Contains(overlay, helpDeletedStyle.Render(fmt.Sprintf("-%-4d", 0))) {
+			t.Errorf("overview unexpectedly colored -0 with helpDeletedStyle")
+		}
+
+		// Top Directories: pkg/ (+40/-0), old/ (+0/-20).
+		if !strings.Contains(overlay, helpAddedStyle.Render(fmt.Sprintf("+%-4d", 40))+helpBodyStyle.Render("/")+helpBodyStyle.Render(fmt.Sprintf("-%-4d", 0))) {
+			t.Errorf("overview missing pkg/ top dir stats with uncolored -0")
+		}
+		if !strings.Contains(overlay, helpBodyStyle.Render(fmt.Sprintf("+%-4d", 0))+helpBodyStyle.Render("/")+helpDeletedStyle.Render(fmt.Sprintf("-%-4d", 20))) {
+			t.Errorf("overview missing old/ top dir stats with uncolored +0")
+		}
+		if strings.Contains(overlay, helpAddedStyle.Render(fmt.Sprintf("+%-4d", 0))) {
+			t.Errorf("overview unexpectedly colored +0 with helpAddedStyle")
+		}
+
+		// Risk line: 1 HIGH, 1 MED.
+		wantRisk := helpBodyStyle.Render("Risk: ") +
+			helpRiskHighStyle.Render("1 HIGH") +
+			helpBodyStyle.Render(" · ") +
+			helpRiskMedStyle.Render("1 MED")
+		if !strings.Contains(overlay, wantRisk) {
+			t.Errorf("overview missing colored risk summary %q", wantRisk)
+		}
+
+		// summaryOverviewLinesForHeight must remain plain text even when NoColor == false.
+		plainLines := app.summaryOverviewLinesForHeight(innerW, bodyH)
+		if len(plainLines) == 0 {
+			t.Fatalf("expected non-empty summaryOverviewLinesForHeight")
+		}
+		for i, l := range plainLines {
+			if strings.ContainsRune(l, '\x1b') {
+				t.Errorf("summaryOverviewLinesForHeight[%d] leaked ESC with NoColor=false: %q", i, l)
+			}
+		}
+
+		// NoColor emits zero ESC bytes.
+		appNC := makeOverviewApp(true, rep, risk, 100, 32)
+		if nc := appNC.renderSummaryOverlay(); strings.ContainsRune(nc, '\x1b') {
+			t.Errorf("NoColor overview overlay leaked ESC byte")
+		}
+	})
+
+	t.Run("zero counts and negative/zero net stay in helpBodyStyle", func(t *testing.T) {
+		repNeg := &model.TreeReport{
+			Target: "del-repo",
+			Root: &model.TreeNode{
+				Name:     ".",
+				Path:     ".",
+				IsDir:    true,
+				Files:    1,
+				Added:    0,
+				Deleted:  15,
+				Net:      -15,
+				Percent:  100,
+				Expanded: true,
+				Children: []*model.TreeNode{
+					{Name: "old.go", Path: "old.go", Files: 1, Added: 0, Deleted: 15, Net: -15, Status: model.FileStatusDeleted},
+				},
+			},
+		}
+		riskZero := &model.RiskReport{
+			AnalyzedCommits: 1,
+			Authors:         []model.AuthorSummary{{Key: "a@example.com", Name: "Alice", Commits: 1}},
+			Files:           map[string]model.NodeRisk{"old.go": {Level: model.RiskLow}},
+		}
+		appNeg := makeOverviewApp(false, repNeg, riskZero, 100, 32)
+		ovNeg := appNeg.renderSummaryOverlay()
+		assertValidANSISequences(t, ovNeg)
+
+		wantTotalsNeg := helpBodyStyle.Render("+0") +
+			helpBodyStyle.Render(" / ") +
+			helpDeletedStyle.Render("-15") +
+			helpBodyStyle.Render(" (Net: ") +
+			helpDeletedStyle.Render("-15") +
+			helpBodyStyle.Render(")")
+		if !strings.Contains(ovNeg, wantTotalsNeg) {
+			t.Errorf("negative-net overview missing %q", wantTotalsNeg)
+		}
+		for _, zeroLabel := range []string{"Added    (A)", "Modified (M)"} {
+			if !strings.Contains(ovNeg, helpBodyStyle.Render(zeroLabel)) {
+				t.Errorf("expected zero-count label %q in helpBodyStyle", zeroLabel)
+			}
+		}
+		if strings.Contains(ovNeg, helpAddedStyle.Render("Added    (A)")) || strings.Contains(ovNeg, helpModifiedStyle.Render("Modified (M)")) {
+			t.Errorf("unexpectedly colored zero-count Change Type label")
+		}
+		wantZeroRisk := helpBodyStyle.Render("Risk: ") +
+			helpBodyStyle.Render("0 HIGH") +
+			helpBodyStyle.Render(" · ") +
+			helpBodyStyle.Render("0 MED")
+		if !strings.Contains(ovNeg, wantZeroRisk) {
+			t.Errorf("expected zero HIGH/MED in helpBodyStyle, missing %q", wantZeroRisk)
+		}
+		if strings.Contains(ovNeg, helpRiskHighStyle.Render("0 HIGH")) || strings.Contains(ovNeg, helpRiskMedStyle.Render("0 MED")) {
+			t.Errorf("unexpectedly colored zero risk counts")
+		}
+
+		// Zero net with balanced non-zero added/deleted.
+		repZeroNet := &model.TreeReport{
+			Target: "bal-repo",
+			Root: &model.TreeNode{
+				Name:     ".",
+				Path:     ".",
+				IsDir:    true,
+				Files:    1,
+				Added:    10,
+				Deleted:  10,
+				Net:      0,
+				Percent:  100,
+				Expanded: true,
+				Children: []*model.TreeNode{
+					{Name: "m.go", Path: "m.go", Files: 1, Added: 10, Deleted: 10, Net: 0, Status: model.FileStatusModified},
+				},
+			},
+		}
+		appZeroNet := makeOverviewApp(false, repZeroNet, nil, 100, 32)
+		ovZeroNet := appZeroNet.renderSummaryOverlay()
+		assertValidANSISequences(t, ovZeroNet)
+		wantZeroNet := helpAddedStyle.Render("+10") +
+			helpBodyStyle.Render(" / ") +
+			helpDeletedStyle.Render("-10") +
+			helpBodyStyle.Render(" (Net: ") +
+			helpBodyStyle.Render("+0") +
+			helpBodyStyle.Render(")")
+		if !strings.Contains(ovZeroNet, wantZeroNet) {
+			t.Errorf("zero-net overview missing %q", wantZeroNet)
+		}
+		if strings.Contains(ovZeroNet, helpAddedStyle.Render("+0")) || strings.Contains(ovZeroNet, helpDeletedStyle.Render("+0")) {
+			t.Errorf("zero-net overview colored +0")
+		}
+	})
+
+	t.Run("narrow target truncation preserves colored stats and avoids split ANSI", func(t *testing.T) {
+		repLong := &model.TreeReport{
+			Target: "very/long/nested/repository/target/directory/name/that/exceeds/modal/width",
+			Root: &model.TreeNode{
+				Name:     ".",
+				Path:     ".",
+				IsDir:    true,
+				Files:    2,
+				Added:    120,
+				Deleted:  45,
+				Net:      75,
+				Percent:  100,
+				Expanded: true,
+				Children: []*model.TreeNode{
+					{Name: "a.go", Path: "a.go", Files: 1, Added: 120, Deleted: 0, Net: 120, Status: model.FileStatusAdded},
+					{Name: "b.go", Path: "b.go", Files: 1, Added: 0, Deleted: 45, Net: -45, Status: model.FileStatusDeleted},
+				},
+			},
+		}
+		app := makeOverviewApp(false, repLong, nil, 64, 24)
+		overlay := app.renderSummaryOverlay()
+		assertValidANSISequences(t, overlay)
+		wantStats := helpAddedStyle.Render("+120") +
+			helpBodyStyle.Render(" / ") +
+			helpDeletedStyle.Render("-45") +
+			helpBodyStyle.Render(" (Net: ") +
+			helpAddedStyle.Render("+75") +
+			helpBodyStyle.Render(")")
+		if !strings.Contains(overlay, wantStats) {
+			t.Errorf("narrow target-truncated overview lost colored stats %q", wantStats)
+		}
+
+		// Extreme narrow width where even stats truncate: must never split ANSI.
+		appTiny := makeOverviewApp(false, repLong, nil, 24, 16)
+		tinyOv := appTiny.renderSummaryOverlay()
+		assertValidANSISequences(t, tinyOv)
+
+		appTinyNC := makeOverviewApp(true, repLong, nil, 24, 16)
+		if strings.ContainsRune(appTinyNC.renderSummaryOverlay(), '\x1b') {
+			t.Errorf("tiny NoColor overview leaked ESC byte")
+		}
+		appNC := makeOverviewApp(true, repLong, nil, 64, 24)
+		if strings.ContainsRune(appNC.renderSummaryOverlay(), '\x1b') {
+			t.Errorf("narrow NoColor overview leaked ESC byte")
+		}
+	})
+}

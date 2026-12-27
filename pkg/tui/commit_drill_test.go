@@ -1529,3 +1529,428 @@ func TestCommitDrill_NarrowDiffSummaryTruncation(t *testing.T) {
 		t.Errorf("narrow drill detail pane overflowed height %d (got %d lines)", contentHeight, len(lines))
 	}
 }
+
+func TestCommitDrill_StatColors(t *testing.T) {
+	setTrueColorProfile(t)
+	hash := strings.Repeat("f", 40)
+	date := time.Date(2026, 3, 15, 10, 0, 0, 0, time.UTC)
+
+	newDrillApp := func(noColor bool, rep model.CommitFilesReport) *AppModel {
+		app := NewAppModel(createTestTreeReport(), Options{
+			NoColor: noColor,
+			CommitFilesLoader: func(_ context.Context, _ string) (model.CommitFilesReport, error) {
+				return rep, nil
+			},
+			CommitPatchLoader: func(_ context.Context, _, path string, _ bool) (model.FilePatch, error) {
+				return model.FilePatch{Path: path, Message: "ok"}, nil
+			},
+		})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+		runCmdLoop(app, app.enterCommitDrilldown(hash))
+		return app
+	}
+
+	t.Run("renderDrillHeader colors added/deleted and preserves headerInfoStyle and headerRangeStyle", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			added     int
+			deleted   int
+			truncated bool
+			totalM    int
+			wantAdd   string
+			wantDel   string
+			forbidSub []string
+		}{
+			{
+				name:    "mixed counts",
+				added:   12,
+				deleted: 4,
+				wantAdd: addedStyle.Render("+12"),
+				wantDel: deletedStyle.Render("-4"),
+			},
+			{
+				name:      "added only",
+				added:     9,
+				deleted:   0,
+				wantAdd:   addedStyle.Render("+9"),
+				wantDel:   headerInfoStyle.Render("-0"),
+				forbidSub: []string{deletedStyle.Render("-0")},
+			},
+			{
+				name:      "deleted only",
+				added:     0,
+				deleted:   7,
+				wantAdd:   headerInfoStyle.Render("+0"),
+				wantDel:   deletedStyle.Render("-7"),
+				forbidSub: []string{addedStyle.Render("+0")},
+			},
+			{
+				name:      "all zero",
+				added:     0,
+				deleted:   0,
+				wantAdd:   headerInfoStyle.Render("+0"),
+				wantDel:   headerInfoStyle.Render("-0"),
+				forbidSub: []string{addedStyle.Render("+0"), deletedStyle.Render("-0")},
+			},
+			{
+				name:      "truncated keeps suffix headerInfoStyle",
+				added:     5,
+				deleted:   3,
+				truncated: true,
+				totalM:    10,
+				wantAdd:   addedStyle.Render("+5"),
+				wantDel:   deletedStyle.Render("-3"),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rep := model.CommitFilesReport{
+					Commit:       model.CommitInfo{Hash: hash, ShortHash: hash[:7], AuthorName: "Alice", Date: date, Message: "stat colors"},
+					Truncated:    tc.truncated,
+					TotalMatched: tc.totalM,
+					Tree: &model.TreeReport{
+						Target:  ".",
+						Summary: model.Summary{TotalFiles: 3, TotalAdded: tc.added, TotalDeleted: tc.deleted, Net: tc.added - tc.deleted},
+						Root:    &model.TreeNode{Name: ".", Path: ".", IsDir: true, Expanded: true},
+					},
+				}
+				app := newDrillApp(false, rep)
+				header := app.renderDrillHeader()
+				assertValidANSISequences(t, header)
+
+				wantRange := headerRangeStyle.Render(hash[:7] + " stat colors")
+				if !strings.Contains(header, wantRange) {
+					t.Errorf("drill header missing headerRangeStyle %q; got %q", wantRange, header)
+				}
+				wantStats := tc.wantAdd + headerInfoStyle.Render(" / ") + tc.wantDel
+				if !strings.Contains(header, wantStats) {
+					t.Errorf("drill header missing stats %q; got %q", wantStats, header)
+				}
+				if tc.truncated {
+					wantSuffix := headerInfoStyle.Render(" [first 3/10]")
+					if !strings.Contains(header, wantSuffix) {
+						t.Errorf("drill header missing truncated suffix %q; got %q", wantSuffix, header)
+					}
+				}
+				for _, f := range tc.forbidSub {
+					if strings.Contains(header, f) {
+						t.Errorf("drill header unexpectedly contains %q: %q", f, header)
+					}
+				}
+
+				for w := 1; w <= 110; w += 3 {
+					app.width = w
+					narrow := app.renderDrillHeader()
+					line := strings.TrimSuffix(narrow, "\n")
+					assertValidANSISequences(t, line)
+					titleW := lipgloss.Width(app.styled(drillTitleStyle, "Commit Drill-down"))
+					if w > titleW+2 && lipgloss.Width(stripANSI(line)) > w {
+						t.Errorf("w=%d drill header overflowed (%d > %d): %q", w, lipgloss.Width(stripANSI(line)), w, stripANSI(line))
+					}
+				}
+
+				appNC := newDrillApp(true, rep)
+				if nc := appNC.renderDrillHeader(); strings.ContainsRune(nc, '\x1b') {
+					t.Errorf("NoColor drill header leaked ESC: %q", nc)
+				}
+			})
+		}
+	})
+
+	t.Run("renderDrillTreePane colors non-cursor diff stats", func(t *testing.T) {
+		root := &model.TreeNode{
+			Name:     ".",
+			Path:     ".",
+			IsDir:    true,
+			Files:    4,
+			Added:    10,
+			Deleted:  8,
+			Net:      2,
+			Expanded: true,
+			Children: []*model.TreeNode{
+				{Name: "del.go", Path: "del.go", Files: 1, Added: 0, Deleted: 5, Net: -5, Status: model.FileStatusDeleted},
+				{Name: "add.go", Path: "add.go", Files: 1, Added: 5, Deleted: 0, Net: 5, Status: model.FileStatusAdded},
+				{Name: "mix.go", Path: "mix.go", Files: 1, Added: 5, Deleted: 3, Net: 2, Status: model.FileStatusModified},
+				{Name: "zero.bin", Path: "zero.bin", Files: 1, Added: 0, Deleted: 0, Net: 0, Status: model.FileStatusModified, IsBinary: true},
+			},
+		}
+		rep := model.CommitFilesReport{
+			Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "tree"},
+			Tree:   &model.TreeReport{Target: ".", Summary: model.Summary{TotalFiles: 4, TotalAdded: 10, TotalDeleted: 8, Net: 2}, Root: root},
+		}
+		app := newDrillApp(false, rep)
+		app.drill.cursor = 0
+		tree := app.renderDrillTreePane(80, 20)
+		assertValidANSISequences(t, tree)
+
+		for _, want := range []string{
+			"+0/" + deletedStyle.Render("-5"),
+			addedStyle.Render("+5") + "/-0",
+			addedStyle.Render("+5") + "/" + deletedStyle.Render("-3"),
+			"+0/-0",
+		} {
+			if !strings.Contains(tree, want) {
+				t.Errorf("drill tree missing %q:\n%s", want, tree)
+			}
+		}
+		if strings.Contains(tree, addedStyle.Render("+0")) || strings.Contains(tree, deletedStyle.Render("-0")) {
+			t.Errorf("drill tree colored zero stat:\n%s", tree)
+		}
+
+		appNC := newDrillApp(true, rep)
+		appNC.drill.cursor = 0
+		if nc := appNC.renderDrillTreePane(80, 20); strings.ContainsRune(nc, '\x1b') {
+			t.Errorf("NoColor drill tree leaked ESC: %q", nc)
+		}
+	})
+
+	t.Run("renderDrillDetailPane colors dir Net and file Diff/Net with badges", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			net     int
+			wantNet string
+		}{
+			{name: "dir positive net", net: 6, wantNet: addedStyle.Render("+6")},
+			{name: "dir negative net", net: -3, wantNet: deletedStyle.Render("-3")},
+			{name: "dir zero net", net: 0, wantNet: "+0"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := &model.TreeNode{
+					Name:     ".",
+					Path:     ".",
+					IsDir:    true,
+					Files:    2,
+					Added:    10,
+					Deleted:  10 - tc.net,
+					Net:      tc.net,
+					Expanded: true,
+				}
+				rep := model.CommitFilesReport{
+					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "dir net"},
+					Tree:   &model.TreeReport{Target: ".", Root: root},
+				}
+				app := newDrillApp(false, rep)
+				app.drill.cursor = 0
+				rendered := app.renderDrillDetailPane(80, 20)
+				assertValidANSISequences(t, rendered)
+				lines := strings.Split(rendered, "\n")
+				want := "Files: 2  |  Net: " + tc.wantNet
+				if lines[2] != want {
+					t.Errorf("dir Net line = %q, want %q", lines[2], want)
+				}
+				if tc.net == 0 && (strings.Contains(lines[2], addedStyle.Render("+0")) || strings.Contains(lines[2], deletedStyle.Render("+0"))) {
+					t.Errorf("dir zero Net unexpectedly colored: %q", lines[2])
+				}
+
+				for w := 1; w <= 26; w++ {
+					narrow := app.renderDrillDetailPane(w, 20)
+					for _, l := range strings.Split(narrow, "\n") {
+						assertValidANSISequences(t, l)
+						if lipgloss.Width(stripANSI(l)) > w {
+							t.Errorf("w=%d dir detail overflowed: %q", w, stripANSI(l))
+						}
+					}
+				}
+
+				appNC := newDrillApp(true, rep)
+				if nc := appNC.renderDrillDetailPane(80, 20); strings.ContainsRune(nc, '\x1b') {
+					t.Errorf("NoColor drill dir detail leaked ESC: %q", nc)
+				}
+			})
+		}
+
+		fileCases := []struct {
+			name      string
+			status    model.FileChangeStatus
+			isBinary  bool
+			added     int
+			deleted   int
+			net       int
+			wantPref  string
+			wantAdd   string
+			wantDel   string
+			wantNet   string
+			forbidSub []string
+		}{
+			{
+				name:     "modified binary mixed positive net",
+				status:   model.FileStatusModified,
+				isBinary: true,
+				added:    12,
+				deleted:  4,
+				net:      8,
+				wantPref: statusModifiedStyle.Render("[M]") + statusBinaryStyle.Render("[B]") + "  ",
+				wantAdd:  addedStyle.Render("+12"),
+				wantDel:  deletedStyle.Render("-4"),
+				wantNet:  addedStyle.Render("+8"),
+			},
+			{
+				name:      "added only",
+				status:    model.FileStatusAdded,
+				added:     7,
+				deleted:   0,
+				net:       7,
+				wantPref:  statusAddedStyle.Render("[A]") + "  ",
+				wantAdd:   addedStyle.Render("+7"),
+				wantDel:   "-0",
+				wantNet:   addedStyle.Render("+7"),
+				forbidSub: []string{deletedStyle.Render("-0")},
+			},
+			{
+				name:      "deleted only",
+				status:    model.FileStatusDeleted,
+				added:     0,
+				deleted:   9,
+				net:       -9,
+				wantPref:  statusDeletedStyle.Render("[D]") + "  ",
+				wantAdd:   "+0",
+				wantDel:   deletedStyle.Render("-9"),
+				wantNet:   deletedStyle.Render("-9"),
+				forbidSub: []string{addedStyle.Render("+0")},
+			},
+			{
+				name:      "unknown status all zero",
+				status:    model.FileStatusUnknown,
+				added:     0,
+				deleted:   0,
+				net:       0,
+				wantPref:  "",
+				wantAdd:   "+0",
+				wantDel:   "-0",
+				wantNet:   "+0",
+				forbidSub: []string{addedStyle.Render("+0"), deletedStyle.Render("-0")},
+			},
+			{
+				name:     "balanced non-zero net zero",
+				status:   model.FileStatusModified,
+				added:    5,
+				deleted:  5,
+				net:      0,
+				wantPref: statusModifiedStyle.Render("[M]") + "  ",
+				wantAdd:  addedStyle.Render("+5"),
+				wantDel:  deletedStyle.Render("-5"),
+				wantNet:  "+0",
+			},
+		}
+
+		for _, tc := range fileCases {
+			t.Run(tc.name, func(t *testing.T) {
+				node := &model.TreeNode{
+					Name:     "f.go",
+					Path:     "pkg/f.go",
+					IsDir:    false,
+					Files:    1,
+					Added:    tc.added,
+					Deleted:  tc.deleted,
+					Net:      tc.net,
+					Status:   tc.status,
+					IsBinary: tc.isBinary,
+				}
+				rep := model.CommitFilesReport{
+					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "file"},
+					Tree: &model.TreeReport{
+						Target: ".",
+						Root: &model.TreeNode{
+							Name:     ".",
+							Path:     ".",
+							IsDir:    true,
+							Expanded: true,
+							Children: []*model.TreeNode{node},
+						},
+					},
+				}
+				app := newDrillApp(false, rep)
+				app.drill.cursor = 1
+				rendered := app.renderDrillDetailPane(80, 12)
+				assertValidANSISequences(t, rendered)
+				lines := strings.Split(rendered, "\n")
+				want := tc.wantPref + "Diff: " + tc.wantAdd + " / " + tc.wantDel + "  |  Net: " + tc.wantNet
+				if lines[2] != want {
+					t.Errorf("file summary line = %q\nwant               %q", lines[2], want)
+				}
+				for _, f := range tc.forbidSub {
+					if strings.Contains(lines[2], f) {
+						t.Errorf("file summary unexpectedly contains %q: %q", f, lines[2])
+					}
+				}
+
+				for w := 1; w <= 36; w++ {
+					narrow := app.renderDrillDetailPane(w, 12)
+					for _, l := range strings.Split(narrow, "\n") {
+						assertValidANSISequences(t, l)
+						if lipgloss.Width(stripANSI(l)) > w {
+							t.Errorf("w=%d file detail overflowed (%d > %d): %q", w, lipgloss.Width(stripANSI(l)), w, stripANSI(l))
+						}
+					}
+				}
+
+				appNC := newDrillApp(true, rep)
+				appNC.drill.cursor = 1
+				if nc := appNC.renderDrillDetailPane(80, 12); strings.ContainsRune(nc, '\x1b') {
+					t.Errorf("NoColor drill file detail leaked ESC: %q", nc)
+				}
+			})
+		}
+	})
+
+	t.Run("appendDrillDirInfo colors Direct Files stats and handles narrow truncation", func(t *testing.T) {
+		dir := &model.TreeNode{
+			Name:  "pkg/",
+			Path:  "pkg/",
+			IsDir: true,
+			Files: 5,
+			FileDiffs: []model.FileDiff{
+				{Path: "pkg/mixed.go", Added: 10, Deleted: 4, Status: model.FileStatusModified},
+				{Path: "pkg/added.go", Added: 8, Deleted: 0, Status: model.FileStatusAdded},
+				{Path: "pkg/deleted.go", Added: 0, Deleted: 6, Status: model.FileStatusDeleted},
+				{Path: "pkg/bin.png", Added: 0, Deleted: 0, Status: model.FileStatusModified, IsBinary: true},
+				{Path: "pkg/plain.txt", Added: 2, Deleted: 1, Status: model.FileStatusUnknown},
+			},
+		}
+		rep := model.CommitFilesReport{
+			Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], AuthorName: "Alice", Date: date, Message: "direct files"},
+			Tree:   &model.TreeReport{Target: ".", Root: dir},
+		}
+		app := newDrillApp(false, rep)
+		var lines []string
+		app.appendDrillDirInfo(&lines, app.drill, dir, 100, 30)
+		joined := strings.Join(lines, "\n")
+		assertValidANSISequences(t, joined)
+
+		for _, want := range []string{
+			statusModifiedStyle.Render("[M]") + " pkg/mixed.go (" + addedStyle.Render("+10") + " / " + deletedStyle.Render("-4") + ")",
+			statusAddedStyle.Render("[A]") + " pkg/added.go (" + addedStyle.Render("+8") + " / -0)",
+			statusDeletedStyle.Render("[D]") + " pkg/deleted.go (+0 / " + deletedStyle.Render("-6") + ")",
+			statusModifiedStyle.Render("[M]") + statusBinaryStyle.Render("[B]") + " pkg/bin.png (+0 / -0)",
+			"pkg/plain.txt (" + addedStyle.Render("+2") + " / " + deletedStyle.Render("-1") + ")",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("appendDrillDirInfo missing %q;\ngot:\n%s", want, joined)
+			}
+		}
+		if strings.Contains(joined, addedStyle.Render("+0")) || strings.Contains(joined, deletedStyle.Render("-0")) {
+			t.Errorf("appendDrillDirInfo unexpectedly colored zero count:\n%s", joined)
+		}
+
+		// Narrow width sweep including w <= badgeWidth.
+		for w := 1; w <= 42; w++ {
+			var narrowLines []string
+			app.appendDrillDirInfo(&narrowLines, app.drill, dir, w, 30)
+			for _, l := range narrowLines {
+				assertValidANSISequences(t, l)
+				if lipgloss.Width(stripANSI(l)) > w {
+					t.Errorf("w=%d appendDrillDirInfo line overflowed (%d > %d): %q",
+						w, lipgloss.Width(stripANSI(l)), w, stripANSI(l))
+				}
+			}
+		}
+
+		appNC := newDrillApp(true, rep)
+		var ncLines []string
+		appNC.appendDrillDirInfo(&ncLines, appNC.drill, dir, 100, 30)
+		if nc := strings.Join(ncLines, "\n"); strings.ContainsRune(nc, '\x1b') {
+			t.Errorf("NoColor appendDrillDirInfo leaked ESC: %q", nc)
+		}
+	})
+}
