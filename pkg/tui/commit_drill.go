@@ -588,21 +588,11 @@ func (m *AppModel) paneDimensionsForFocus(focus paneFocus) (contentHeight, leftW
 	if m.width < minTwoPaneWidth {
 		return contentHeight, m.width - 4, 0, 0
 	}
-	if m.width >= wideTwoPaneWidth {
-		leftWidth = (m.width * wideLeftRatio) / 100
-		if leftWidth > wideMaxLeftWidth {
-			leftWidth = wideMaxLeftWidth
-		}
-	} else {
-		leftRatio := 60
-		if focus == focusDetail {
-			leftRatio = 30
-		}
-		leftWidth = (m.width * leftRatio) / 100
-	}
+	minLeft, maxLeft := m.paneLeftWidthBounds()
+	leftWidth = clampInt(m.baseLeftPaneWidthForFocus(focus)+m.paneWidthOffset, minLeft, maxLeft)
 	rightWidth = m.width - leftWidth - 5
-	if rightWidth < 10 {
-		rightWidth = 10
+	if rightWidth < minRightPaneWidth {
+		rightWidth = minRightPaneWidth
 	}
 	rightInnerWidth = rightWidth - 4
 	if rightInnerWidth < 6 {
@@ -1842,6 +1832,9 @@ func (m *AppModel) renderDrillFooter() string {
 			if m.effectiveDrillIgnoreWhitespace() {
 				statusLine += "  |  IgnoreWS: on"
 			}
+			if w := m.paneWidthStatusPart(); w != "" {
+				statusLine += "  |  " + w
+			}
 			hints = append(hints,
 				footerHint{text: "[↑/↓/j/k] Line", priority: 3},
 				footerHint{text: "[[/]] Hunk", priority: 1},
@@ -1855,16 +1848,21 @@ func (m *AppModel) renderDrillFooter() string {
 			}
 			hints = append(hints,
 				footerHint{text: "[u/d/PgUp/PgDn] Page", priority: 3},
+				footerHint{text: "[</>] Width", priority: 3},
 				footerHint{text: "[/] Search", priority: 1},
 				footerHint{text: "[Tab/Esc] Files", priority: 2},
 				footerHint{text: "[Bksp] Back", priority: 1},
 			)
 		} else {
 			statusLine = "Commit Info"
+			if w := m.paneWidthStatusPart(); w != "" {
+				statusLine += "  |  " + w
+			}
 			hints = []footerHint{
 				{text: "[/] Filter", priority: 1},
 				{text: "[Tab/Esc] Files", priority: 2},
 				{text: "[Bksp] Back", priority: 1},
+				{text: "[</>] Width", priority: 3},
 			}
 		}
 	} else {
@@ -1872,11 +1870,15 @@ func (m *AppModel) renderDrillFooter() string {
 		if d.filterQuery != "" {
 			statusLine += fmt.Sprintf("  |  Filter: %q ([Esc] Clear)", truncateToWidth(sanitizeBlameField(d.filterQuery), 20))
 		}
+		if w := m.paneWidthStatusPart(); w != "" {
+			statusLine += "  |  " + w
+		}
 		hints = []footerHint{
 			{text: "[↑/↓/j/k] Move", priority: 3},
 			{text: "[Enter/Space] Toggle", priority: 3},
 			{text: "[o/O] All", priority: 3},
 			{text: "[s] Sort", priority: 2},
+			{text: "[</>] Width", priority: 3},
 			{text: "[/] Filter", priority: 1},
 			{text: "[Tab] Diff", priority: 1},
 			{text: "[Esc/Bksp] Back", priority: 1},

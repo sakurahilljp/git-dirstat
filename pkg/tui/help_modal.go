@@ -90,6 +90,8 @@ func helpPageBodyLines(page int) []string {
 		"  c             Cycle risk display (Off → Badge → Badge+Churn) in Tree pane",
 		"  t             Cycle threshold filter (Off → >=1% → >=5% → >=10L → >=50L)",
 		"  S             Toggle release summary dashboard (Overview / Authors)",
+		"  <, >          Narrow / widen left pane by 4 columns (2-pane mode)",
+		"  =             Reset pane width adjustment to default (2-pane mode)",
 		"  /             Filter tree by path (Tree) / Search content (Detail)",
 		"  Esc           Clear filter / close modal",
 		"  ?             Toggle this help modal",

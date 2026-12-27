@@ -73,6 +73,9 @@ const (
 	wideTwoPaneWidth      = 160
 	wideLeftRatio         = 32
 	wideMaxLeftWidth      = 68
+	paneWidthStep         = 4
+	minLeftPaneWidth      = 20
+	minRightPaneWidth     = 10
 	maxCommitDetailHeight = 14
 	minCodeViewportHeight = 3
 )
@@ -98,6 +101,7 @@ type AppModel struct {
 	baseCtx                  context.Context
 	width                    int
 	height                   int
+	paneWidthOffset          int
 	cursor                   int
 	visibleNodes             []flatNode
 	sortIndex                int
@@ -282,6 +286,80 @@ func (m *AppModel) currentNode() *model.TreeNode {
 
 func (m *AppModel) paneDimensions() (contentHeight, leftWidth, rightWidth, rightInnerWidth int) {
 	return m.paneDimensionsForFocus(m.focus)
+}
+
+func (m *AppModel) activePaneFocus() paneFocus {
+	if m.drill != nil {
+		return m.drill.focus
+	}
+	return m.focus
+}
+
+func (m *AppModel) baseLeftPaneWidthForFocus(focus paneFocus) int {
+	if m.width >= wideTwoPaneWidth {
+		leftWidth := (m.width * wideLeftRatio) / 100
+		if leftWidth > wideMaxLeftWidth {
+			leftWidth = wideMaxLeftWidth
+		}
+		return leftWidth
+	}
+	leftRatio := 60
+	if focus == focusDetail {
+		leftRatio = 30
+	}
+	return (m.width * leftRatio) / 100
+}
+
+func (m *AppModel) paneLeftWidthBounds() (minLeft, maxLeft int) {
+	maxLeft = m.width - minRightPaneWidth - 5
+	minLeft = minLeftPaneWidth
+	if maxLeft < minLeft {
+		minLeft = maxLeft
+	}
+	return minLeft, maxLeft
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func (m *AppModel) adjustPaneWidth(delta int) bool {
+	if m.width < minTwoPaneWidth {
+		return false
+	}
+	baseLeft := m.baseLeftPaneWidthForFocus(m.activePaneFocus())
+	minLeft, maxLeft := m.paneLeftWidthBounds()
+	currentLeft := clampInt(baseLeft+m.paneWidthOffset, minLeft, maxLeft)
+	newLeft := clampInt(currentLeft+delta, minLeft, maxLeft)
+	if newLeft == currentLeft {
+		return false
+	}
+	m.paneWidthOffset = newLeft - baseLeft
+	if m.drill != nil {
+		m.syncDrillLayout()
+	} else {
+		m.syncDetailLayout()
+	}
+	return true
+}
+
+func (m *AppModel) resetPaneWidth() bool {
+	if m.width < minTwoPaneWidth || m.paneWidthOffset == 0 {
+		return false
+	}
+	m.paneWidthOffset = 0
+	if m.drill != nil {
+		m.syncDrillLayout()
+	} else {
+		m.syncDetailLayout()
+	}
+	return true
 }
 
 func (m *AppModel) hasBlameLoader() bool {

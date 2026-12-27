@@ -218,6 +218,13 @@ func (m *AppModel) renderFooter() string {
 	return m.renderTwoRowFooter(statusLine, hints, footerRightPinnedDefault)
 }
 
+func (m *AppModel) paneWidthStatusPart() string {
+	if m.width < minTwoPaneWidth || m.paneWidthOffset == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Width: %+d", m.paneWidthOffset)
+}
+
 func (m *AppModel) detailFooterParts(blameEnabled, logEnabled bool) (string, []footerHint) {
 	focusLabel := "Diff"
 	if logEnabled && m.logMode == logModeOneline {
@@ -251,6 +258,9 @@ func (m *AppModel) detailFooterParts(blameEnabled, logEnabled bool) (string, []f
 	}
 	if m.isBlameViewActive() && !m.highlightSameCommit {
 		statusParts = append(statusParts, "Highlight: off")
+	}
+	if w := m.paneWidthStatusPart(); w != "" {
+		statusParts = append(statusParts, w)
 	}
 	statusLine := strings.Join(statusParts, "  |  ")
 
@@ -391,6 +401,7 @@ func (m *AppModel) detailFooterParts(blameEnabled, logEnabled bool) (string, []f
 		)
 	}
 
+	hints = append(hints, footerHint{text: "[</>] Width", priority: 3})
 	return statusLine, hints
 }
 
@@ -413,6 +424,9 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 		} else if m.riskMode == riskModeFull {
 			statusParts = append(statusParts, "Risk: full")
 		}
+	}
+	if w := m.paneWidthStatusPart(); w != "" {
+		statusParts = append(statusParts, w)
 	}
 	statusLine := strings.Join(statusParts, "  |  ")
 
@@ -450,6 +464,7 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 	hints = append(hints,
 		footerHint{text: "[S] Summary", priority: 2},
 		footerHint{text: "[t] Min", priority: minPriority},
+		footerHint{text: "[</>] Width", priority: 3},
 		footerHint{text: "[/] Filter", priority: 1},
 	)
 

@@ -76,6 +76,19 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showSummary {
 			return m.updateSummaryModalKey(msg)
 		}
+
+		switch msg.String() {
+		case "<":
+			m.adjustPaneWidth(-paneWidthStep)
+			return m, nil
+		case ">":
+			m.adjustPaneWidth(paneWidthStep)
+			return m, nil
+		case "=":
+			m.resetPaneWidth()
+			return m, nil
+		}
+
 		if m.drill != nil {
 			return m.updateDrillKey(msg)
 		}
