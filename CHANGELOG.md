@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-27
+
 ### Fixed
 - Separated the Release Summary Dashboard (`S`) Overview header into two lines (`Range:` and `Target: ... | Files: ...`), prioritizing `Files` stats by truncating only `Target` when narrow so comparison ranges and diff totals no longer truncate at standard widths (at `80x24` with a comparison range, `Other/Bin` is clipped in favor of keeping the two-line header intact).
 - Increased the Release Summary Dashboard body height cap from 23 to 24 rows so the 24-line Overview renders without compaction at terminal heights `>= 36` rows (also showing one additional row on the Authors tab).
