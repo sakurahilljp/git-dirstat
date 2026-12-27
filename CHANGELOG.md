@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.4] - 2026-12-28
+
 ### Added
 - Interactive TUI pane width adjustment in 2-pane mode (`>=80` cols) across both main and commit drill-down views: press `<` / `>` to narrow/widen the left pane by `4` columns (clamped to min `20` left / `10` right while preserving the stored offset at clamp walls and across 1-pane resizes) and `=` to reset to the default width. Non-zero offsets appear as `Width: ±N` in the status bar, `[</>] Width` is added as a priority-3 footer hint, and help/documentation are updated.
 
