@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-27
+
+### Fixed
+- Colorized `Added` / `Deleted` / `Net` stats consistently across the interactive TUI: right-pane `Details / Files` direct file rows, directory/file summary `Net` lines, `DiffLoader == nil` fallback, Risk directory rows, top header bar, Commit Drill-down header/tree/detail/`Direct Files:` rows, and Release Summary Dashboard (`S`) `1 Overview` tab (preserving `helpModalBg` background; keeping `summaryOverviewLinesForHeight` plain). Also fixed deleted-only entries (`+0/-N`) remaining uncolored and `-0` being colored red on added-only entries in the left-pane `Directory Tree`.
+- Added ANSI-safe display-width truncation (`renderTruncatedSegments`) and kept the last rendered segment's style on the trailing `…` when truncating cleanly at a segment boundary.
+- Sanitized `report.Target`, tree node names (`n.Name`), `curr.Path`, and direct file `f.Path` in `pkg/tui/view.go` via `sanitizeBlameField` to strip ANSI/OSC escapes and control characters.
+- Rendered selected rows segment-by-segment in both `Directory Tree` and `Commit Files` so internal SGR resets no longer drop the `colorSelected` cursor background highlight across names, diff stats, risk badges, or status badges.
+
+### Changed
+- Split monolithic `pkg/tui/app.go` and `pkg/tui/app_test.go` into cohesive feature-aligned files with helper deduplication, dead-code removal, and updated TUI architecture diagrams (`docs/software-design.md`, `docs/software-design.ja.md`).
+
 ## [0.12.2] - 2026-12-27
 
 ### Fixed
