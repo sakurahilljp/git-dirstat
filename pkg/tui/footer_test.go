@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -120,37 +121,37 @@ func TestTwoRowFooter_AllModesSizesAndHeightInvariant(t *testing.T) {
 		rep := buildThresholdTestReport()
 		return NewAppModel(rep, Options{
 			NoColor: noColor,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					return model.FilePatch{Path: path, Diff: "@@ -1,2 +1,2 @@\n-old\n+new-ws\n"}, nil
+				}
 				return model.FilePatch{Path: path, Diff: "@@ -1,2 +1,2 @@\n-old\n+new\n"}, nil
 			},
-			DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1,2 +1,2 @@\n-old\n+new-ws\n"}, nil
-			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{SourceLines: []model.SourceBlameLine{{LineNo: 1, Text: "line1"}}}, nil
 			},
-			CommitLoader: func(h string) (model.CommitInfo, error) {
+			CommitLoader: func(_ context.Context, h string) (model.CommitInfo, error) {
 				return model.CommitInfo{Hash: h, ShortHash: h[:7], Message: "msg"}, nil
 			},
-			LogLoader: func(path string, isDir, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Entries: []model.LogEntry{{Hash: hash, ShortHash: hash[:7], Subject: "init"}}}, nil
 			},
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				return model.RiskReport{
 					Authors: []model.AuthorSummary{{Key: "a@b.c", Name: "Alice Longname", TouchedFiles: map[string]struct{}{"pkg/big.go": {}}}},
 				}, nil
 			},
-			CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{
 					Commit: model.CommitInfo{Hash: h, ShortHash: h[:7], Message: "drill"},
 					Tree:   &model.TreeReport{Target: ".", Root: footerTestDrillRoot()},
 				}, nil
 			},
-			CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+			CommitPatchLoader: func(ctx context.Context, h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b-ws\n"}, nil
+				}
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
-			},
-			CommitPatchLoaderWithOptions: func(h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b-ws\n"}, nil
 			},
 		})
 	}
@@ -673,16 +674,16 @@ func TestRenderTwoRowFooter_LongStatusTruncatesRow1KeepsRow2Intact(t *testing.T)
 			t.Run(fmt.Sprintf("nc=%v/w=%d", noColor, w), func(t *testing.T) {
 				app := NewAppModel(buildThresholdTestReport(), Options{
 					NoColor: noColor,
-					RiskLoader: func() (model.RiskReport, error) {
+					RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 						return model.RiskReport{}, nil
 					},
-					DiffLoader: func(path string) (model.FilePatch, error) {
+					DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 						return model.FilePatch{Path: path}, nil
 					},
-					BlameLoader: func(path string) (model.FileBlame, error) {
+					BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 						return model.FileBlame{}, nil
 					},
-					LogLoader: func(path string, isDir, includeStats bool) (model.PathLog, error) {
+					LogLoader: func(_ context.Context, path string, isDir, includeStats bool) (model.PathLog, error) {
 						return model.PathLog{}, nil
 					},
 				})
@@ -784,16 +785,16 @@ func TestRenderInputTwoRowFooter_LongInputAndNoMatchBadge(t *testing.T) {
 					t.Run(name, func(t *testing.T) {
 						app := NewAppModel(buildThresholdTestReport(), Options{
 							NoColor: noColor,
-							DiffLoader: func(path string) (model.FilePatch, error) {
+							DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 								return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
 							},
-							CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+							CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 								return model.CommitFilesReport{
 									Commit: model.CommitInfo{Hash: h, ShortHash: h[:7], Message: "m"},
 									Tree:   &model.TreeReport{Target: ".", Root: drillRoot()},
 								}, nil
 							},
-							CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+							CommitPatchLoader: func(_ context.Context, h, path string, _ bool) (model.FilePatch, error) {
 								return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 							},
 						})
@@ -989,20 +990,17 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 		return strings.Join(parts, "  ")
 	}
 
-	diffOpts := func(withWS, withCommitFiles bool) Options {
+	diffOpts := func(withDiff, withCommitFiles bool) Options {
 		opts := Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
-			},
 		}
-		if withWS {
-			opts.DiffLoaderWithOptions = func(path string, ignoreWS bool) (model.FilePatch, error) {
+		if withDiff {
+			opts.DiffLoader = func(ctx context.Context, path string, ignoreWS bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 			}
 		}
 		if withCommitFiles {
-			opts.CommitFilesLoader = func(h string) (model.CommitFilesReport, error) {
+			opts.CommitFilesLoader = func(ctx context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{Commit: model.CommitInfo{Hash: h}}, nil
 			}
 		}
@@ -1012,30 +1010,30 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 	t.Run("logEnabled=true blameEnabled=false diff view", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
-			withWS   bool
+			withDiff bool
 			ignoreWS bool
 			wantRow1 string
 			wantHint string
 			forbid   []string
 		}{
 			{
-				name:     "no ws loader",
-				withWS:   false,
+				name:     "no diff loader",
+				withDiff: false,
 				wantRow1: "Focus: Diff",
 				wantHint: "[l] Log",
-				forbid:   []string{"[w] IgnoreWS", "[b/B] Blame", "[b] Blame+Date", "[Space] Commit", "[d/u/PgUp/PgDn] Page"},
+				forbid:   []string{"[[/]] Hunk", "[w] IgnoreWS", "[b/B] Blame", "[b] Blame+Date", "[Space] Commit", "[d/u/PgUp/PgDn] Page"},
 			},
 			{
-				name:     "ws loader off",
-				withWS:   true,
+				name:     "diff loader off",
+				withDiff: true,
 				ignoreWS: false,
 				wantRow1: "Focus: Diff",
 				wantHint: "[w] IgnoreWS",
 				forbid:   []string{"IgnoreWS:on", "[b/B] Blame", "[d/u/PgUp/PgDn] Page"},
 			},
 			{
-				name:     "ws loader on",
-				withWS:   true,
+				name:     "diff loader on",
+				withDiff: true,
 				ignoreWS: true,
 				wantRow1: "Focus: Diff  |  IgnoreWS: on",
 				wantHint: "[w] IgnoreWS:on",
@@ -1043,8 +1041,8 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				opts := diffOpts(tc.withWS, false)
-				opts.LogLoader = func(path string, isDir, includeStats bool) (model.PathLog, error) {
+				opts := diffOpts(tc.withDiff, false)
+				opts.LogLoader = func(ctx context.Context, path string, isDir, includeStats bool) (model.PathLog, error) {
 					return model.PathLog{}, nil
 				}
 				app := NewAppModel(buildThresholdTestReport(), opts)
@@ -1058,7 +1056,13 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 				if status != tc.wantRow1 {
 					t.Errorf("status = %q, want %q", status, tc.wantRow1)
 				}
-				for _, want := range []string{"[[/]] Hunk", tc.wantHint, "[L] Detail", "[g/G] Top/End", "[/] Search", "[Tab/Esc] Tree"} {
+				wants := []string{tc.wantHint, "[L] Detail", "[g/G] Top/End", "[Tab/Esc] Tree"}
+				if tc.withDiff {
+					wants = append(wants, "[[/]] Hunk", "[/] Search")
+				} else {
+					wants = append(wants, "[/] Filter")
+				}
+				for _, want := range wants {
 					if !strings.Contains(joined, want) {
 						t.Errorf("missing %q in %q", want, joined)
 					}
@@ -1135,9 +1139,9 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				opts := diffOpts(false, true)
+				opts := diffOpts(true, true)
 				opts.ShowBlameDate = tc.showDate
-				opts.BlameLoader = func(path string) (model.FileBlame, error) {
+				opts.BlameLoader = func(_ context.Context, path string) (model.FileBlame, error) {
 					return model.FileBlame{}, nil
 				}
 				app := NewAppModel(buildThresholdTestReport(), opts)
@@ -1186,7 +1190,7 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				opts := Options{NoColor: true}
 				if tc.withLoader {
-					opts.RiskLoader = func() (model.RiskReport, error) {
+					opts.RiskLoader = func(_ context.Context) (model.RiskReport, error) {
 						return model.RiskReport{}, nil
 					}
 				}
@@ -1232,14 +1236,11 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 		}
 		app := NewAppModel(buildThresholdTestReport(), Options{
 			NoColor: false,
-			CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			CommitFilesLoader: func(ctx context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{
 					Commit: model.CommitInfo{Hash: h, ShortHash: h[:7], Message: "m"},
 					Tree:   &model.TreeReport{Target: ".", Root: drillRoot()},
 				}, nil
-			},
-			CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 			},
 		})
 		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
@@ -1249,10 +1250,10 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 		deliverLogTestCmd(app, cmd)
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 
-		// Commit Diff without CommitPatchLoaderWithOptions omits [w] IgnoreWS.
+		// Commit Diff without CommitPatchLoader omits [w] IgnoreWS.
 		diffOut := app.renderDrillFooter()
 		if strings.Contains(diffOut, "[w] IgnoreWS") {
-			t.Errorf("unexpected [w] IgnoreWS without CommitPatchLoaderWithOptions: %q", diffOut)
+			t.Errorf("unexpected [w] IgnoreWS without CommitPatchLoader: %q", diffOut)
 		}
 
 		// Color-styled [No match] badge while actively searching.

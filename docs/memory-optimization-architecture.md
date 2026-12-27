@@ -1,6 +1,9 @@
 # メモリ最適化・省メモリ化アーキテクチャ設計書
 
-本ドキュメントは、変更量やコミット数の多い大規模 Git リポジトリを処理する際のメモリ使用量を最小化するために導入された、ストリーミング＆早期プレフィルタリング・アーキテクチャについて解説します。
+本ドキュメントは、変更量やコミット数の多い大規模 Git リポジトリを処理する際のメモリ使用量を最小化するための、ストリーミング＆早期プレフィルタリング・アーキテクチャについて解説します。
+
+> [!NOTE]
+> 初期バージョンでは `go-git/v5` 上での個別 `change.Patch()` 逐次 GC を導入していました。現在は `go-git` 依存を完全廃止し、外部 `git` CLI（`--raw --numstat -z` / `--name-only`）を直接ストリーミング解析することで、パッチ本文のヒープ展開そのものを発生させずにさらなる省メモリ・高速化を実現しています。
 
 ---
 
@@ -32,13 +35,13 @@ flowchart TD
     AggFilter --> Report["model.Report"]
 ```
 
-### 刷新後のアーキテクチャ (After: Streaming & Pre-Filtered)
+### 刷新後のアーキテクチャ (After: Streaming `git` CLI & Pre-Filtered)
 ```mermaid
 flowchart TD
-    GitChanges["Git Tree Changes"] --> FastCheck{"pkg/filter.PathFilter\n(早期プレフィルタ)"}
-    FastCheck -->|対象外 / Exclude| Skip["完全スキップ (Diff 計算・メモリ確保ゼロ)"]
-    FastCheck -->|対象範囲内| SinglePatch["change.Patch()\n(1ファイルずつ個別差分生成)"]
-    SinglePatch --> Consumer["DiffConsumer コールバック\n(直後にパッチメモリを解放/GC対象化)"]
+    GitCLI["git CLI ストリーム\n(--raw --numstat -z / --name-only)"] --> Parse["逐次パース\n(行単位バッファ / パッチ生成なし)"]
+    Parse --> FastCheck{"pkg/filter.PathFilter\n(早期プレフィルタ)"}
+    FastCheck -->|対象外 / Exclude| Skip["即座に破棄 (集計メモリ確保ゼロ)"]
+    FastCheck -->|対象範囲内| Consumer["DiffConsumer コールバック\n(model.FileDiff を逐次渡送)"]
     Consumer --> StreamAgg["aggregator.StreamAggregator\n(ディレクトリバケットへ直接集計)"]
     StreamAgg --> Report["model.Report"]
 ```
@@ -52,15 +55,16 @@ flowchart TD
 - **循環依存の排除**: `pkg/aggregator` と `pkg/gitutil` の中間に位置し、両者から参照可能な独立したユーティリティとして配置。
 - **リネーム/移動の考慮**: `ShouldProcessChange(fromPath, toPath)` により、ファイルがディレクトリ境界をまたいで移動した場合でも、片側が対象であれば漏れなくパッチ計算対象として認識します。
 
-### 3.2 `pkg/gitutil` のストリーミング化
+### 3.2 `pkg/gitutil` のストリーミング化（外部 `git` CLI）
 - **`DiffCommitsStream`**:
-  - `changes`（`[]*object.Change`）を1件ずつループ処理。
-  - パッチ計算の直前に `pathFilter.ShouldProcessChange` を評価し、対象外ファイルは **Myers diff 計算そのものをスキップ**。
-  - 対象ファイルのみ `change.Patch()` を個別に生成し、チャンク走査後すぐに参照が外れるため、次ループで即座に GC 対象となります。
+  - `git --git-dir=<GitDir> diff-tree --no-commit-id -r --raw --numstat -z` を `withGitDiffConfigArgs` / `--ignore-submodules=none` 付きでストリーミング実行。
+  - パッチ本文を生成せず、NUL 区切りの `--raw`（ステータス）と `--numstat`（追加／削除行数）を `parseGitRawNumstatZStream` で逐次解析し、`pathFilter.ShouldProcess(d.Path)` で対象外パスを即座に破棄します。
+  - コンシューマがエラーを返した場合は、`runGitCommandWithStreamExec` が子プロセスを即座にキャンセルしてエラーを伝播します。
 - **`DiffWorkingTreeStream`**:
-  - `wt.Status()` のループ先頭で `pathFilter.ShouldProcess` を評価し、対象外ファイルに対する `os.Stat` や HEAD オブジェクト取得を完全抑止。
-  - **行数カウントのストリーミング化 (`countLinesFromReader`)**: 新規追加（Added）および削除（Deleted）ファイルに対して 32KB 固定バッファを用いてバイト単位で `\n` を走査。ファイルをメモリ全体に展開することなく行数を取得。※変更（Modified）テキストファイルは行単位差分を算出するため両方のテキストを読み込みますが、サイズ不一致・早期同一性判定により無駄な差分計算を防止。
-  - **バイナリ比較の省メモリ化 (`compareBinaryFiles`)**: まずファイルサイズ（`FileInfo.Size` vs `headFile.Size`）で高速不一致判定を行い、サイズ一致時のみ 8KB バッファでストリーミング逐次比較を実施。巨大なバイナリファイルでもメモリを消費しません。
+  - `git -C <RepoRoot> diff --raw --numstat -z <headHash> --` をストリーミング実行（`repoCtx.HasWorkTree` を事前検証）。未追跡ファイルは自動除外され、staged / unstaged の変更を HEAD 対比で統合します。
+  - 巨大バイナリや大規模テキストファイルでも Go ヒープ側へファイル全体を読み込みません。
+- **`WalkCommitHistoryStream`（`churn`） / `RiskProvider`（TUI リスク分析）**:
+  - `git log --root -z --format=...` と `--numstat` / `--name-only` を 1 コミットずつストリーミング処理し、対象外パスを即破棄します。
 - **後方互換性**: 既存の `DiffCommits` および `DiffWorkingTree` は、`DiffCommitsStream` / `DiffWorkingTreeStream` のラッパーとして維持。
 
 ### 3.3 `pkg/aggregator` の `StreamAggregator`
@@ -77,7 +81,7 @@ CLI エントリーポイントにおいて、`StreamAggregator` と `DiffCommit
 
 | 指標 | 従来アーキテクチャ | 新ストリーミングアーキテクチャ | 効果 |
 | :--- | :--- | :--- | :--- |
-| **メモリ（RAM）ピーク値** | 差分全ファイルの総パッチサイズに比例（数十MB〜数GB） | **1ファイル分のパッチサイズ ＋ ディレクトリ数に比例（数MB〜数十MB）** | **80%〜95% 削減** |
+| **メモリ（RAM）ピーク値** | 差分全ファイルの総パッチサイズに比例（数十MB〜数GB） | **行バッファ分の `--raw --numstat -z` ストリーム ＋ $O(D)$ ディレクトリバケットに比例** | **大幅削減（パッチ展開ゼロ）** |
 | **不要ファイルの CPU 負荷** | リポジトリ全ファイルのパッチを愚直に計算 | **早期フィルタで Myers diff 計算を完全スキップ** | **ターゲット指定時に数倍〜数十倍高速化** |
 | **GC（ガベージコレクション）オーバヘッド** | 巨大ヒープ割り当てによる GC 頻発・Stop-The-World | **メモリアロケーション激減により GC 負荷最小化** | **実行時間・CPU スループットの向上** |
 

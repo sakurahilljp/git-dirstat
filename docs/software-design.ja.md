@@ -8,10 +8,10 @@
 本書は、Git リポジトリ内の変更を調査し、ディレクトリ単位で変更統計を集計するコマンドラインツール `git-dirstat` のソフトウェアアーキテクチャ、モジュール分割、データモデル、および内部制御フローを規定する。[`docs/git-dirstat-spec.md`](git-dirstat-spec.md) に基づく技術設計仕様を提供する。
 
 ### 1.2 設計目標・原則
-- **Pure Go かつ CGO 依存ゼロ**: ホストマシンにネイティブ `git` CLI や外部 C ライブラリをインストールすることなく、完全に自己完結した静的バイナリとして動作する。
+- **Git CLI エンジン・CGO 依存ゼロ**: リポジトリ検出・リビジョン／マージベース解決・タグ収集・コア差分抽出・集計・Churn・単一コミットドリルダウン・Blame・コミット詳細・コミットログ・Risk/Author 履歴のすべての Git 操作は、外部 `git` CLI（`>= 1.9.0` 必須、Detailed Log および `churn` の単一パスマージコミット統計表示には `>= 2.31.0` 推奨）を呼び出して実行する。CGO 依存ゼロかつ `go-git` / `go-billy` / `sergi/go-diff` / `golang.org/x/sync` への依存ゼロであり、コンパクトな静的バイナリ（約 5.1 MB）として配布される。すべてのサブプロセスは安定した機械可読フォーマット（`--porcelain`, `-z --format=...`, `--raw`, `--numstat`, `--name-only`, `merge-base`, `show-ref --tags -d`）と厳格な設定／環境変数隔離および `context.Context` キャンセル対応を用いる。
 - **単方向パイプラインアーキテクチャ**: 疎結合で明快なデータパイプライン（`CLI 入力解決 -> Git 差分抽出 -> パス正規化・深さ別集計 -> 出力フォーマット変換`）に従う。
 - **Git セマンティクスへの厳密な準拠**: Git 標準の範囲指定記法（`..`、`...`）、マージベース計算、およびワーキングツリー差分計算（ステージ済み・未ステージの変更を合算し、未追跡ファイルは除外）を忠実に再現する。
-- **決定的なエラー・終了コード契約**: シェルスクリプトや CI/CD パイプラインへ安全に統合できるよう、終了コード（`0`: 正常終了、`1`: Git／実行時エラー、`2`: ユーザー入力エラー）を厳格に運用する。
+- **決定的なエラー・終了コード契約**: シェルスクリプトや CI/CD パイプラインへ安全に統合できるよう、終了コード（`0`: 正常終了、`1`: Git／実行時エラー、`2`: ユーザー入力エラー、`130`: シグナル／コンテキストキャンセル）を厳格に運用する。
 
 ---
 
@@ -34,12 +34,13 @@ flowchart TD
         GitRepo["pkg/gitutil/repo.go: リポジトリ検出・検証"]
         GitResolve["pkg/gitutil/resolver.go: リビジョン・マージベース・範囲ラベル解決"]
         PathFilter["pkg/filter/filter.go: 対象パス・除外パターン事前フィルタ"]
-        GitDiff["pkg/gitutil/diff.go: 並列ストリーミング差分抽出 (commit / working tree)"]
+        GitDiff["pkg/gitutil/diff.go: ストリーミング差分抽出 (commit / working tree, git CLI)"]
         GitWalk["pkg/gitutil/walker.go: Churn 分析用コミット履歴走査"]
         GitFileDiff["pkg/gitutil/filediff.go: オンデマンド単一ファイル unified diff プロバイダ"]
-        GitBlame["pkg/gitutil/blame.go: 全行 Blame・コミット詳細プロバイダ"]
-        GitLog["pkg/gitutil/log.go: パス別コミット履歴プロバイダ"]
-        GitRisk["pkg/gitutil/risk.go: 非同期 Churn / Author リスク分析"]
+        GitCLI["pkg/gitutil/gitcli.go: キャンセル可能な git CLI ヘルパー (porcelain / -z)"]
+        GitBlame["pkg/gitutil/blame.go: 全行 Blame・コミット詳細プロバイダ (git CLI)"]
+        GitLog["pkg/gitutil/log.go: パス別コミット履歴プロバイダ (git CLI)"]
+        GitRisk["pkg/gitutil/risk.go: 非同期 Churn / Author リスク分析 (git CLI)"]
         GitCommitDiff["pkg/gitutil/commit_diff.go: 単一コミットドリルダウンプロバイダ"]
         Aggregator["pkg/aggregator/aggregator.go: StreamAggregator バケット集計"]
         TreeAgg["pkg/aggregator/tree.go: TreeAggregator 階層ツリー集計"]
@@ -93,6 +94,9 @@ flowchart TD
     TUIFooter -.-> TUIStyles
     GitCommitDiff --> GitFileDiff
     GitCommitDiff --> TreeAgg
+    GitBlame --> GitCLI
+    GitLog --> GitCLI
+    GitRisk --> GitCLI
     Aggregator --> PathFilter
     TreeAgg --> PathFilter
     ChurnAgg --> PathFilter
@@ -112,6 +116,7 @@ flowchart TD
     GitDiff -.-> Model
     GitWalk -.-> Model
     GitFileDiff -.-> Model
+    GitCLI -.-> Model
     GitBlame -.-> Model
     GitLog -.-> Model
     GitRisk -.-> Model
@@ -134,22 +139,22 @@ flowchart TD
 [CLI 引数・フラグ]
        │
        ▼ (cmd.ParseAndValidate)
-[model.Config: TargetPath, Depth, Sort, Reverse, Exclude, Format, Workers, ShowPercent, ShowGraph, Tree, Interactive, NoColor, CommitOpts]
+[model.Config: TargetPath, Depth, Sort, Reverse, Exclude, Format, ShowPercent, ShowGraph, Tree, Interactive, NoColor, CommitOpts]
        │
        ▼ (gitutil.OpenRepository)
-[RepositoryContext: Repo, RepoRoot]
+[RepositoryContext: RepoRoot, GitDir, IsBare, HasWorkTree]
        │
        ▼ (cmd.resolveExcludePatterns: .git-dirstat-ignore 自動読込)
 [Config.Exclude: ファイル指定パターン + CLI -e パターン]
        │
        ▼ (gitutil.ResolveCommits)
-[ResolvedCommits: baseCommit, toCommit, isWorkingTree]
+[ResolvedCommits: HeadHash, FromHash, ToHash, IsWorkingTree]
        │
        ▼ (aggregator.NewStreamAggregator & PathFilter)
 [filter.PathFilter: TargetPrefix, ExcludePatterns]
        │
-       ▼ (gitutil.DiffCommitsStream / DiffWorkingTreeStream with DiffOptions{PathFilter, Workers})
-[ストリームコールバック: model.FileDiff (パッチを逐次 GC)]
+       ▼ (gitutil.DiffCommitsStream / DiffWorkingTreeStream with DiffOptions{PathFilter})
+[ストリームコールバック: model.FileDiff (--raw --numstat -z ストリーミング)]
        │
        ▼ (aggregator.Consume 逐次集計)
 [model.Report: Target, Depth, Summary, []Entry]
@@ -168,21 +173,21 @@ flowchart TD
   - コミット指定および位置引数の処理。
   - フラグ間の排他制御および構文検証。
 - **主要モジュール**:
-  - `cmd/root.go`: ルート Cobra コマンド（`NewRootCommand`）を初期化する。`resolveVersion` で CLI バージョンを解決する（リンク時 `-ldflags` 上書きを優先し、`debug.ReadBuildInfo()` のモジュールバージョン / VCS リビジョンにフォールバック）。`--format tree`、`--tree`、対話型 `-i / --interactive` フラグに対応し、通常集計・ツリー出力・対話型 TUI のいずれかへ処理を振り分ける。
+  - `cmd/root.go`: ルート Cobra コマンド（`NewRootCommand`）を初期化する。`resolveVersion` で CLI バージョンを解決する（リンク時 `-ldflags` 上書きを優先し、`debug.ReadBuildInfo()` のモジュールバージョン / VCS リビジョンにフォールバック）。`--format tree`、`--tree`、対話型 `-i / --interactive` フラグに対応し、`cmd.Context()` を全 `gitutil` 呼出へ伝播（出力整形前に `ctx.Err()` を検証）した上で通常集計・ツリー出力・対話型 TUI へ処理を振り分ける。
   - `cmd/args.go`:
     - `cmd.ArgsLenAtDash()` を使い、コミット引数と `-- <target-path>` を分離する。
     - `-t / --target` と `-- <target-path>` の同時指定を禁止する（終了コード `2`）。
     - 0 引数、1 引数（`<commit>`）、2 引数（`<c1> <c2>`）、2 点範囲（`..`）、3 点範囲（`...`）を解析し、省略された側（例: `..feature`、`main..`）は自動的に `HEAD` として補完する。
     - `--exclude-from` で指定された外部除外パターンファイルを `filter.LoadPatternsFromFile` で読み込み、CLI の `-e` / `--exclude` パターンより前に `Config.Exclude` へ格納する。存在しない・読めないファイルは即座に終了コード `2` で失敗する。
     - `resolveExcludePatterns`（`cmd/root.go`、`cmd/tui.go`、`cmd/churn.go` で `gitutil.OpenRepository` 直後に呼出）を提供し、`--exclude-from` 未指定時に `<repoRoot>/.git-dirstat-ignore` を自動読込して CLI `-e` パターンより前に配置する。サブディレクトリ内の ignore ファイルは読み込まず、読めないファイルやディレクトリの場合は終了コード `2` で失敗する。
-    - `--depth >= 1`、`--workers >= 0`（`1` = 直列、`0` = CPU コア数へ自動スケール）、有効なソート項目（`files`, `added`, `deleted`, `net`, `path`, `percent`）、対応フォーマット（`table`, `json`, `csv`, `tsv`, `markdown`, `tree`）を検証する。
-  - `cmd/churn.go`: `churn` / `hotspot` サブコマンドを初期化する。期間フィルタ（`--since`, `--until`）、探索深さ、履歴件数（`-n`）、および各オプション（`--fast`, `--no-merges`, `--first-parent`, `--top`）を検証する。除外パターンの優先順位（ファイル指定 → CLI 指定）は `cmd/args.go` と同一。
-  - `cmd/tui.go`: `tui` サブコマンドを初期化する。対話型 UI 起動前に `isatty` で `os.Stdin` が端末（TTY）であることを確認し、`FileDiffProvider`、`FileBlameProvider`、`FileLogProvider`、`RiskProvider`、`CommitDiffProvider` を構築する（独立した `*git.Repository` ハンドルを開く 4 プロバイダ — `FileBlameProvider`、`FileLogProvider`、`RiskProvider`、`CommitDiffProvider` — は `defer Close()` でライフサイクル管理）。各ローダを `tui.Run` へ注入する。
+    - `--depth >= 1`、有効なソート項目（`files`, `added`, `deleted`, `net`, `path`, `percent`）、対応フォーマット（`table`, `json`, `csv`, `tsv`, `markdown`, `tree`）を検証する。
+  - `cmd/churn.go`: `churn` / `hotspot` サブコマンドを初期化する。期間フィルタ（`--since`, `--until`）、探索深さ、履歴件数（`-n`）、および各オプション（`--fast`, `--no-merges`, `--first-parent`, `--top`）を検証する。除外パターンの優先順位（ファイル指定 → CLI 指定）は `cmd/args.go` と同一であり、`ctx` と `repoCtx` を `gitutil.WalkCommitHistoryStream` へ直接渡す（出力整形前に `ctx.Err()` を検証）。
+  - `cmd/tui.go`: `tui` サブコマンドを初期化する。`ctx.Err()` の検証および `isatty` による `os.Stdin` 端末（TTY）確認を行った上で、5 つのロックフリーな CLI プロバイダ（`FileDiffProvider`、`FileBlameProvider`、`FileLogProvider`、`RiskProvider`、`CommitDiffProvider`）を `*gitutil.RepositoryContext` から直接構築する（コンストラクタ時の `git` 起動ゼロ、`defer Close()` により実行中サブプロセスを即座にキャンセル）。一本化された 7 つのコンテキスト対応ローダ（`DiffLoader`, `BlameLoader`, `CommitLoader`, `LogLoader`, `RiskLoader`, `CommitFilesLoader`, `CommitPatchLoader`）を `tui.Run(ctx, report, opts)` へ注入する。
 
 ### 3.2 `pkg/model` パッケージ（ドメインエンティティ）
 - **責務**: 外部依存ゼロで、パッケージ間を横断するイミュータブルなデータモデル、設定構造体、およびドメインエラーを定義する。
 - **主要型**:
-  - `Config`: 検証済みの実行設定（`Workers`, `ShowPercent`, `ShowGraph`, `Tree`, `Interactive`, `NoColor` を含む）。
+  - `Config`: 検証済みの実行設定（`ShowPercent`, `ShowGraph`, `Tree`, `Interactive`, `NoColor` を含む）。
   - `CommitOptions`: 解析済みコミット比較種別（`CommitSpecType`）および参照文字列。
   - `FileDiff`: ファイル単位の変更情報（`Path`, `Added`, `Deleted`, `IsBinary`, `FileChangeStatus` による `Status`: `A`/`M`/`D`）。
   - `Entry`: ディレクトリバケットの集計値（`Path`, `IsRoot`, `Files`, `Added`, `Deleted`, `Net`, `Percent`）。
@@ -205,33 +210,37 @@ flowchart TD
     - `LoadPatternsFromFile(filePath)`: 外部ファイルから `.gitignore` 互換パターンを 1 行ずつ読み込み、空行と先頭列 `#` コメントをスキップし、エスケープ（`\#`, `\!`, `\ `）を保持したまま非エスケープの末尾スペースを除去する。
 
 ### 3.4 `pkg/gitutil` パッケージ（Git エンジン）
-- **責務**: 外部プロセスを起動せず、`go-git/v5` のみで Git リポジトリへアクセスする。
+- **責務**: すべての Git リポジトリ操作を、厳格な設定／環境変数隔離と `context.Context` キャンセル対応を備えた安定した機械可読フォーマットの外部 `git` CLI（`gitcli.go`、`>= 1.9.0` 必須、Detailed Log および `churn` の単一パスマージコミット統計には `>= 2.31.0` 推奨）経由のみで実行する。
 - **主要モジュール**:
+  - `pkg/gitutil/gitcli.go`:
+    - シェルを介さず `exec.CommandContext` を用いる共通サブプロセス実行ヘルパー（`runGitCommand`, `runGitCommandWithStream`, `runGitCommandWithGitDir`, `runGitCommandWithGitDirStream`, `combineContexts`）。設定・環境変数を明示的に固定（`buildGitEnv`: `GIT_OPTIONAL_LOCKS=0`, `LC_MESSAGES=C`（`LC_ALL` 除去・`LC_CTYPE` 保持）, `GIT_TERMINAL_PROMPT=0`、継承された `GIT_DIR`・`GIT_WORK_TREE`・`GIT_COMMON_DIR`・`GIT_INDEX_FILE`・`GIT_OBJECT_DIRECTORY`・`GIT_ALTERNATE_OBJECT_DIRECTORIES` を除去；`--no-pager`, `-C` または `core.worktree`/サブモジュール対策として `-C <gitDir> --git-dir=. --work-tree=.` を固定する `buildGitDirArgs`, `-c core.quotepath=false`, `-c i18n.logOutputEncoding=UTF-8`, `-c log.showSignature=false`）し、Diff 系共通設定 `withGitDiffConfigArgs`（`-c diff.algorithm=myers`, `-c diff.noprefix=false`, `-c diff.mnemonicPrefix=false`, `-c diff.relative=false`, `-c diff.renames=false`, `-c diff.interHunkContext=0`）を提供する。
+    - 全 5 プロバイダが埋め込む共通ライフサイクル基盤 `providerBase`（`newProviderBase`、非ブロックかつ冪等な `Close()`、`requestContext(ctx)`）。
+    - 共通の pathspec・解析・検証ヘルパー: `gitTargetPathspec`（Git `>= 1.9.0` 向けの安全なリテラルディレクトリ pathspec プッシュダウン判定。空・先頭 `/`・`..`・`:*?[]\` を含む場合は全走査へフォールバック）、`isValidObjectHash` / `normalizeObjectHash` / `isZeroObjectHash`（SHA-1 および SHA-256 対応）、`isBinaryBytes` / `isBinaryReader` / `isFileBinary`（先頭 8,000 バイト NUL 判定）、`parseGitRawNumstatZStream`（厳格な NUL 区切り `--raw --numstat -z` ストリームパーサ）、`extractGitSubcommand`、`hasDotDotSegment`。
   - `pkg/gitutil/filediff.go`:
-    - `FileDiffProvider`: スレッドセーフ（`sync.Mutex`）なオンデマンド単一ファイル unified diff 生成器。`go-git`（`utils/diff.Do` + `plumbing/format/diff.UnifiedEncoder`）を用いてコミット間比較・ワーキングツリー比較の両方をサポートする。`Load` および `LoadWithOptions(path, ignoreWhitespace)`（行単位の ASCII 空白正規化を行い、元の行テキストと正確なハンク行番号を復元）を提供する。
-    - バイナリ判定、片側 2 MiB のファイルサイズ上限、2,000 行の出力打ち切り、およびワーキングツリー読込時の安全なリポジトリルート相対パス検証を強制する。
+    - `FileDiffProvider`: `providerBase` を埋め込み `*RepositoryContext` を受け取るロックフリーな外部 `git` CLI 単一ファイル unified diff 生成器（コンストラクタ時の `git` 起動ゼロ・インメモリ検証のみ、非 WT 操作は `--git-dir` 固定）。コミット間比較（`git cat-file --batch-check`/`blob`, `git diff` / `git diff-tree -p --root`）およびワーキングツリー比較（`resolveSafeRepoPath`, 未追跡通常テキストファイル向け TOCTOU 上限付き合成パッチ生成）の両方をサポートし、`Load`、`LoadWithOptions(path, ignoreWhitespace)`（`git diff -w`）、`LoadContext`、非ブロックかつ冪等な `Close()` を提供する。
+    - バイナリ判定、片側 2 MiB のファイルサイズ上限、2,000 行の出力打ち切り（`if !hasHunk && !truncated`）、内部 `..` パスの拒否、およびワーキングツリー読込時の安全なリポジトリルート相対パス検証を強制する。
   - `pkg/gitutil/blame.go`:
-    - `FileBlameProvider`: Pure Go（`git.Blame`）による単一ファイル Blame、全行ソース対応付け、コミットメッセージ読込を担う。`FileDiffProvider` との `go-git` `ObjectStorage` データ競合を防ぐため、専用の `sync.Mutex` を持つ独立した `*git.Repository` ハンドルを開く（`Load`, `LoadCommit`, `Close`）。
-    - 空ファイルの早期返却、1 MiB のファイルサイズ上限、バイナリ判定、ストリーミング 5,000 行上限、および共通の安全なディスクパス検証（`resolveSafeRepoPath`）を実施する。
+    - `FileBlameProvider`: `providerBase` を埋め込み `*RepositoryContext` を受け取るロックフリーな外部 `git` CLI（`git blame --porcelain`, `git cat-file --batch-check`, `git cat-file blob`, `git show -s -z --format=...`）単一ファイル Blame・全行ソース対応付け・コミットメッセージ読込器（コンストラクタ時の `git` 起動ゼロ、`Load` / `LoadContext`, `LoadCommit` / `LoadCommitContext`, 非ブロックかつ冪等な `Close`）。ワーキングツリー編集と `HEAD` Blame の対応付けは `git diff -U0 --inter-hunk-context=0` のハンク解析（`alignWorkingTreeBlameFromHunks`）で行う。
+    - 空ファイルの早期返却、4 MiB のファイルサイズ上限、ストリーミングによるバイナリ判定・20,000 行上限（`git cat-file blob` を早期中断）、未知ヘッダを無視する前方互換な porcelain パーサ、同一コミット blob 再利用の高速パス、内部 `..` パス拒否、および共通の安全なディスクパス検証（`resolveSafeRepoPath`）を実施する。
   - `pkg/gitutil/commit_diff.go`:
-    - `CommitDiffProvider`: 遅延オープン・`sync.Mutex` 保護・`Close()` 対応の Pure Go 単一コミットドリルダウンローダ。リポジトリ全体の変更ファイル一覧（`LoadCommitFiles`: 第 1 親との差分、ルートコミットは空ツリーとの差分、上限 500 件、`pkg/aggregator` 経由で全展開済みの `model.TreeReport` を構築）および単一ファイル unified diff（`LoadCommitFilePatch` / `LoadCommitFilePatchWithOptions`: `filediff.go` の `diffTreesForFile` を再利用）を計算する。
+    - `CommitDiffProvider`: `providerBase` を埋め込み `*RepositoryContext` を受け取るロックフリーな外部 `git` CLI 単一コミットドリルダウンローダ（コンストラクタ時の `git` 起動ゼロ、`Close()` および `Context` キャンセル対応）。単発の `git log -n 1 -m --first-parent --root --raw --numstat -z` と NUL 終端メタデータフレーミング（`%x00`、上限 500 件、`pkg/aggregator` 経由で全展開済みの `model.TreeReport` を構築）でリポジトリ全体の変更ファイル一覧を取得し、単一ファイル unified diff（`LoadCommitFilePatch` / `LoadCommitFilePatchWithOptions` / `LoadCommitFilePatchWithOptionsContext`）は `trimmed+"^{commit}"` で非コミットハッシュを拒否した上で `filediff.go` の `loadCommitFilePatchCLI` を再利用する。
   - `pkg/gitutil/log.go`:
-    - `FileLogProvider`: ルート・ディレクトリ・ファイル向けの Pure Go コミット履歴ローダ。専用 `sync.Mutex` 付き独立 `*git.Repository` ハンドルを開く（`Load`, `RangeLabel`, `Close`）。ワーキングツリーモードでは `HEAD` から走査（`repo.Log` + `LogOrderCommitterTime` + `PathFilter`）し、コミット差分モードでは厳密な DAG 範囲フィルタ（`reachable(ToCommit) \ reachable(FromCommit)`、ベース除外集合を遅延キャッシュし `object.DiffTree` でパス判定）を適用する。デフォルト上限は 100 件（`DefaultMaxLogEntries`）。必要に応じてコミット全体の統計（`Commit.Stats()`）を算出し、マージコミットを含め、パストラバーサル入力を拒否する。
+    - `FileLogProvider`: `providerBase` を埋め込み `*RepositoryContext` を受け取る外部 `git` CLI（`git log --no-color --no-decorate --no-use-mailmap -z -n <limit> --format=...`、Git >= 1.9.0 必須）ルート・ディレクトリ・ファイル向けコミット履歴ローダ（コンストラクタ時の `git` 起動ゼロ、`Load` / `LoadContext`, `RangeLabel`, 非ブロックかつ冪等な `Close`）。常駐リポジトリハンドルおよびロード経路のミューテックスを持たない。ワーキングツリーモードでは `HEAD`、コミット差分モードでは `FromCommit..ToCommit` を Git 本体の History Simplification で走査し、`--` 以降は `:(literal)` pathspec を用いる。詳細モードでは `--numstat`（`--diff-merges=first-parent --no-ext-diff --no-textconv --root --full-diff`、Git < 2.31 フォールバック時はマージコミットを `StatsLoaded=false` に保持）の `-z` リネーム／バイナリエントリを解析する。デフォルト上限は 100 件（`DefaultMaxLogEntries`）、パストラバーサル入力を拒否する。
   - `pkg/gitutil/risk.go`:
-    - `RiskProvider`: Pure Go の非同期 Churn / Author リスク分析器。最初の非空 `Load` 呼出時に専用 `sync.Mutex` 付きの独立 `*git.Repository` ハンドルを遅延オープンする（`Load`, `Close`、`Close` 後の呼出もガード）。パッチ生成を行わず `object.DiffTree` のみを 1 コミットあたり 1 パス走査し、対象はコミット差分モードなら `FromCommit..ToCommit` の非マージコミット、ワーキングツリーモードなら直近 90 日かつ最大 200 件の非マージコミットに限定する。検査対象は `tui.Run` 前に抽出した不変スナップショット（`collectTreeFileChanges`）に絞り、`pkg/model/risk.go` の `model.ClassifyCommitSubject`、`model.ComputeFileRiskScore`、および共通正規化関数 `model.NormalizeRiskFilePath` / `NormalizeRiskDirPath` を使用する。メールのみより実表示名を優先し、`walkAncestorDirs` で親ディレクトリの正確なユニークコミット数／Author 数および最大リスク・該当ファイル数をロールアップする。
+    - `RiskProvider`: `providerBase` を埋め込み `*RepositoryContext` を受け取る外部 `git` CLI（`withGitDiffConfigArgs` + `log --no-color --no-decorate --no-use-mailmap --no-merges --no-ext-diff --no-textconv --ignore-submodules=none --root -z --name-only --format=...`、Git >= 1.9.0 必須）ストリーミング Churn / Author リスク分析器（コンストラクタ時の `git` 起動ゼロ、`Load` / `LoadContext`, 非ブロックかつ冪等な `Close`）。`runGitCommandWithGitDirStream` と `consumeGitRiskStream` で 1 コミットずつ逐次処理して対象外パスを即破棄し、対象は `tui.Run` 前に抽出した不変スナップショット（`collectTreeFileChanges`）、範囲はコミット差分モードなら `FromCommit..ToCommit`、ワーキングツリーモードなら直近 90 日かつ最大 200 件の非マージコミット（秒単位切り上げの `--since` と `-n cap+1`）とする。`pkg/model/risk.go` の `model.ClassifyCommitSubject`、`model.ComputeFileRiskScore`、および共通正規化関数 `model.NormalizeRiskFilePath` / `NormalizeRiskDirPath` を使用し、メールのみより実表示名を優先、`walkAncestorDirs` で親ディレクトリの正確なユニークコミット数／Author 数および最大リスク・該当ファイル数をロールアップする。
   - `repo.go`:
-    - `OpenRepository(startPath)`: `DetectDotGit: true` と `EnableDotGitCommonDir: true` を指定して CWD から上位へ `.git` を探索する（`commondir` 参照をたどることで `git worktree` 環境へ完全対応）。
-    - `repo.Head()` を検証し、`.git` が見つからない場合やコミットが 0 件の空リポジトリは終了コード `1` で終了する。
+    - `OpenRepository(ctx, startPath)`: `git rev-parse --git-dir --is-bare-repository --is-inside-work-tree` でリポジトリ構成を検出し、ワーキングツリー内の場合のみ条件付きで `--show-toplevel` を呼び出し、`RepositoryContext{RepoRoot, GitDir, IsBare, HasWorkTree, HeadHash}` を返す。通常リポジトリ、リンク済み worktree（`git worktree add`、`--relative-paths`）、bare hub、`.git/`、および `.git/worktrees/<name>/` に対応（ワーキングツリー外では `RepoRoot = GitDir`・`HasWorkTree = false` とする）。
+    - `HEAD` が有効なコミットへ解決できることを検証し、正規化済み SHA を `HeadHash` に保持して後続 `ResolveCommits` の重複 `rev-parse` を排除する。`git` 不在、リポジトリ未検出、またはコミット 0 件の空リポジトリの場合は終了コード `1` で終了し、キャンセル時は生の `context.Canceled`/`context.DeadlineExceeded` を返す。
   - `resolver.go`:
-    - `repo.ResolveRevision()` によりリビジョン（短縮・完全 SHA ハッシュ、タグ、ブランチ、`HEAD~n`）を解決する。
-    - 3 点範囲（`...`）では `c1.MergeBase(c2)` でマージベースを算出する。共通祖先が存在しない場合は終了コード `1` で失敗する。
-    - TUI ヘッダ向けにブランチ・タグ情報および短縮 SHA を含む比較範囲ラベルを生成する `FormatComparisonRange(repo, opts, resolved)` を提供する。
+    - `ResolveCommits(ctx, repoCtx, opts)`: `resolveCommitHash`（`buildGitDirArgs` + `rev-parse --verify --quiet <ref>^{commit}`）によりリビジョン（短縮・完全 SHA-1/SHA-256 ハッシュ、タグ、ブランチ、`HEAD~n`）を解決し、`git symbolic-ref --quiet HEAD`（`refs/heads/` 除去）で現在ブランチを取得する。有効な `repoCtx.HeadHash` を再利用し、3 点範囲では `ResolvedCommits.Commit1Hash` を保持して `FormatComparisonRange` の重複 `rev-parse` を排除する。空文字列および先頭 `-` の ref を拒否する（ゼロハッシュは `git rev-parse` および呼び出し元の明示的な `isZeroObjectHash` チェックで拒否）。
+    - 3 点範囲（`...`）では `resolveMergeBase` でマージベースを算出する（`c1 == c2` は即時返却、通常は `buildGitDirArgs` + `merge-base <c1> <c2>`、Git >= 1.9.0。`stderr` 空の終了コード `1` は共通祖先なしとして確定し、`git` 不在や出力異常時は終了コード `1` のランタイムエラーを返す）。共通祖先が存在しない場合は終了コード `1` で失敗する。
+    - TUI ヘッダ向けに短縮 SHA およびブランチ・タグ情報（ストリーミング `git show-ref --tags -d` を使用し、`git` 不在や取得失敗時はタグ注釈を省略して縮退）を含む比較範囲ラベルを生成する `FormatComparisonRange(ctx, repoCtx, opts, resolved)` を提供する。
   - `diff.go`:
-    - `DiffCommitsStream(fromCommit, toCommit, opts DiffOptions, consumer DiffConsumer)`: `change.Patch()` を呼ぶ前に `opts.PathFilter` で事前フィルタを行い、メモリスパイクを排除する。`golang.org/x/sync/errgroup` で `opts.Workers`（`<= 0` は `runtime.GOMAXPROCS(0)`）を上限とした並列ワーカー抽出を行い、バッファ付きチャネル経由で単一コンシューマ goroutine へ渡してパッチを逐次 GC する。
-    - `DiffWorkingTreeStream(repo, headCommit, repoRoot, opts DiffOptions, consumer DiffConsumer)`: 同じ `DiffOptions`（`PathFilter`, `Workers`）と `errgroup` ワーカープールを用いて `wt.Status()` を走査する。新規・削除ファイルにはチャンクバッファストリーミング（`countLinesFromReader`）、バイナリにはストリーム比較を用い、巨大ファイルの一括メモリ確保を防ぐ。
-    - レガシーなバッファ呼び出し向け後方互換ラッパーとして `DiffCommits` および `DiffWorkingTree` を維持する。
+    - `DiffCommitsStream(ctx, repoCtx, fromHash, toHash, opts DiffOptions, consumer DiffConsumer)`: `buildGitDirArgs`、`withGitDiffConfigArgs`、`--ignore-submodules=none`、および `gitTargetPathspec(opts.PathFilter)` による任意の `-- <targetPrefix>` を付けて `git diff-tree --no-commit-id -r --raw --numstat -z` をストリーミング実行し、`parseGitRawNumstatZStream` でレコードを解析、`consumer` 前後の `ctx.Err()` 検証および `opts.PathFilter.ShouldProcess(d.Path)` による厳密な除外判定を行う。コンシューマエラーやキャンセル時は `runGitCommandWithStreamExec` が子プロセスを即座に終了し、キャンセル時は生の `context.Canceled`/`context.DeadlineExceeded` を返す。
+    - `DiffWorkingTreeStream(ctx, repoCtx, headHash, opts DiffOptions, consumer DiffConsumer)`: `repoCtx.HasWorkTree` を検証の上、同じ設定隔離フラグ、`gitTargetPathspec`、`parseGitRawNumstatZStream`、`ctx.Err()` 検証、`PathFilter.ShouldProcess`、および即時キャンセル制御で `git -C <RepoRoot> diff --raw --numstat -z <headHash> -- [<targetPrefix>]` をストリーミング実行する（未追跡ファイルは自動除外）。
+    - レガシーなバッファ呼び出し向けラッパーとして `DiffCommits` および `DiffWorkingTree` を維持する。
   - `walker.go`:
-    - `WalkCommitHistoryStream(repo, opts, filter, consumer)`: Churn 分析向けに `--since`, `--until`, `--max-count`, `--no-merges`, `--first-parent` を適用しながらコミットグラフ履歴を走査する。
+    - `WalkCommitHistoryStream(ctx, repoCtx, opts, pathFilter, consumer)`: `buildGitDirArgs` + `git log`（`--root -z --format=%x1e%H%x1f`、`opts.Fast` 時は `--name-only`／通常時は `--numstat`、条件付きの `--no-merges`・`--first-parent`・`--since`・`--until`・`-n <MaxCount>`、`withGitDiffConfigArgs`、`--ignore-submodules=none`）をストリーミング実行し、`func(commitHash string, diffs []model.FileDiff) error` へ渡す。`opts.MaxCount == 0` かつ `gitTargetPathspec(pathFilter)` が成功する場合は、`--full-history`（`NoMerges` 時も含め `-s ours` マージ配下のサイドブランチコミットやマージコミットの欠落を防止）と `-- <targetPrefix>` を付与し、`opts.MaxCount > 0` 時は「リポジトリ最新 N コミット」契約を維持するため pathspec を付与しない。Git >= 2.31 では `--diff-merges=first-parent` を用い、Git `< 2.31` 環境では `-m` を省略して `%P` を取得し、マージコミットを明示的に `git diff-tree <p1> <hash>` で第 1 親比較するフォールバック（`gitTargetPathspec` 対応、`-s ours` マージの第 2 親誤帰属を防止）へ自動切替する。`onCommit` 前後の `ctx.Err()` 検証・`pathFilter.ShouldProcess` 最終判定・親ハッシュおよび `--numstat` 整数値の厳格検証を実施する。
 
 ### 3.5 `pkg/aggregator` パッケージ（ストリーミング集計・フィルタリング）
 - **責務**: ストリーミングで受け取るファイル差分を、グループ化・正規化・決定的にソートされたバケットエントリへ変換する。
@@ -244,7 +253,7 @@ flowchart TD
   - **コード Churn アキュムレータ（`ChurnAggregator`）**:
     - コミット単位の変更を集計し、ディレクトリごとのコミット数、ユニークファイル数、累積変更行数を追跡する。
   - **対象パス正規化・境界判定（`NormalizeTarget`）**:
-    - CWD 相対の対象パスをクリーンなリポジトリルート相対パスへ変換する。
+    - CWD 相対の対象パスをクリーンなリポジトリルート相対パスへ変換する。シンボリックリンク経由の `cwd`/worktree パスと `git rev-parse --show-toplevel` の実パスとの差異を吸収するため、symlink フォールバック（`evalPathWithMissingTail`）を備える。
     - 集計前に対象境界外のファイルを除外する。
   - **深さスライス・ルート直下ファイル処理（`getBucketKey`）**:
     - 対象からの相対パスを `/` で分割する。
@@ -274,17 +283,18 @@ flowchart TD
 - **主要機能**:
   - **端末保護**: `cmd/tui.go` にて `os.Stdin` に対する `isatty.IsTerminal()` / `isatty.IsCygwinTerminal()` 判定を実施し、非対話パイプラインでは終了コード `2` で安全に終了する。
   - **ナビゲーション・探索**: キーボード操作（`↑`/`↓`/`j`/`k` で選択移動、`Enter`/`Space`/`→` でディレクトリ開閉トグル、`←`/`h` で折りたたみ・親ノード移動）に対応。
-  - **比較範囲ヘッダ（`Options.RangeLabel`）**: `cmd/tui.go` が Pure Go（`go-git`）の `gitutil.FormatComparisonRange(repo, opts, resolved)` を上部 TUI ヘッダへ注入し、ワーキングツリーのブランチ／タグ情報、コミット範囲（`..` / `...`）、短縮 SHA を、決定的なタグ検索・ANSI サニタイズ・スタイル安全幅切り詰め（`headerRangeStyle` / `--no-color`）付きで表示する。
-  - **オンデマンド色付き Diff プレビュー & Hunk ジャンプ**: `Options.DiffLoader`（`cmd/tui.go` から `gitutil.FileDiffProvider` を注入）経由でプレーン unified diff を非同期取得・キャッシュし、単調増加シーケンス番号で古い応答を破棄、表示幅で折り返してから `lipgloss` スタイルを適用し、`--no-color` を尊重する。`]` / `[` でハンク（`@@`）間をラップアラウンド移動しビューポート上端へ揃える。`DiffLoader` が `nil` の場合は行数サマリー表示へフォールバックする。
-  - **全行 Blame 表示・行番号同期・コミット詳細パネル**: `Options.BlameLoader`（`gitutil.FileBlameProvider`）により、Pure Go 全行 Blame 表示（`b`: `YYYY-MM-DD` 付き `Blame+Date`、`B`: 日付なしのコンパクト `Blame`）を切り替え可能。ワーキングツリーモードでは実ファイルを `HEAD` Blame へ対応付け（未コミット行は緑色の `(local)` 表示）、コミット差分モードでは対象コミットを表示する（削除ファイルは `[deleted]` フォールバック）。現在行と同一コミット ID（または `(local)` グループ）の行を `colorSameCommit`（`--no-color` では `*`）で強調表示し、右ペイン Blame フォーカス時の `h` キーで ON/OFF 切替可能（初期値 ON、セッション保持、フッター `[h] Highlight` / `[h] Highlight:off`、カーソルおよび `K`/`J` ブロックジャンプは維持）。Diff ⇄ Blame/Blame+Date 切替時は対応するソース行番号へカーソルを同期する（非同期読込中は `pendingLineSync` で遅延し、ビューポート中央付近に配置、有効な右ペイン検索が優先）。Diff・Blame 共通の論理行カーソル（選択背景 `colorSelected` + 太字、`--no-color` では `>`、初期値 0）および `Space` で開閉する下部コミット詳細パネル（最大 14 行、`Options.CommitLoader`、カーソル移動に自動追従）を備える。
-  - **コミットログ表示（`l` / `L`）**: `Options.LogLoader`（`gitutil.FileLogProvider`）により、Pure Go コミット履歴表示（`l`: `Space` コミット詳細パネル対応の 1 行ログ、`L`: 全メッセージとコミット全体統計を含む詳細ログ）を切り替え可能。ルート・ディレクトリ・ファイルの全ノードに対応し、ツリー選択変更時もモードを維持し、`(path, isDir, includeStats)` でキャッシュ（詳細キャッシュを 1 行表示へ再利用）しつつ古い非同期応答を破棄する。
-  - **動的ペインフォーカス・スクロール**: `Tab` でツリーペインと `bubbles/viewport` 駆動の右ペイン（`j`/`k`, `u`/`d`, `PgUp`/`PgDn`, `g`/`G`, `Esc`）のフォーカスを切り替える。端末幅 `80–159` 桁では `60:40`（ツリーフォーカス）⇄ `30:70`（右ペインフォーカス）を動的に切り替え、`>=160` 桁では左ペイン幅を `min(width * 32 / 100, 68)`、残りを右ペインとして固定し、フォーカス切替時の幅変動・リフローを防ぐ。
+  - **比較範囲ヘッダ（`Options.RangeLabel`）**: `cmd/tui.go` が `gitutil.FormatComparisonRange(ctx, repoCtx, opts, resolved)` を上部 TUI ヘッダへ注入し、ワーキングツリーのブランチ／タグ情報、コミット範囲（`..` / `...`）、短縮 SHA を、決定的なタグ検索・ANSI サニタイズ・スタイル安全幅切り詰め（`headerRangeStyle` / `--no-color`）付きで表示する。
+  - **オンデマンド色付き Diff プレビュー & Hunk ジャンプ**: 一本化された `Options.DiffLoader(ctx, path, ignoreWhitespace)`（`cmd/tui.go` から `gitutil.FileDiffProvider.LoadContext` を注入）経由で通常／空白無視 unified diff を非同期取得・キャッシュし、`diffCancel` によるキャンセル（`context.Canceled`/`context.DeadlineExceeded` はキャッシュ非汚染、完了済み stale 応答のキャッシュは維持）、単調増加シーケンス番号による競合防止、表示幅での折り返し後の `lipgloss` スタイル適用、`--no-color` 尊重を行う。`]` / `[` でハンク（`@@`）間をラップアラウンド移動しビューポート上端へ揃える。`DiffLoader` が `nil` の場合は行数サマリー表示へフォールバックし、`w` トグルも無効化する。
+  - **全行 Blame 表示・行番号同期・コミット詳細パネル**: `Options.BlameLoader(ctx, path)`（`gitutil.FileBlameProvider.LoadContext`、`git blame --porcelain` + `context.Context` キャンセル）により、全行 Blame 表示（`b`: `YYYY-MM-DD` 付き `Blame+Date`、`B`: 日付なしのコンパクト `Blame`）を切り替え可能。ワーキングツリーモードでは実ファイルを `HEAD` Blame へ対応付け（未コミット行は緑色の `(local)` 表示）、コミット差分モードでは対象コミットを表示する（削除ファイルは `[deleted]` フォールバック）。現在行と同一コミット ID（または `(local)` グループ）の行を `colorSameCommit`（`--no-color` では `*`）で強調表示し、右ペイン Blame フォーカス時の `h` キーで ON/OFF 切替可能（初期値 ON、セッション保持、フッター `[h] Highlight` / `[h] Highlight:off`、カーソルおよび `K`/`J` ブロックジャンプは維持）。Diff ⇄ Blame/Blame+Date 切替時は対応するソース行番号へカーソルを同期する（非同期読込中は `pendingLineSync` で遅延し、ビューポート中央付近に配置、有効な右ペイン検索が優先）。Diff・Blame 共通の論理行カーソル（選択背景 `colorSelected` + 太字、`--no-color` では `>`、初期値 0）および `Space` で開閉する下部コミット詳細パネル（最大 14 行、`Options.CommitLoader(ctx, hash)`、カーソル移動に自動追従）を備える。
+  - **コミットログ表示（`l` / `L`）**: `Options.LogLoader(ctx, path, isDir, includeStats)`（`gitutil.FileLogProvider.LoadContext`、`git log -z --format=...` + `context.Context` キャンセル）により、コミット履歴表示（`l`: `Space` コミット詳細パネル対応の 1 行ログ、`L`: 全メッセージとコミット全体 `--numstat` 統計を含む詳細ログ）を切り替え可能。ルート・ディレクトリ・ファイルの全ノードに対応し、ツリー選択変更時もモードを維持し、ログ表示中は Diff ロードをスキップし、`(path, isDir, includeStats)` でキャッシュ（詳細キャッシュを 1 行表示へ再利用）する。古い応答やキャンセル済み応答はキャッシュを汚染せず破棄し、選択変更・モード切替・ドリルダウン遷移・`q`/`Ctrl+C`・終了時（`defer model.cancelAllLoads()`）に実行中コマンドを即座にキャンセルする。ログ解除時は未キャッシュのメイン Diff ロードを自動再開する。
+  - **動的ペインフォーカス・仮想スクロール**: `Tab` でツリーペインと軽量仮想ビューポート `detailViewport`（`pkg/tui/detail_viewport.go`）駆動の右ペイン（`j`/`k`, `u`/`d`, `PgUp`/`PgDn`, `g`/`G`, `Esc`）のフォーカスを切り替える。右ペイン各レンダラはレイアウト／検索インデックス構築と行描画を分離し、`View()` 時に可視範囲のみを折り返し・スタイル適用するため、20,000 行規模の Blame でもカーソル移動・フォーカス切替・`h` ハイライト切替を $O(\log N + \text{Height})$ に保つ。`rebuildVisibleNodes()` はフィルタ未適用時の高速パスと単一ボトムアップ DFS メモ化（`evaluateTreeFilters` / `evaluateQueryFilter`）を用いる。端末幅 `80–159` 桁では `60:40`（ツリーフォーカス）⇄ `30:70`（右ペインフォーカス）を動的に切り替え、`>=160` 桁では左ペイン幅を `min(width * 32 / 100, 68)`、残りを右ペインとして固定し、フォーカス切替時の幅変動・リフローを防ぐ。
   - **右ペインインクリメンタル検索**: 右ペインフォーカス時の `/` で、`Diff`、`Blame`/`Blame+Date`、`Log Oneline`、`Log Detail` を横断して大文字・小文字を区別しない部分文字列検索を開始する（検索不可の `Details / Files` ではツリーフィルタへフォールバック）。折り返し対応のルーン範囲ハイライト（`searchMatchActiveStyle` / `searchMatchStyle`、`--no-color` では装飾なし）、`n`/`N` ラップアラウンド移動、2 段階 `Esc`（検索解除 → フォーカス復帰）、同一ノード内モード切替時のクエリ保持をサポートする。
   - **対話型ソート**: `s` キーで差分再計算なしにツリーノードをメトリクス順に動的再ソートする。
-  - **Churn / Author リスク指標（`Options.RiskLoader`）**: ツリーペインの `c` で切り替えるオプトイン 3 段階モード（`riskModeOff` → `riskModeBadge` → `riskModeFull`）。初期値 `Off` のため起動時履歴走査コストはゼロで、既存レイアウトと 6 項目 `s` ソートサイクルを維持する。初回有効化時に `RiskLoader` を非同期実行して `riskLoadedMsg` をキャッシュする（実行中に `Off` へ戻した場合も静かにキャッシュし、有効時かつ `SortField` が `risk` / `commits` の場合は選択パスを維持して自動再ソート）。有効時はツリーへ `[!]`（HIGH）／`[~]`（MED）バッジ（`Badge+Churn` 時は `Nc/Na` 件数も追加）を表示し、`contentHeight > 5` のとき右ペイン 5 行目ヘッダ（`detailHeaderLineCountForHeight` / `showRiskHeaderLineForHeight`）を確保し、ディレクトリ画面にリスク／Churn サマリーと `Top Risk Files` を表示し、`s` サイクルに `risk` / `commits` を追加する（`Off` 復帰時に `added` へリセット）。`?` ヘルプモーダルは固定サイズ連結タブ（`1 Keybindings` ⇄ `2 Risk Scoring`、`Tab`/`Shift+Tab`/`←`/`→`/`h`/`l`/`1`/`2` で切替）として [tui-risk-guide.md](tui-risk-guide.md) と連携した採点基準を要約表示する。安全なプレーンテール切り詰めにより ANSI エスケープ分断を防ぎ、`--no-color` 時はすべての ANSI 装飾を省く。
-  - **単一コミットドリルダウン（`Options.CommitFilesLoader` / `Options.CommitPatchLoader`）**: `focusDetail` でコミット行（`l`/`L` ログ、Blame、または Blame 読込済み Diff）上で `Enter` を押すと、遅延オープン・`sync.Mutex` 保護の `gitutil.CommitDiffProvider`（`pkg/gitutil/commit_diff.go`、`filediff.go` の `diffTreesForFile` を再利用）をバックエンドとする独立した `commitDrillState`（`pkg/tui/commit_drill.go`）へ遷移する。左ペインに全展開・リポジトリ全体の `[A]`/`[M]`/`[D]`/`[B]` バッジ付き `Commit Files` ツリー（`FileDiff.Status` / `TreeNode.Status` 伝播）、右ペインにコミットメタデータ／メッセージまたは単一コミット unified diff（ハンクジャンプ・インクリメンタル検索対応）を表示し、セッションキャッシュとシーケンスカウンタを用いる。`Backspace` または左ペイン `Esc` で `m.drill` を破棄し、メイン画面状態を欠損なく復元する。
+  - **Churn / Author リスク指標（`Options.RiskLoader(ctx)`）**: ツリーペインの `c` で切り替えるオプトイン 3 段階モード（`riskModeOff` → `riskModeBadge` → `riskModeFull`）。初期値 `Off` のため起動時履歴走査コストはゼロで、既存レイアウトと 6 項目 `s` ソートサイクルを維持する。初回有効化時に `RiskLoader` を非同期実行して `riskLoadedMsg` をキャッシュする（`q`/`Ctrl+C`/終了時にキャンセルし `riskLoaded`/`riskErr` を汚染せず、`cancelViewLoads()` は `invalidateRiskLoad()` を含めないためドリルダウン遷移や `c` の `Off` 切替時は実行継続して静かにキャッシュ）。有効時はツリーへ `[!]`（HIGH）／`[~]`（MED）バッジ（`Badge+Churn` 時は `Nc/Na` 件数も追加）を表示し、`contentHeight > 5` のとき右ペイン 5 行目ヘッダ（`detailHeaderLineCountForHeight` / `showRiskHeaderLineForHeight`）を確保し、ディレクトリ画面にリスク／Churn サマリーと `Top Risk Files` を表示し、`s` サイクルに `risk` / `commits` を追加する（`Off` 復帰時に `added` へリセット）。`?` ヘルプモーダルは固定サイズ連結タブ（`1 Keybindings` ⇄ `2 Risk Scoring`、`Tab`/`Shift+Tab`/`←`/`→`/`h`/`l`/`1`/`2` で切替）として [tui-risk-guide.md](tui-risk-guide.md) と連携した採点基準を要約表示する。安全なプレーンテール切り詰めにより ANSI エスケープ分断を防ぎ、`--no-color` 時はすべての ANSI 装飾を省く。
+  - **単一コミットドリルダウン（`Options.CommitFilesLoader(ctx, hash)` / `Options.CommitPatchLoader(ctx, hash, path, ignoreWhitespace)`）**: `focusDetail` でコミット行（`l`/`L` ログ、Blame、または Blame 読込済み Diff）上で `Enter` を押すと、ロックフリーな `gitutil.CommitDiffProvider`（`pkg/gitutil/commit_diff.go`、`filediff.go` の `loadCommitFilePatchCLI` を再利用）をバックエンドとする独立した `commitDrillState`（`pkg/tui/commit_drill.go`）へ遷移する。`filesCancel` / `patchCancel` を独立管理し、脱出・別コミット再進入・ファイル切替・`w` トグル・`q`/`Ctrl+C`/終了時にキャンセルし、キャンセル応答で `commitDrillCache` / `commitPatchCache` を汚染しない。左ペインに全展開・リポジトリ全体の `[A]`/`[M]`/`[D]`/`[B]` バッジ付き `Commit Files` ツリー（`FileDiff.Status` / `TreeNode.Status` 伝播）、右ペインにコミットメタデータ／メッセージまたは単一コミット unified diff（ハンクジャンプ・インクリメンタル検索対応）を表示し、セッションキャッシュとシーケンスカウンタを用いる。`Backspace` または左ペイン `Esc` で `m.drill` を破棄し、未キャッシュのメイン Diff ロードを再開しつつメイン画面状態を欠損なく復元する。
   - **リリースサマリーダッシュボード & Author フィルタ（`S` キー）**: `pkg/tui/summary_modal.go` と `pkg/model/summary.go` に実装され、`?` ヘルプモーダルと `renderModalTabBar` を共有する。`1 Overview` は `TreeReport` から即座にステータス内訳・ドメインバランス（`ClassifyFileDomain`）・上位 5 ディレクトリを集計し、`2 Authors` は `riskMode` を有効化せずに `RiskProvider` の 1 パス `RiskReport.Authors` キャッシュを再利用して `Enter` による Author フィルタを提供する（`/` パスフィルタおよび `t` しきい値フィルタと併用でき、`Esc` はパス → Author → しきい値の順で解除）。
-  - **空白無視トグル（`w`）& しきい値フィルタ（`t`）**: `Options.DiffLoaderWithOptions` / `Options.CommitPatchLoaderWithOptions` が `w` トグルを支え、個別セッションキャッシュ（`diffCacheIgnoreWS` / `commitPatchKey.ignoreWhitespace`）、古い応答の破棄ガード、ドリルダウンへの継承・復元を行う。`thresholdMode`（`Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L`）は `rebuildVisibleNodes()` 内で `nodeMatchesActiveFiltersWithThreshold` によりリーフノードを絞り込み、集計値変更や折りたたみディレクトリ自動展開を行わず、`countThresholdHiddenFiles` で非表示件数を通知する。
+  - **空白無視トグル（`w`）& しきい値フィルタ（`t`）**: 一本化された `Options.DiffLoader` / `Options.CommitPatchLoader` が常に `ignoreWhitespace` をサポートして `w` トグルを支え、個別セッションキャッシュ（`diffCacheIgnoreWS` / `commitPatchKey.ignoreWhitespace`）、キャンセル制御、古い応答の破棄ガード、ドリルダウンへの継承・復元を行う。`thresholdMode`（`Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L`）は `rebuildVisibleNodes()` 内で単一パスの `evaluateTreeFilters`（参照ヘルパー `nodeMatchesActiveFiltersWithThreshold` / `countThresholdHiddenFiles` と等価）によりリーフノードを絞り込み、集計値変更や折りたたみディレクトリ自動展開を行わず、同じ走査パスで非表示件数を算出して通知する。
+  - **外部 Context 連携（`tui.Run(ctx, report, opts)`）**: `ctx context.Context` を受け取って `AppModel.baseCtx = ctx` に設定し、`tea.WithContext(ctx)`（および任意の `Stdin`/`Stdout`）付きで Bubble Tea を起動する。外部 `SIGINT`/`SIGTERM` 時は即座に終了（`main.go` 側で Exit Code `130` へマップ）し、実行中の全ローダー Context をキャンセルする。
   - **2 行フッター（`pkg/tui/footer.go`）**: メイン画面・ドリルダウン・`/` 入力ビューの全体で固定 2 行フッターを描画する（1 行目: `statusBarStyle` のステータスバー、2 行目: `keyHintBarStyle` と `formatKeyHintRow` による優先度付きキーバインドバー。右端に `[?] Help  [q] Quit`／入力時は `[Ctrl+C] Quit` を固定し、狭幅端末では項目単位で省略）。`adjustScroll()` は `paneDimensions()` から表示行数を算出し、描画ツリー高さとスクロール追従を一致させる。
 
 ---
@@ -305,14 +315,14 @@ sequenceDiagram
     participant Fmt as pkg/formatter
 
     User->>Main: git-dirstat [OPTIONS] [ARGS] を実行
-    Main->>Cmd: Execute()
+    Main->>Cmd: ExecuteContext(ctx) (signal.NotifyContext)
     Cmd->>Cmd: ParseAndValidate()
     alt 不正な引数またはフラグ競合
         Cmd-->>Main: ExitCodeError (Code: 2)
         Main->>User: stderr へ出力して os.Exit(2)
     end
 
-    Cmd->>Git: OpenRepository() (.git 検出)
+    Cmd->>Git: OpenRepository(ctx, cwd) (.git 検出・HeadHash 保持)
     alt リポジトリ未検出または空リポジトリ
         Git-->>Main: ExitCodeError (Code: 1)
         Main->>User: stderr へ出力して os.Exit(1)
@@ -324,7 +334,7 @@ sequenceDiagram
         Main->>User: stderr へ出力して os.Exit(2)
     end
 
-    Cmd->>Git: ResolveCommits() (参照解決・マージベース算出)
+    Cmd->>Git: ResolveCommits(ctx, repoCtx, opts) (HeadHash 再利用・参照解決・マージベース算出)
     alt 参照解決失敗または 3 点範囲で共通祖先なし
         Git-->>Main: ExitCodeError (Code: 1)
         Main->>User: stderr へ出力して os.Exit(1)
@@ -336,18 +346,18 @@ sequenceDiagram
     Agg-->>Cmd: pathFilter
 
     alt 0 引数 (ワーキングツリー vs HEAD)
-        Cmd->>Git: DiffWorkingTreeStream(repo, headCommit, repoRoot, DiffOptions{PathFilter, Workers}, agg.Consume)
+        Cmd->>Git: DiffWorkingTreeStream(ctx, repoCtx, headHash, DiffOptions{PathFilter}, agg.Consume)
     else 1〜2 コミット引数 (コミット vs コミット)
-        Cmd->>Git: DiffCommitsStream(fromCommit, toCommit, DiffOptions{PathFilter, Workers}, agg.Consume)
+        Cmd->>Git: DiffCommitsStream(ctx, repoCtx, fromHash, toHash, DiffOptions{PathFilter}, agg.Consume)
     end
 
-    loop 各変更ファイル
-        Git->>Fltr: ShouldProcessChange(from, to)
+    loop 各 --raw --numstat -z レコード (任意の -- <targetPrefix>)
+        Git->>Git: parseGitRawNumstatZStream (パッチ生成ゼロ)
+        Git->>Fltr: ShouldProcess(d.Path)
         alt 対象外または除外対象
-            Git->>Git: パッチ計算をスキップ (差分 CPU/RAM 消費ゼロ)
+            Git->>Git: レコードを即座に破棄
         else 対象ファイル
-            Git->>Git: 単一ファイルパッチ計算 / ストリーム行数カウント
-            Git->>Agg: consumer(model.FileDiff) (パッチを即時 GC)
+            Git->>Agg: consumer(model.FileDiff)
             Agg->>Agg: バケットメトリクス蓄積
         end
     end
@@ -373,7 +383,8 @@ POSIX 規約および仕様書 §7 に従い、エラーは厳格に分類され
 | :---: | :--- | :--- | :--- |
 | `0` | **成功** | 処理の正常完了（差分 0 件を含む）。 | `os.Exit(0)` |
 | `1` | **Git／実行時エラー** | - `.git` リポジトリディレクトリが見つからない<br>- コミットが 0 件の空リポジトリ<br>- 解決不能なコミットハッシュ、破損したタグ／ブランチ<br>- 3 点範囲で共通祖先が存在しない | `model.NewRuntimeError(format, ...)` |
-| `2` | **ユーザー入力エラー** | - `--depth < 1` または `--workers < 0`<br>- 不正な `--sort` または `--format` 指定<br>- 不正な範囲構文（例: `....`）<br>- 範囲記法と追加コミット引数の併用<br>- `-t` と `-- <path>` の同時指定<br>- 読込不能な除外パターンファイル（`--exclude-from` または `<repo-root>/.git-dirstat-ignore`）<br>- 非端末環境での対話型 TUI 起動<br>- `churn` 入力エラー（`--top < 0`、`--max-count < 0`、不正な `--since`／`--until`、位置リビジョン引数 2 個以上）<br>- 未定義フラグ（Cobra / pflag エラー） | `model.NewInputError(format, ...)` |
+| `2` | **ユーザー入力エラー** | - `--depth < 1`<br>- 不正な `--sort` または `--format` 指定<br>- 不正な範囲構文（例: `....`）<br>- 範囲記法と追加コミット引数の併用<br>- `-t` と `-- <path>` の同時指定<br>- 読込不能な除外パターンファイル（`--exclude-from` または `<repo-root>/.git-dirstat-ignore`）<br>- 非端末環境での対話型 TUI 起動<br>- `churn` 入力エラー（`--top < 0`、`--max-count < 0`、不正な `--since`／`--until`、位置リビジョン引数 2 個以上）<br>- 未定義フラグ（Cobra / pflag エラー） | `model.NewInputError(format, ...)` |
+| `130` | **中断／キャンセル** | - `SIGINT` / `SIGTERM` またはコンテキストキャンセル・タイムアウトによる中断（`stderr` 空） | `main.go` `run(ctx, ...)` |
 
 - すべてのエラーメッセージは `os.Stderr` のみに書き出す。
 - `main.go` をエラー報告および終了コード決定の単一窓口とするため、Cobra の `SilenceErrors: true` および `SilenceUsage: true` を設定している。
@@ -384,18 +395,20 @@ POSIX 規約および仕様書 §7 に従い、エラーは厳格に分類され
 
 ### 6.1 テストレベル
 1. **単体テスト**:
-   - `cmd/`: `args_test.go`, `root_test.go`, `churn_test.go`, `tui_test.go` — 位置引数の組み合わせ、範囲省略記法、フラグ検証、バージョン解決、除外ファイル読込、TUI 配線、終了コード `2` 検証を実施。
+   - `main_test.go`: 終了コードマップ（`0`/`1`/`2`/`130`）、`nil` ctx 正規化、無関係な入力エラーの非マスクを検証。
+   - `cmd/`: `args_test.go`, `root_test.go`, `churn_test.go`, `tui_test.go` — 位置引数の組み合わせ、範囲省略記法、フラグ検証、バージョン解決、除外ファイル読込、`context.Context` キャンセル、TUI 配線、終了コード `2` 検証を実施。
    - `pkg/filter/`: `filter_test.go` — `.gitignore` 互換マッチング、否定ルール、エスケープ、パターンファイル読込を検証。
    - `pkg/model/`: `errors_test.go`, `risk_test.go`, `summary_test.go` — 終了コードエラー契約、コミット件名分類、リスクスコア算出、ドメイン分類、リリースサマリー生成をテスト。
-   - `pkg/gitutil/`: `gitutil_test.go`, `diff_workingtree_test.go`, `binary_test.go`, `binary_compare_test.go`, `streaming_test.go`, `resolver_additional_test.go`, `resolver_range_test.go`, `filediff_test.go`, `blame_test.go`, `log_test.go`, `risk_test.go`, `commit_diff_test.go`, `walker_test.go` — リポジトリオープン、空リポジトリ、リビジョン／範囲解決、比較範囲ラベル生成、バイナリ／ストリーミング／並列差分、空白無視差分、Blame 対応付け、パス別ログ、リスク分析、単一コミットドリルダウン、履歴走査を検証。
+   - `pkg/gitutil/`: `testhelper_test.go`, `gitcli_test.go`, `repo_test.go`, `resolver_test.go`, `resolver_range_test.go`, `diff_test.go`, `diff_workingtree_test.go`, `filediff_test.go`, `commit_diff_test.go`, `blame_test.go`, `log_test.go`, `risk_test.go`, `walker_test.go`, `worktree_integration_test.go`, `providers_common_test.go` — `TestMain` テンプレートリポジトリ複製・`fastImportTestRepo`・環境非依存テストの `t.Parallel()` を用い、リポジトリオープン（通常、リンク済み worktree、bare hub、`.git/`、`.git/worktrees/<name>/`、`core.worktree`/サブモジュール対策、不正な `GIT_*` 環境隔離）、起動時 `git` 呼出回数重複排除、git CLI ヘルパー（`gitTargetPathspec`）、リビジョン／範囲解決、比較範囲ラベル生成、マージベース・タグ収集、バイナリ／ストリーミング差分、`-t <target>` pathspec プッシュダウンとフォールバック、モードのみ変更、特殊文字／Unicode／タブ／クォートパス、空白無視差分、Blame 対応付け、パス別ログ、リスク分析、単一コミットドリルダウン、履歴走査（Git `< 2.31` フォールバックおよび `-s ours` マージ下の `--full-history` を含む）、コンテキストキャンセル、および `Load`+`Close` 並行レース安全性を検証。
    - `pkg/aggregator/`: `aggregator_test.go`, `tree_test.go`, `tree_status_test.go`, `churn_aggregator_test.go` — 深さスライス、ルートファイルバケット化、ツリーステータス伝播、Churn 蓄積、タイブレーク付き決定的ソートを検証。
    - `pkg/formatter/`: `formatter_test.go`, `table_additional_test.go`, `markdown_test.go`, `tree_test.go`, `churn_test.go` — Table、JSON、CSV、TSV、Markdown、Tree、Churn の各出力形式を検証。
-   - `pkg/tui/`: `app_test.go`, `commit_drill_test.go`, `summary_modal_test.go`, `diff_ws_threshold_test.go`, `footer_test.go` — 対話型ツリー操作、Diff／Blame／Log 描画、右ペイン検索、リスクモード、コミットドリルダウン、サマリーモーダル、空白無視／しきい値トグル、レスポンシブ 2 行フッターをテスト。
-2. **結合テスト（`test/e2e_test.go`, `test/churn_e2e_test.go`, `test/tree_e2e_test.go`）**:
-   - ディスク上に隔離された Git リポジトリを作成し、ブランチ作成、3 点範囲のマージベース、ステージ済み／未ステージ変更、未追跡ファイル除外、CLI 終了コードなど実ワークフローを検証する。
-   - `test/churn_e2e_test.go`: コミット履歴走査、`--since` / `--until` フィルタ、ホットスポットメトリクスの正確性を検証。
+   - `pkg/tui/`: `app_test.go`, `cancel_context_test.go`, `commit_drill_test.go`, `detail_viewport_test.go`, `summary_modal_test.go`, `diff_ws_threshold_test.go`, `footer_test.go` — 対話型ツリー操作、Diff／Blame／Log 描画、仮想ビューポート、全 7 ローダーと `tui.Run(ctx, ...)` のコンテキストキャンセル、右ペイン検索、リスクモード、コミットドリルダウン、サマリーモーダル、空白無視／しきい値トグル、レスポンシブ 2 行フッターをテスト。
+2. **結合テスト（`test/e2e_test.go`, `test/churn_e2e_test.go`, `test/tree_e2e_test.go`, `test/signal_unix_test.go`）**:
+   - `TestMain` で共有バイナリ（`sharedTestBinPath`）とテンプレートリポジトリを生成し、`c.Dir = dir`（`os.Chdir` 不使用）で並列実行する。ブランチ作成、3 点範囲のマージベース、ステージ済み／未ステージ変更、未追跡ファイル除外、`-t <target>` pathspec プッシュダウンと `.git-dirstat-ignore`/`-e` 否定ルールの組み合わせ、CLI 終了コードなど実ワークフローを検証する。
+   - `test/churn_e2e_test.go`: コミット履歴走査、`--since` / `--until` フィルタ、`-t <target>` pathspec プッシュダウン、`-n` 最新 N 件契約、マージコミット、ホットスポットメトリクスの正確性を検証。
    - `test/tree_e2e_test.go`: 階層 ASCII/Unicode 罫線生成および再帰的な深さ描画を検証。
+   - `test/signal_unix_test.go`（`//go:build unix`）: `SIGINT` / `SIGTERM` 送信時に終了コード `130` かつ空の stdout/stderr で終了することを検証。
 
 ### 6.2 リソースおよび並行処理の安全性
-- 差分抽出中のファイルディスクリプタ（`io.ReadCloser`）は完了時に明示的にクローズし、大規模リポジトリでもリソースリークゼロを保証する。
-- 差分チャンクのストリーミング処理と重複するオブジェクトツリー読込の回避により、メモリ消費を制御する。
+- `runGitCommandWithStreamExec` 内のサブプロセス標準出力パイプは、早期中断・エラー時に必ずキャンセル・クローズされ、`cmd.Wait()` で確実に回収されるため、ゾンビプロセスやパイプリークを発生させない。
+- 機械可読な `git` CLI 出力（`--raw --numstat -z`, `--name-only`, `-z --format=...`）を制限付きバッファで逐次ストリーミング処理し、パッチ本文やオブジェクトツリーのヒープ展開を行わないことでメモリ消費を制御する。

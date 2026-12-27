@@ -107,6 +107,11 @@ git-dirstat churn --since="2026-01-01"
 git-dirstat churn --since="2026-01-01" --until="2026-03-31"
 ```
 
+> [!NOTE]
+> **コミット時刻基準と推奨 Git バージョン**
+> - `--since` / `--until` は外部 `git log` のネイティブフィルタに従い、**Committer 時刻（committer date）基準**で評価されます。
+> - 必須 Git バージョンは `>= 1.9.0` です。`--no-merges=false` かつ `--first-parent=false`（マージコミットを含む走査）では、`Git >= 2.31.0` で `--diff-merges=first-parent` による単一パス集計を使用します（`Git < 2.31.0` 環境ではマージコミットを個別に `git diff-tree <p1> <hash>` で第 1 親比較する互換フォールバックが自動適用されます）。
+
 #### ③ コミット件数制限とインライン・バーグラフ表示
 ```bash
 git-dirstat churn -n 100 --depth 2 --graph

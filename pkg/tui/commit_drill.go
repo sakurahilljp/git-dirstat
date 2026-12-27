@@ -1,13 +1,14 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
@@ -44,6 +45,7 @@ type commitDrillState struct {
 	hash                 string
 	loading              bool
 	loadErr              error
+	filesCancel          context.CancelFunc
 	report               *model.CommitFilesReport
 	focus                paneFocus
 	cursor               int
@@ -54,7 +56,7 @@ type commitDrillState struct {
 	filterInput          textinput.Model
 	isFiltering          bool
 	filterQuery          string
-	detailViewport       viewport.Model
+	detailViewport       detailViewport
 	detailCursor         int
 	detailLines          []detailLogicalLine
 	detailLineRowStart   []int
@@ -66,6 +68,7 @@ type commitDrillState struct {
 	patchLoading         bool
 	patchLoadingPath     string
 	patchLoadingIgnoreWS bool
+	patchCancel          context.CancelFunc
 	ignoreWhitespace     bool
 	searchInput          textinput.Model
 	isSearching          bool
@@ -138,6 +141,41 @@ func (m *AppModel) enterSelectedCommitDrilldown() tea.Cmd {
 	return m.enterCommitDrilldown(hash)
 }
 
+func (d *commitDrillState) cancelFilesLoad() {
+	if d != nil && d.filesCancel != nil {
+		d.filesCancel()
+		d.filesCancel = nil
+	}
+}
+
+func (d *commitDrillState) cancelPatchLoad() {
+	if d != nil && d.patchCancel != nil {
+		d.patchCancel()
+		d.patchCancel = nil
+	}
+}
+
+func (d *commitDrillState) invalidatePatchLoad() {
+	if d == nil {
+		return
+	}
+	d.cancelPatchLoad()
+	d.patchLoadSeq++
+	d.patchLoading = false
+	d.patchLoadingPath = ""
+	d.patchLoadingIgnoreWS = false
+}
+
+func (m *AppModel) cancelDrillLoads() {
+	if m.drill == nil {
+		return
+	}
+	m.drill.cancelFilesLoad()
+	m.drill.loading = false
+	m.drill.invalidatePatchLoad()
+	m.drillLoadSeq++
+}
+
 func (m *AppModel) enterCommitDrilldown(hash string) tea.Cmd {
 	hash = strings.TrimSpace(hash)
 	if hash == "" || m.opts.CommitFilesLoader == nil {
@@ -149,11 +187,12 @@ func (m *AppModel) enterCommitDrilldown(hash string) tea.Cmd {
 		focus:            focusTree,
 		sortIndex:        0,
 		sortField:        defaultSortFields[0],
-		ignoreWhitespace: m.ignoreWhitespace && m.opts.CommitPatchLoaderWithOptions != nil,
+		ignoreWhitespace: m.ignoreWhitespace && m.opts.CommitPatchLoader != nil,
 		filterInput:      m.newTextInput("filter commit files..."),
 		searchInput:      m.newTextInput("search..."),
-		detailViewport:   viewport.New(30, 18),
+		detailViewport:   newDetailViewport(30, 18),
 	}
+	m.cancelViewLoads()
 	m.drill = d
 	m.syncDrillLayout()
 
@@ -174,8 +213,11 @@ func (m *AppModel) enterCommitDrilldown(hash string) tea.Cmd {
 	seq := m.drillLoadSeq
 	d.loading = true
 	loader := m.opts.CommitFilesLoader
+	ctx, cancel := context.WithCancel(m.loaderBaseContext())
+	d.filesCancel = cancel
 	return func() tea.Msg {
-		rep, err := loader(hash)
+		defer cancel()
+		rep, err := loader(ctx, hash)
 		return commitFilesLoadedMsg{
 			seq:    seq,
 			hash:   hash,
@@ -186,26 +228,49 @@ func (m *AppModel) enterCommitDrilldown(hash string) tea.Cmd {
 }
 
 func (m *AppModel) exitCommitDrilldown() {
+	_ = m.exitCommitDrilldownCmd()
+}
+
+func (m *AppModel) exitCommitDrilldownCmd() tea.Cmd {
 	if m.drill == nil {
-		return
+		return nil
 	}
-	m.drillLoadSeq++
+	m.cancelDrillLoads()
 	m.drill = nil
 	m.syncDetailLayout()
+	curr := m.currentNode()
+	var diffCmd, logCmd, blameCmd, commitCmd tea.Cmd
+	if m.logMode != logModeNone && m.hasLogLoader() {
+		logCmd = m.ensureLogLoaded(curr, m.logMode == logModeDetail)
+	} else {
+		diffCmd = m.ensureDiffLoaded(curr)
+		blameCmd = m.ensureBlameLoaded(curr)
+	}
 	m.refreshDetailViewport(false)
 	m.ensureDetailCursorVisible()
+	if m.showCommitDetail {
+		commitCmd = m.ensureSelectedCommitLoaded()
+	}
+	return batchCmds(diffCmd, logCmd, blameCmd, commitCmd)
 }
 
 func (m *AppModel) handleCommitFilesLoaded(msg commitFilesLoadedMsg) tea.Cmd {
-	m.commitDrillCache[msg.hash] = commitDrillCacheEntry{
-		report: msg.report,
-		err:    msg.err,
+	isCanceled := errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded)
+	if !isCanceled {
+		m.commitDrillCache[msg.hash] = commitDrillCacheEntry{
+			report: msg.report,
+			err:    msg.err,
+		}
 	}
 	if msg.seq != m.drillLoadSeq || m.drill == nil || m.drill.hash != msg.hash {
 		return nil
 	}
 	d := m.drill
+	d.cancelFilesLoad()
 	d.loading = false
+	if isCanceled {
+		return nil
+	}
 	if msg.err != nil {
 		d.loadErr = msg.err
 		return nil
@@ -219,7 +284,7 @@ func (m *AppModel) handleCommitFilesLoaded(msg commitFilesLoadedMsg) tea.Cmd {
 }
 
 func (m *AppModel) canToggleDrillIgnoreWhitespace() bool {
-	return m.opts.CommitPatchLoaderWithOptions != nil
+	return m.opts.CommitPatchLoader != nil
 }
 
 func (m *AppModel) effectiveDrillIgnoreWhitespace() bool {
@@ -242,22 +307,21 @@ func (m *AppModel) toggleDrillIgnoreWhitespace() tea.Cmd {
 	ignoreWS := m.effectiveDrillIgnoreWhitespace()
 	key := commitPatchKey{hash: d.hash, path: curr.Path, ignoreWhitespace: ignoreWS}
 	if entry, ok := m.commitPatchCache[key]; ok {
-		d.patchLoadSeq++
-		d.patchLoading = false
-		d.patchLoadingPath = ""
-		d.patchLoadingIgnoreWS = false
+		d.invalidatePatchLoad()
 		d.searchPendingJump = false
 		m.renderDrillDiffContent(curr.Path, entry, true)
 		if d.searchQuery != "" && len(d.searchMatches) > 0 {
 			d.setDetailCursor(d.searchMatches[0])
-			m.refreshDrillDetailViewport(false)
 		}
 		d.ensureDetailCursorVisible()
 		return nil
 	}
 
+	d.cancelPatchLoad()
 	d.patchLoadSeq++
 	seq := d.patchLoadSeq
+	ctx, cancel := context.WithCancel(m.loaderBaseContext())
+	d.patchCancel = cancel
 	d.patchLoading = true
 	d.patchLoadingPath = curr.Path
 	d.patchLoadingIgnoreWS = ignoreWS
@@ -267,9 +331,10 @@ func (m *AppModel) toggleDrillIgnoreWhitespace() tea.Cmd {
 	d.searchMatches = nil
 	d.searchPendingJump = d.searchQuery != ""
 	d.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
-	loader := m.opts.CommitPatchLoaderWithOptions
+	loader := m.opts.CommitPatchLoader
 	return func() tea.Msg {
-		patch, err := loader(key.hash, key.path, key.ignoreWhitespace)
+		defer cancel()
+		patch, err := loader(ctx, key.hash, key.path, key.ignoreWhitespace)
 		return commitPatchLoadedMsg{
 			seq:   seq,
 			key:   key,
@@ -280,9 +345,12 @@ func (m *AppModel) toggleDrillIgnoreWhitespace() tea.Cmd {
 }
 
 func (m *AppModel) handleCommitPatchLoaded(msg commitPatchLoadedMsg) tea.Cmd {
-	m.commitPatchCache[msg.key] = diffCacheEntry{
-		patch: msg.patch,
-		err:   msg.err,
+	isCanceled := errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded)
+	if !isCanceled {
+		m.commitPatchCache[msg.key] = diffCacheEntry{
+			patch: msg.patch,
+			err:   msg.err,
+		}
 	}
 	d := m.drill
 	if d == nil || d.hash != msg.key.hash || msg.seq != d.patchLoadSeq {
@@ -292,16 +360,19 @@ func (m *AppModel) handleCommitPatchLoaded(msg commitPatchLoadedMsg) tea.Cmd {
 	if curr == nil || curr.IsDir || curr.Path != msg.key.path || msg.key.ignoreWhitespace != m.effectiveDrillIgnoreWhitespace() {
 		return nil
 	}
+	d.cancelPatchLoad()
 	d.patchLoading = false
 	d.patchLoadingPath = ""
 	d.patchLoadingIgnoreWS = false
+	if isCanceled {
+		return nil
+	}
 	d.activeDiffPath = msg.key.path
 	m.renderDrillDiffContent(msg.key.path, m.commitPatchCache[msg.key], true)
 	if d.searchPendingJump && !d.isSearching {
 		d.searchPendingJump = false
 		if d.searchQuery != "" && len(d.searchMatches) > 0 {
 			d.setDetailCursor(d.searchMatches[0])
-			m.refreshDrillDetailViewport(false)
 		}
 	}
 	d.ensureDetailCursorVisible()
@@ -321,9 +392,15 @@ func (d *commitDrillState) rebuildVisibleNodes() {
 		return
 	}
 
+	filterActive := d.filterQuery != ""
+	var matches map[*model.TreeNode]bool
+	if filterActive {
+		matches = evaluateQueryFilter(d.report.Tree.Root, d.filterQuery)
+	}
+
 	var collect func(node *model.TreeNode, prefix string, isLast bool, isRoot bool)
 	collect = func(node *model.TreeNode, prefix string, isLast bool, isRoot bool) {
-		if !nodeMatchesQuery(node, d.filterQuery) {
+		if node == nil || (filterActive && !matches[node]) {
 			return
 		}
 
@@ -343,7 +420,7 @@ func (d *commitDrillState) rebuildVisibleNodes() {
 		})
 
 		expanded := node.Expanded
-		if d.filterQuery != "" {
+		if filterActive {
 			expanded = true
 		}
 		if !node.IsDir || !expanded {
@@ -359,9 +436,19 @@ func (d *commitDrillState) rebuildVisibleNodes() {
 			}
 		}
 
+		if !filterActive {
+			for i, child := range node.Children {
+				if child == nil {
+					continue
+				}
+				collect(child, childPrefix, i == len(node.Children)-1, false)
+			}
+			return
+		}
+
 		var matchingChildren []*model.TreeNode
 		for _, child := range node.Children {
-			if nodeMatchesQuery(child, d.filterQuery) {
+			if matches[child] {
 				matchingChildren = append(matchingChildren, child)
 			}
 		}
@@ -469,6 +556,7 @@ func (m *AppModel) syncDrillLayout() {
 			d.searchPrevCursor = 0
 			d.searchAnchorCursor = 0
 			d.clampDetailCursor()
+			d.lastDiffWidth = 0
 		}
 	}
 	m.syncDrillFilterInputWidth()
@@ -485,7 +573,7 @@ func (m *AppModel) syncDrillLayout() {
 	prevWidth := d.detailViewport.Width
 	d.detailViewport.Width = rightInnerWidth
 	d.detailViewport.Height = vpHeight
-	if prevWidth != rightInnerWidth {
+	if prevWidth != rightInnerWidth || d.lastDiffWidth == 0 {
 		m.refreshDrillDetailViewport(false)
 	}
 	d.ensureDetailCursorVisible()
@@ -627,10 +715,7 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 	}
 	curr := d.currentNode()
 	if curr == nil || curr.IsDir {
-		d.patchLoadSeq++
-		d.patchLoading = false
-		d.patchLoadingPath = ""
-		d.patchLoadingIgnoreWS = false
+		d.invalidatePatchLoad()
 		if curr != nil {
 			d.activeDiffPath = curr.Path
 			d.activeIsDir = true
@@ -643,6 +728,8 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 		d.detailLineRowStart = nil
 		d.detailLineRowEnd = nil
 		d.clearSearch()
+		d.lastDiffWidth = 0
+		d.detailViewport.SetContent("")
 		d.detailViewport.SetYOffset(0)
 		return nil
 	}
@@ -659,10 +746,7 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 	ignoreWS := m.effectiveDrillIgnoreWhitespace()
 	key := commitPatchKey{hash: d.hash, path: curr.Path, ignoreWhitespace: ignoreWS}
 	if entry, ok := m.commitPatchCache[key]; ok {
-		d.patchLoadSeq++
-		d.patchLoading = false
-		d.patchLoadingPath = ""
-		d.patchLoadingIgnoreWS = false
+		d.invalidatePatchLoad()
 		m.renderDrillDiffContent(curr.Path, entry, pathChanged)
 		return nil
 	}
@@ -670,7 +754,8 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 	if d.patchLoading && d.patchLoadingPath == curr.Path && d.patchLoadingIgnoreWS == ignoreWS {
 		return nil
 	}
-	if m.opts.CommitPatchLoader == nil && m.opts.CommitPatchLoaderWithOptions == nil {
+	if m.opts.CommitPatchLoader == nil {
+		d.invalidatePatchLoad()
 		d.detailLines = nil
 		d.detailLineRowStart = nil
 		d.detailLineRowEnd = nil
@@ -679,8 +764,11 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 		return nil
 	}
 
+	d.cancelPatchLoad()
 	d.patchLoadSeq++
 	seq := d.patchLoadSeq
+	ctx, cancel := context.WithCancel(m.loaderBaseContext())
+	d.patchCancel = cancel
 	d.patchLoading = true
 	d.patchLoadingPath = curr.Path
 	d.patchLoadingIgnoreWS = ignoreWS
@@ -691,19 +779,9 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 	d.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 	d.detailViewport.SetYOffset(0)
 	loader := m.opts.CommitPatchLoader
-	loaderWithOpts := m.opts.CommitPatchLoaderWithOptions
 	return func() tea.Msg {
-		var (
-			patch model.FilePatch
-			err   error
-		)
-		if ignoreWS && loaderWithOpts != nil {
-			patch, err = loaderWithOpts(key.hash, key.path, true)
-		} else if loader != nil {
-			patch, err = loader(key.hash, key.path)
-		} else {
-			patch, err = loaderWithOpts(key.hash, key.path, false)
-		}
+		defer cancel()
+		patch, err := loader(ctx, key.hash, key.path, key.ignoreWhitespace)
 		return commitPatchLoadedMsg{
 			seq:   seq,
 			key:   key,
@@ -756,13 +834,20 @@ func (m *AppModel) renderDrillDiffContent(path string, entry diffCacheEntry, res
 	d.detailLineRowEnd = nil
 	d.searchMatches = nil
 
-	var rows []string
 	if entry.err != nil {
+		var rows []string
 		errText := sanitizeBlameField(fmt.Sprintf("Failed to load diff: %v", entry.err))
 		for _, wrapped := range wrapLine(errText, width) {
 			rows = append(rows, m.styled(diffDeletedStyle, wrapped))
 		}
-	} else if entry.patch.Diff == "" {
+		d.detailViewport.SetContent(strings.Join(rows, "\n"))
+		if resetScroll {
+			d.detailViewport.SetYOffset(0)
+		}
+		return
+	}
+	if entry.patch.Diff == "" {
+		var rows []string
 		msg := entry.patch.Message
 		if msg == "" {
 			msg = "No diff available"
@@ -770,102 +855,135 @@ func (m *AppModel) renderDrillDiffContent(path string, entry diffCacheEntry, res
 		for _, wrapped := range wrapLine(expandTabs(sanitizeDiffLine(msg)), width) {
 			rows = append(rows, m.styled(diffMetaStyle, wrapped))
 		}
-	} else {
-		rawLines := strings.Split(entry.patch.Diff, "\n")
-		d.detailLines = make([]detailLogicalLine, len(rawLines))
-		d.detailLineRowStart = make([]int, len(rawLines))
-		d.detailLineRowEnd = make([]int, len(rawLines))
+		d.detailViewport.SetContent(strings.Join(rows, "\n"))
+		if resetScroll {
+			d.detailViewport.SetYOffset(0)
+		}
+		return
+	}
 
-		inHunk := false
-		oldLine := 0
-		newLine := 0
-		cleanLines := make([]string, len(rawLines))
-		kinds := make([]diffLineKind, len(rawLines))
-		for i, raw := range rawLines {
-			clean := sanitizeDiffLine(raw)
-			cleanLines[i] = clean
-			if strings.HasPrefix(clean, "diff --git ") {
-				inHunk = false
+	rawLines := strings.Split(entry.patch.Diff, "\n")
+	d.detailLines = make([]detailLogicalLine, len(rawLines))
+	rowStarts := make([]int, len(rawLines))
+	rowEnds := make([]int, len(rawLines))
+	d.detailLineRowStart = rowStarts
+	d.detailLineRowEnd = rowEnds
+
+	inHunk := false
+	oldLine := 0
+	newLine := 0
+	cleanLines := make([]string, len(rawLines))
+	kinds := make([]diffLineKind, len(rawLines))
+	for i, raw := range rawLines {
+		clean := sanitizeDiffLine(raw)
+		cleanLines[i] = clean
+		if strings.HasPrefix(clean, "diff --git ") {
+			inHunk = false
+			oldLine = 0
+			newLine = 0
+		}
+		kind := classifyDiffLineInHunk(clean, inHunk)
+		kinds[i] = kind
+		if kind == diffLineHunkHeader {
+			inHunk = true
+			if o, n, ok := parseHunkHeader(clean); ok {
+				oldLine = o
+				newLine = n
+			} else {
 				oldLine = 0
 				newLine = 0
 			}
-			kind := classifyDiffLineInHunk(clean, inHunk)
-			kinds[i] = kind
-			if kind == diffLineHunkHeader {
-				inHunk = true
-				if o, n, ok := parseHunkHeader(clean); ok {
-					oldLine = o
-					newLine = n
-				} else {
-					oldLine = 0
-					newLine = 0
-				}
+		}
+		switch kind {
+		case diffLineHunkHeader:
+			d.detailLines[i] = detailLogicalLine{diffKind: kind, oldLineNo: oldLine, newLineNo: newLine}
+		case diffLineContext:
+			if i == len(rawLines)-1 && clean == "" {
+				kinds[i] = diffLineMeta
+				d.detailLines[i] = detailLogicalLine{diffKind: diffLineMeta}
+				continue
 			}
-			switch kind {
-			case diffLineHunkHeader:
-				d.detailLines[i] = detailLogicalLine{diffKind: kind, oldLineNo: oldLine, newLineNo: newLine}
-			case diffLineContext:
-				if i == len(rawLines)-1 && clean == "" {
-					kinds[i] = diffLineMeta
-					d.detailLines[i] = detailLogicalLine{diffKind: diffLineMeta}
-					continue
-				}
-				d.detailLines[i] = detailLogicalLine{diffKind: kind, oldLineNo: oldLine, newLineNo: newLine}
-				oldLine++
-				newLine++
-			case diffLineDeleted:
-				d.detailLines[i] = detailLogicalLine{diffKind: kind, oldLineNo: oldLine, newLineNo: newLine}
-				oldLine++
-			case diffLineAdded:
-				d.detailLines[i] = detailLogicalLine{diffKind: kind, newLineNo: newLine}
-				newLine++
-			default:
-				d.detailLines[i] = detailLogicalLine{diffKind: kind}
-			}
+			d.detailLines[i] = detailLogicalLine{diffKind: kind, oldLineNo: oldLine, newLineNo: newLine}
+			oldLine++
+			newLine++
+		case diffLineDeleted:
+			d.detailLines[i] = detailLogicalLine{diffKind: kind, oldLineNo: oldLine, newLineNo: newLine}
+			oldLine++
+		case diffLineAdded:
+			d.detailLines[i] = detailLogicalLine{diffKind: kind, newLineNo: newLine}
+			newLine++
+		default:
+			d.detailLines[i] = detailLogicalLine{diffKind: kind}
 		}
+	}
 
-		d.clampDetailCursor()
+	d.clampDetailCursor()
 
-		cursorCol := 0
-		if m.opts.NoColor {
-			cursorCol = 1
+	cursorCol := 0
+	if m.opts.NoColor {
+		cursorCol = 1
+	}
+	bodyWidth := width - cursorCol
+	if bodyWidth < 1 {
+		bodyWidth = 1
+	}
+
+	sq := compileSearchQuery(d.searchQuery)
+	searchQuery := d.searchQuery
+	totalRows := 0
+	for i, clean := range cleanLines {
+		expanded := expandTabs(clean)
+		rowStarts[i] = totalRows
+		totalRows += wrappedRowCount(expanded, bodyWidth)
+		rowEnds[i] = totalRows
+		if !sq.empty() && sq.matches(expanded) {
+			d.searchMatches = append(d.searchMatches, i)
 		}
-		bodyWidth := width - cursorCol
-		if bodyWidth < 1 {
-			bodyWidth = 1
-		}
+	}
 
-		for i, clean := range cleanLines {
+	logicalEnd := totalRows
+	var truncRows []string
+	if entry.patch.Truncated && entry.patch.Message != "" {
+		for _, wrapped := range wrapLine(expandTabs(sanitizeDiffLine(entry.patch.Message)), bodyWidth) {
+			prefix := m.cursorPrefixForLine(rowHighlightNone, false)
+			truncRows = append(truncRows, prefix+m.styled(diffMetaStyle, wrapped))
+		}
+		totalRows += len(truncRows)
+	}
+
+	d.detailViewport.SetVirtualContent(totalRows, func(top, bottom int) []string {
+		rows := make([]string, 0, bottom-top)
+		first, last := findLogicalLineRange(rowStarts, rowEnds, top, min(bottom, logicalEnd))
+		for i := first; i < last; i++ {
 			hl := rowHighlightNone
 			if d.focus == focusDetail && i == d.detailCursor {
 				hl = rowHighlightCurrent
 			}
 			style := m.styleForHighlight(m.styleForDiffLine(kinds[i]), hl)
 			matchStyle := m.searchMatchStyleForHighlight(hl)
-			expanded := expandTabs(clean)
-			spans := findCaseInsensitiveRuneSpans(expanded, d.searchQuery)
-			if len(spans) > 0 {
-				d.searchMatches = append(d.searchMatches, i)
-			}
+			expanded := expandTabs(cleanLines[i])
+			spans := findCaseInsensitiveRuneSpans(expanded, searchQuery)
 			wrappedLines, wrappedSpans := wrapLineWithSpans(expanded, bodyWidth, spans)
-			d.detailLineRowStart[i] = len(rows)
+			lineStart := rowStarts[i]
 			for wi, wrapped := range wrappedLines {
+				rowIdx := lineStart + wi
+				if rowIdx < top || rowIdx >= bottom {
+					continue
+				}
 				prefix := m.cursorPrefixForLine(hl, wi == 0)
 				row := prefix + renderTextWithSpans(wrapped, style, matchStyle, wrappedSpans[wi], m.opts.NoColor)
 				rows = append(rows, m.padHighlightedRow(row, width, hl))
 			}
-			d.detailLineRowEnd[i] = len(rows)
 		}
-
-		if entry.patch.Truncated && entry.patch.Message != "" {
-			for _, wrapped := range wrapLine(expandTabs(sanitizeDiffLine(entry.patch.Message)), bodyWidth) {
-				prefix := m.cursorPrefixForLine(rowHighlightNone, false)
-				rows = append(rows, prefix+m.styled(diffMetaStyle, wrapped))
+		if len(truncRows) > 0 && bottom > logicalEnd {
+			tStart := max(0, top-logicalEnd)
+			tEnd := min(len(truncRows), bottom-logicalEnd)
+			if tStart < tEnd {
+				rows = append(rows, truncRows[tStart:tEnd]...)
 			}
 		}
-	}
-
-	d.detailViewport.SetContent(strings.Join(rows, "\n"))
+		return rows
+	})
 	if resetScroll {
 		d.detailViewport.SetYOffset(0)
 	}
@@ -880,6 +998,7 @@ func (m *AppModel) updateDrillKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if d.isFiltering {
 		switch msg.String() {
 		case "ctrl+c":
+			m.cancelAllLoads()
 			return m, tea.Quit
 		case "enter", "esc":
 			d.isFiltering = false
@@ -901,6 +1020,7 @@ func (m *AppModel) updateDrillKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if d.isSearching {
 		switch msg.String() {
 		case "ctrl+c":
+			m.cancelAllLoads()
 			return m, tea.Quit
 		case "enter":
 			d.isSearching = false
@@ -926,7 +1046,6 @@ func (m *AppModel) updateDrillKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.syncDrillSearchInputWidth()
 			d.searchInput, cmd = d.searchInput.Update(msg)
 			d.searchQuery = d.searchInput.Value()
-			prevCursor := d.detailCursor
 			m.refreshDrillDetailViewport(false)
 			target := d.searchAnchorCursor
 			if d.searchQuery != "" && len(d.searchMatches) > 0 {
@@ -941,9 +1060,6 @@ func (m *AppModel) updateDrillKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				target = 0
 			}
 			d.detailCursor = target
-			if d.detailCursor != prevCursor {
-				m.refreshDrillDetailViewport(false)
-			}
 			d.ensureDetailCursorVisible()
 			return m, cmd
 		}
@@ -951,8 +1067,7 @@ func (m *AppModel) updateDrillKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch msg.String() {
 	case "backspace":
-		m.exitCommitDrilldown()
-		return m, nil
+		return m, m.exitCommitDrilldownCmd()
 	case "tab", "shift+tab":
 		if m.width >= minTwoPaneWidth {
 			if d.focus == focusTree {
@@ -961,7 +1076,6 @@ func (m *AppModel) updateDrillKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				d.focus = focusTree
 			}
 			m.syncDrillLayout()
-			m.refreshDrillDetailViewport(false)
 			d.ensureDetailCursorVisible()
 		}
 		return m, nil
@@ -984,7 +1098,6 @@ func (m *AppModel) updateDrillDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		d.focus = focusTree
 		m.syncDrillLayout()
-		m.refreshDrillDetailViewport(false)
 		return m, nil
 	case "n":
 		m.jumpDrillSearchMatch(1)
@@ -1026,11 +1139,9 @@ func (m *AppModel) updateDrillDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.moveDrillDetailCursor(step)
 	case "g", "home":
 		d.setDetailCursor(0)
-		m.refreshDrillDetailViewport(false)
 		d.ensureDetailCursorVisible()
 	case "G", "end":
 		d.setDetailCursor(len(d.detailLines) - 1)
-		m.refreshDrillDetailViewport(false)
 		d.ensureDetailCursorVisible()
 	case "/":
 		if d.canSearchDetail() {
@@ -1074,7 +1185,6 @@ func (m *AppModel) moveDrillDetailCursor(delta int) {
 	}
 	d.detailCursor = next
 	d.searchPendingJump = false
-	m.refreshDrillDetailViewport(false)
 	d.ensureDetailCursorVisible()
 }
 
@@ -1103,7 +1213,6 @@ func (m *AppModel) jumpDrillSearchMatch(dir int) {
 		}
 	}
 	d.setDetailCursor(target)
-	m.refreshDrillDetailViewport(false)
 	d.ensureDetailCursorVisible()
 }
 
@@ -1137,7 +1246,6 @@ func (m *AppModel) jumpDrillDiffHunk(dir int) {
 	}
 	d.searchPendingJump = false
 	d.setDetailCursor(target)
-	m.refreshDrillDetailViewport(false)
 	d.alignDetailCursorNearTop()
 	d.ensureDetailCursorVisible()
 }
@@ -1153,8 +1261,7 @@ func (m *AppModel) updateDrillTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.drillAdjustScroll()
 			return m, m.onDrillSelectionChanged()
 		}
-		m.exitCommitDrilldown()
-		return m, nil
+		return m, m.exitCommitDrilldownCmd()
 	case "up", "k":
 		if d.cursor > 0 {
 			d.cursor--
@@ -1178,7 +1285,6 @@ func (m *AppModel) updateDrillTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.width >= minTwoPaneWidth {
 				d.focus = focusDetail
 				m.syncDrillLayout()
-				m.refreshDrillDetailViewport(false)
 				d.ensureDetailCursorVisible()
 			}
 		}

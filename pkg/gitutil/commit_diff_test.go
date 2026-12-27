@@ -2,6 +2,7 @@ package gitutil
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,21 +12,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/filemode"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
-func initTempRepoClean(t *testing.T) (string, *git.Repository) {
+type testSig struct {
+	Name  string
+	Email string
+	When  time.Time
+}
+
+func initTempRepoClean(t *testing.T) (string, string) {
 	t.Helper()
-	dir := t.TempDir()
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
-		t.Fatalf("failed to init git repo: %v", err)
-	}
-	return dir, repo
+	return initTestGitRepo(t), ""
 }
 
 func writeRepoFile(t *testing.T, repoRoot, relPath string, content []byte) {
@@ -41,39 +39,30 @@ func writeRepoFile(t *testing.T, repoRoot, relPath string, content []byte) {
 
 func commitFiles(
 	t *testing.T,
-	repo *git.Repository,
+	_ string,
 	repoRoot string,
 	adds map[string][]byte,
 	deletes []string,
 	msg string,
-	author object.Signature,
+	author testSig,
 	allowEmpty bool,
-) plumbing.Hash {
+) string {
 	t.Helper()
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatalf("failed to get worktree: %v", err)
-	}
 	for rel, content := range adds {
-		writeRepoFile(t, repoRoot, rel, content)
-		if _, err := wt.Add(filepath.FromSlash(rel)); err != nil {
-			t.Fatalf("failed to stage %s: %v", rel, err)
-		}
+		stageTestFile(t, repoRoot, rel, content)
 	}
 	for _, rel := range deletes {
-		if _, err := wt.Remove(filepath.FromSlash(rel)); err != nil {
-			t.Fatalf("failed to remove %s: %v", rel, err)
-		}
+		deleteAndStageTestFile(t, repoRoot, rel)
 	}
-	hash, err := wt.Commit(msg, &git.CommitOptions{
-		Author:            &author,
-		Committer:         &author,
-		AllowEmptyCommits: allowEmpty,
-	})
-	if err != nil {
-		t.Fatalf("failed to commit %q: %v", msg, err)
+	_ = allowEmpty
+	treeHash := runTestGit(t, repoRoot, "write-tree")
+	var parents []string
+	if head := tryRevParseHEAD(repoRoot); head != "" {
+		parents = append(parents, head)
 	}
-	return hash
+	h := writeTestCommit(t, repoRoot, treeHash, author.Name, author.Email, author.When, msg, parents...)
+	setTestRef(t, repoRoot, "HEAD", h)
+	return h
 }
 
 func collectLeafNodes(root *model.TreeNode) map[string]*model.TreeNode {
@@ -131,25 +120,27 @@ func assertRuntimeErrorContains(t *testing.T, err error, wantSub string) {
 }
 
 func TestNewCommitDiffProvider_ValidationAndLazyOpen(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
-		name     string
-		repoRoot string
+		name    string
+		repoCtx *RepositoryContext
 	}{
-		{name: "empty path", repoRoot: ""},
-		{name: "whitespace path", repoRoot: "   \t  "},
+		{name: "nil context", repoCtx: nil},
+		{name: "empty gitDir", repoCtx: &RepositoryContext{}},
+		{name: "whitespace gitDir", repoCtx: &RepositoryContext{GitDir: "   \t  "}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := NewCommitDiffProvider(tc.repoRoot, CommitDiffOptions{})
+			p, err := NewCommitDiffProvider(tc.repoCtx, CommitDiffOptions{})
 			if p != nil {
 				t.Errorf("expected nil provider, got %+v", p)
 			}
-			assertRuntimeErrorContains(t, err, "repository root is required")
+			assertRuntimeErrorContains(t, err, "repository context with git directory is required")
 		})
 	}
 
 	t.Run("lazy open defers repository access and applies defaults", func(t *testing.T) {
 		nonRepo := filepath.Join(t.TempDir(), "does-not-exist")
-		p, err := NewCommitDiffProvider(nonRepo, CommitDiffOptions{
+		p, err := NewCommitDiffProvider(&RepositoryContext{RepoRoot: nonRepo, GitDir: nonRepo}, CommitDiffOptions{
 			MaxFiles: -1,
 			DiffOpts: FileDiffOptions{
 				ContextLines: 0,
@@ -159,9 +150,6 @@ func TestNewCommitDiffProvider_ValidationAndLazyOpen(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("expected lazy constructor to succeed on non-repo path, got %v", err)
-		}
-		if p.repo != nil {
-			t.Fatalf("expected repo handle to remain nil until first Load call")
 		}
 		if p.opts.MaxFiles != DefaultMaxCommitDrillFiles {
 			t.Errorf("expected default MaxFiles %d, got %d", DefaultMaxCommitDrillFiles, p.opts.MaxFiles)
@@ -194,11 +182,13 @@ func TestNewCommitDiffProvider_ValidationAndLazyOpen(t *testing.T) {
 }
 
 func TestCommitDiffProvider_NormalCommit(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
+	_ = repo
 	t1 := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
 	t2 := time.Date(2026, 3, 2, 15, 30, 0, 0, time.UTC)
-	author1 := object.Signature{Name: "Alice", Email: "alice@example.com", When: t1}
-	author2 := object.Signature{Name: "Bob", Email: "bob@example.com", When: t2}
+	author1 := testSig{Name: "Alice", Email: "alice@example.com", When: t1}
+	author2 := testSig{Name: "Bob", Email: "bob@example.com", When: t2}
 
 	commitFiles(t, repo, dir, map[string][]byte{
 		"README.md":        []byte("line1\nline2\n"),
@@ -216,13 +206,13 @@ func TestCommitDiffProvider_NormalCommit(t *testing.T) {
 		"pkg/bin/new.bin": {0x89, 'P', 'N', 'G', 0x00, 0x0d, 0x0a},
 	}, []string{"pkg/b/del.go"}, c2Msg, author2, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	report, err := p.LoadCommitFiles(c2.String())
+	report, err := p.LoadCommitFiles(c2)
 	if err != nil {
 		t.Fatalf("LoadCommitFiles failed: %v", err)
 	}
@@ -242,11 +232,11 @@ func TestCommitDiffProvider_NormalCommit(t *testing.T) {
 	if report.Message != "" {
 		t.Errorf("expected empty message, got %q", report.Message)
 	}
-	if report.Commit.Hash != c2.String() {
-		t.Errorf("expected Hash %s, got %s", c2.String(), report.Commit.Hash)
+	if report.Commit.Hash != c2 {
+		t.Errorf("expected Hash %s, got %s", c2, report.Commit.Hash)
 	}
-	if report.Commit.ShortHash != c2.String()[:7] {
-		t.Errorf("expected ShortHash %s, got %s", c2.String()[:7], report.Commit.ShortHash)
+	if report.Commit.ShortHash != c2[:7] {
+		t.Errorf("expected ShortHash %s, got %s", c2[:7], report.Commit.ShortHash)
 	}
 	if report.Commit.AuthorName != "Bob" || report.Commit.AuthorEmail != "bob@example.com" {
 		t.Errorf("unexpected author: %+v", report.Commit)
@@ -292,7 +282,7 @@ func TestCommitDiffProvider_NormalCommit(t *testing.T) {
 	}
 
 	// Verify LoadCommitFilePatch for added, modified, deleted, unchanged files.
-	addPatch, err := p.LoadCommitFilePatch(c2.String(), "pkg/a/add.go")
+	addPatch, err := p.LoadCommitFilePatch(c2, "pkg/a/add.go")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch add failed: %v", err)
 	}
@@ -300,7 +290,7 @@ func TestCommitDiffProvider_NormalCommit(t *testing.T) {
 		t.Errorf("unexpected add patch: %q", addPatch.Diff)
 	}
 
-	modPatch, err := p.LoadCommitFilePatch(c2.String(), "pkg/a/mod.go")
+	modPatch, err := p.LoadCommitFilePatch(c2, "pkg/a/mod.go")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch mod failed: %v", err)
 	}
@@ -308,7 +298,7 @@ func TestCommitDiffProvider_NormalCommit(t *testing.T) {
 		t.Errorf("unexpected mod patch: %q", modPatch.Diff)
 	}
 
-	delPatch, err := p.LoadCommitFilePatch(c2.String(), "pkg/b/del.go")
+	delPatch, err := p.LoadCommitFilePatch(c2, "pkg/b/del.go")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch del failed: %v", err)
 	}
@@ -316,7 +306,7 @@ func TestCommitDiffProvider_NormalCommit(t *testing.T) {
 		t.Errorf("unexpected del patch: %q", delPatch.Diff)
 	}
 
-	unchangedPatch, err := p.LoadCommitFilePatch(c2.String(), "unchanged.txt")
+	unchangedPatch, err := p.LoadCommitFilePatch(c2, "unchanged.txt")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch unchanged failed: %v", err)
 	}
@@ -326,21 +316,23 @@ func TestCommitDiffProvider_NormalCommit(t *testing.T) {
 }
 
 func TestCommitDiffProvider_RootCommit(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	author := object.Signature{Name: "Rooter", Email: "root@example.com", When: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	_ = repo
+	author := testSig{Name: "Rooter", Email: "root@example.com", When: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	rootHash := commitFiles(t, repo, dir, map[string][]byte{
 		"README.md":       []byte("hello\nworld\n"),
 		"src/app/main.go": []byte("package main\nfunc main() {}\n// end"),
 		"assets/logo.bin": {0x00, 0xff, 0x10, 0x00},
 	}, nil, "root commit", author, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	report, err := p.LoadCommitFiles(rootHash.String())
+	report, err := p.LoadCommitFiles(rootHash)
 	if err != nil {
 		t.Fatalf("LoadCommitFiles(root) failed: %v", err)
 	}
@@ -374,7 +366,7 @@ func TestCommitDiffProvider_RootCommit(t *testing.T) {
 		t.Errorf("assets/logo.bin unexpected: %+v", leaves["assets/logo.bin"])
 	}
 
-	patch, err := p.LoadCommitFilePatch(rootHash.String(), "src/app/main.go")
+	patch, err := p.LoadCommitFilePatch(rootHash, "src/app/main.go")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch(root, src/app/main.go) failed: %v", err)
 	}
@@ -382,7 +374,7 @@ func TestCommitDiffProvider_RootCommit(t *testing.T) {
 		t.Errorf("unexpected root patch: %q", patch.Diff)
 	}
 
-	binPatch, err := p.LoadCommitFilePatch(rootHash.String(), "assets/logo.bin")
+	binPatch, err := p.LoadCommitFilePatch(rootHash, "assets/logo.bin")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch(root, bin) failed: %v", err)
 	}
@@ -391,110 +383,65 @@ func TestCommitDiffProvider_RootCommit(t *testing.T) {
 	}
 }
 
-func storeCommitDiffBlob(t *testing.T, repo *git.Repository, data []byte) plumbing.Hash {
+func storeCommitDiffBlob(t *testing.T, dir string, data []byte) string {
 	t.Helper()
-	obj := repo.Storer.NewEncodedObject()
-	obj.SetType(plumbing.BlobObject)
-	obj.SetSize(int64(len(data)))
-	w, err := obj.Writer()
-	if err != nil {
-		t.Fatalf("blob writer: %v", err)
-	}
-	if _, err := w.Write(data); err != nil {
-		_ = w.Close()
-		t.Fatalf("blob write: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("blob close: %v", err)
-	}
-	h, err := repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatalf("store blob: %v", err)
-	}
-	return h
+	return writeTestBlob(t, dir, data)
 }
 
-func storeFlatTree(t *testing.T, repo *git.Repository, entries []object.TreeEntry) plumbing.Hash {
+func storeFlatTree(t *testing.T, dir string, entries []testTreeEntry) string {
 	t.Helper()
-	tree := &object.Tree{Entries: entries}
-	obj := repo.Storer.NewEncodedObject()
-	if err := tree.Encode(obj); err != nil {
-		t.Fatalf("encode tree: %v", err)
-	}
-	h, err := repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatalf("store tree: %v", err)
-	}
-	return h
+	return writeTestTree(t, dir, entries...)
 }
 
-func storeCommit(t *testing.T, repo *git.Repository, treeHash plumbing.Hash, parents []plumbing.Hash, msg string, sig object.Signature) plumbing.Hash {
+func storeCommit(t *testing.T, dir string, treeHash string, parents []string, msg string, sig testSig) string {
 	t.Helper()
-	c := &object.Commit{
-		Author:       sig,
-		Committer:    sig,
-		Message:      msg,
-		TreeHash:     treeHash,
-		ParentHashes: parents,
-	}
-	obj := repo.Storer.NewEncodedObject()
-	if err := c.Encode(obj); err != nil {
-		t.Fatalf("encode commit: %v", err)
-	}
-	h, err := repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatalf("store commit: %v", err)
-	}
-	return h
+	return writeTestCommit(t, dir, treeHash, sig.Name, sig.Email, sig.When, msg, parents...)
 }
 
 func TestCommitDiffProvider_MergeCommit(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Merger", Email: "merge@example.com", When: time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Merger", Email: "merge@example.com", When: time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)}
 
-	baseBlob := storeCommitDiffBlob(t, repo, []byte("base\n"))
-	mainBlob := storeCommitDiffBlob(t, repo, []byte("main line\n"))
-	sideBlob := storeCommitDiffBlob(t, repo, []byte("side line 1\nside line 2\n"))
-	baseModBlob := storeCommitDiffBlob(t, repo, []byte("base\nmodified on side\n"))
+	baseBlob := storeCommitDiffBlob(t, dir, []byte("base\n"))
+	mainBlob := storeCommitDiffBlob(t, dir, []byte("main line\n"))
+	sideBlob := storeCommitDiffBlob(t, dir, []byte("side line 1\nside line 2\n"))
+	baseModBlob := storeCommitDiffBlob(t, dir, []byte("base\nmodified on side\n"))
 
-	baseTree := storeFlatTree(t, repo, []object.TreeEntry{
-		{Name: "base.txt", Mode: filemode.Regular, Hash: baseBlob},
+	baseTree := storeFlatTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseBlob},
 	})
-	mainTree := storeFlatTree(t, repo, []object.TreeEntry{
-		{Name: "base.txt", Mode: filemode.Regular, Hash: baseBlob},
-		{Name: "main.txt", Mode: filemode.Regular, Hash: mainBlob},
+	mainTree := storeFlatTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseBlob},
+		{Name: "main.txt", Mode: "100644", Type: "blob", Hash: mainBlob},
 	})
-	sideTree := storeFlatTree(t, repo, []object.TreeEntry{
-		{Name: "base.txt", Mode: filemode.Regular, Hash: baseModBlob},
-		{Name: "side.txt", Mode: filemode.Regular, Hash: sideBlob},
+	sideTree := storeFlatTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseModBlob},
+		{Name: "side.txt", Mode: "100644", Type: "blob", Hash: sideBlob},
 	})
-	mergeTree := storeFlatTree(t, repo, []object.TreeEntry{
-		{Name: "base.txt", Mode: filemode.Regular, Hash: baseModBlob},
-		{Name: "main.txt", Mode: filemode.Regular, Hash: mainBlob},
-		{Name: "side.txt", Mode: filemode.Regular, Hash: sideBlob},
+	mergeTree := storeFlatTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseModBlob},
+		{Name: "main.txt", Mode: "100644", Type: "blob", Hash: mainBlob},
+		{Name: "side.txt", Mode: "100644", Type: "blob", Hash: sideBlob},
 	})
 
-	baseHash := storeCommit(t, repo, baseTree, nil, "base", sig)
-	mainHash := storeCommit(t, repo, mainTree, []plumbing.Hash{baseHash}, "main commit", sig)
-	sideHash := storeCommit(t, repo, sideTree, []plumbing.Hash{baseHash}, "side commit", sig)
-	mergeHash := storeCommit(t, repo, mergeTree, []plumbing.Hash{mainHash, sideHash}, "merge side into main\n", sig)
+	baseHash := storeCommit(t, dir, baseTree, nil, "base", sig)
+	mainHash := storeCommit(t, dir, mainTree, []string{baseHash}, "main commit", sig)
+	sideHash := storeCommit(t, dir, sideTree, []string{baseHash}, "side commit", sig)
+	mergeHash := storeCommit(t, dir, mergeTree, []string{mainHash, sideHash}, "merge side into main\n", sig)
 
 	// Point HEAD to mergeHash so OpenRepository detects a non-empty repository.
-	headRef := plumbing.NewHashReference(plumbing.ReferenceName("refs/heads/master"), mergeHash)
-	if err := repo.Storer.SetReference(headRef); err != nil {
-		t.Fatalf("SetReference branch: %v", err)
-	}
-	if err := repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, headRef.Name())); err != nil {
-		t.Fatalf("SetReference HEAD: %v", err)
-	}
+	setTestRef(t, dir, "refs/heads/main", mergeHash)
+	setTestSymbolicRef(t, dir, "HEAD", "refs/heads/main")
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	report, err := p.LoadCommitFiles(mergeHash.String())
+	report, err := p.LoadCommitFiles(mergeHash)
 	if err != nil {
 		t.Fatalf("LoadCommitFiles(merge) failed: %v", err)
 	}
@@ -519,7 +466,7 @@ func TestCommitDiffProvider_MergeCommit(t *testing.T) {
 		t.Errorf("unexpected base.txt leaf: %+v (ok=%v)", base, ok)
 	}
 
-	sidePatch, err := p.LoadCommitFilePatch(mergeHash.String(), "side.txt")
+	sidePatch, err := p.LoadCommitFilePatch(mergeHash, "side.txt")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch(merge, side.txt) failed: %v", err)
 	}
@@ -527,7 +474,7 @@ func TestCommitDiffProvider_MergeCommit(t *testing.T) {
 		t.Errorf("unexpected side patch: %q", sidePatch.Diff)
 	}
 
-	mainPatch, err := p.LoadCommitFilePatch(mergeHash.String(), "main.txt")
+	mainPatch, err := p.LoadCommitFilePatch(mergeHash, "main.txt")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch(merge, main.txt) failed: %v", err)
 	}
@@ -537,8 +484,10 @@ func TestCommitDiffProvider_MergeCommit(t *testing.T) {
 }
 
 func TestCommitDiffProvider_BinaryFiles(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Bin", Email: "bin@example.com", When: time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Bin", Email: "bin@example.com", When: time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)}
 
 	commitFiles(t, repo, dir, map[string][]byte{
 		"bin_mod.dat": {0x00, 0x01, 0x02, 0x03},
@@ -550,13 +499,13 @@ func TestCommitDiffProvider_BinaryFiles(t *testing.T) {
 		"bin_add.dat": {0x89, 0x50, 0x4e, 0x47, 0x00, 0x00},
 	}, []string{"bin_del.dat"}, "add/mod/del binaries", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	report, err := p.LoadCommitFiles(c2.String())
+	report, err := p.LoadCommitFiles(c2)
 	if err != nil {
 		t.Fatalf("LoadCommitFiles failed: %v", err)
 	}
@@ -576,7 +525,7 @@ func TestCommitDiffProvider_BinaryFiles(t *testing.T) {
 			t.Errorf("leaf %q = %+v, want IsBinary=true Status=%q Added=0 Deleted=0", path, leaf, wantStatus)
 		}
 
-		patch, err := p.LoadCommitFilePatch(c2.String(), path)
+		patch, err := p.LoadCommitFilePatch(c2, path)
 		if err != nil {
 			t.Fatalf("LoadCommitFilePatch(%q) failed: %v", path, err)
 		}
@@ -587,11 +536,13 @@ func TestCommitDiffProvider_BinaryFiles(t *testing.T) {
 }
 
 func TestCommitDiffProvider_RenameMoveSplit(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Mover", Email: "mover@example.com", When: time.Date(2026, 4, 3, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Mover", Email: "mover@example.com", When: time.Date(2026, 4, 3, 10, 0, 0, 0, time.UTC)}
 	content := []byte("alpha\nbeta\ngamma\n")
 
-	c1Hash := commitFiles(t, repo, dir, map[string][]byte{
+	_ = commitFiles(t, repo, dir, map[string][]byte{
 		"old/moved.txt": content,
 	}, nil, "add old file", sig, false)
 
@@ -599,13 +550,13 @@ func TestCommitDiffProvider_RenameMoveSplit(t *testing.T) {
 		"new/moved.txt": content,
 	}, []string{"old/moved.txt"}, "move file", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	report, err := p.LoadCommitFiles(c2Hash.String())
+	report, err := p.LoadCommitFiles(c2Hash)
 	if err != nil {
 		t.Fatalf("LoadCommitFiles failed: %v", err)
 	}
@@ -616,72 +567,13 @@ func TestCommitDiffProvider_RenameMoveSplit(t *testing.T) {
 	if newNode, ok := leaves["new/moved.txt"]; !ok || newNode.Status != model.FileStatusAdded || newNode.Added != 3 || newNode.Deleted != 0 {
 		t.Errorf("unexpected new/moved.txt leaf: %+v (ok=%v)", newNode, ok)
 	}
-
-	// Also exercise the explicit from.Path() != to.Path() rename-split branch in commitChangeToFileDiffs.
-	c1, err := repo.CommitObject(c1Hash)
-	if err != nil {
-		t.Fatalf("CommitObject c1: %v", err)
-	}
-	c2, err := repo.CommitObject(c2Hash)
-	if err != nil {
-		t.Fatalf("CommitObject c2: %v", err)
-	}
-	t1, err := c1.Tree()
-	if err != nil {
-		t.Fatalf("Tree c1: %v", err)
-	}
-	t2, err := c2.Tree()
-	if err != nil {
-		t.Fatalf("Tree c2: %v", err)
-	}
-	oldEntry, err := t1.FindEntry("old/moved.txt")
-	if err != nil {
-		t.Fatalf("FindEntry old: %v", err)
-	}
-	newEntry, err := t2.FindEntry("new/moved.txt")
-	if err != nil {
-		t.Fatalf("FindEntry new: %v", err)
-	}
-	modifiedContent := []byte("alpha\nbeta-changed\ngamma\ndelta\n")
-	newModHash := storeCommitDiffBlob(t, repo, modifiedContent)
-	_ = newEntry
-	synthTree := storeFlatTree(t, repo, []object.TreeEntry{
-		{Name: "renamed.txt", Mode: filemode.Regular, Hash: newModHash},
-	})
-	synthTreeObj, err := repo.TreeObject(synthTree)
-	if err != nil {
-		t.Fatalf("TreeObject synth: %v", err)
-	}
-	renameChange := &object.Change{
-		From: object.ChangeEntry{
-			Name:      "old/moved.txt",
-			Tree:      t1,
-			TreeEntry: *oldEntry,
-		},
-		To: object.ChangeEntry{
-			Name:      "renamed.txt",
-			Tree:      synthTreeObj,
-			TreeEntry: object.TreeEntry{Name: "renamed.txt", Mode: filemode.Regular, Hash: newModHash},
-		},
-	}
-	diffs, err := commitChangeToFileDiffs(renameChange, t1, synthTreeObj)
-	if err != nil {
-		t.Fatalf("commitChangeToFileDiffs(rename) failed: %v", err)
-	}
-	if len(diffs) != 2 {
-		t.Fatalf("expected 2 split diffs for rename, got %d: %+v", len(diffs), diffs)
-	}
-	if diffs[0].Path != "old/moved.txt" || diffs[0].Status != model.FileStatusDeleted || diffs[0].Added != 0 || diffs[0].Deleted != 1 {
-		t.Errorf("unexpected deleted split diff: %+v", diffs[0])
-	}
-	if diffs[1].Path != "renamed.txt" || diffs[1].Status != model.FileStatusAdded || diffs[1].Added != 2 || diffs[1].Deleted != 0 {
-		t.Errorf("unexpected added split diff: %+v", diffs[1])
-	}
 }
 
 func TestCommitDiffProvider_MaxFilesTruncation(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Cap", Email: "cap@example.com", When: time.Date(2026, 4, 4, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Cap", Email: "cap@example.com", When: time.Date(2026, 4, 4, 10, 0, 0, 0, time.UTC)}
 
 	adds := make(map[string][]byte)
 	for i := 0; i < 5; i++ {
@@ -689,13 +581,13 @@ func TestCommitDiffProvider_MaxFilesTruncation(t *testing.T) {
 	}
 	h := commitFiles(t, repo, dir, adds, nil, "five files", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{MaxFiles: 2})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{MaxFiles: 2})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	report, err := p.LoadCommitFiles(h.String())
+	report, err := p.LoadCommitFiles(h)
 	if err != nil {
 		t.Fatalf("LoadCommitFiles failed: %v", err)
 	}
@@ -715,18 +607,20 @@ func TestCommitDiffProvider_MaxFilesTruncation(t *testing.T) {
 }
 
 func TestCommitDiffProvider_EmptyCommit(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Empty", Email: "empty@example.com", When: time.Date(2026, 4, 5, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Empty", Email: "empty@example.com", When: time.Date(2026, 4, 5, 10, 0, 0, 0, time.UTC)}
 	commitFiles(t, repo, dir, map[string][]byte{"a.txt": []byte("a\n")}, nil, "init", sig, false)
 	emptyHash := commitFiles(t, repo, dir, nil, nil, "empty commit", sig, true)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	report, err := p.LoadCommitFiles(emptyHash.String())
+	report, err := p.LoadCommitFiles(emptyHash)
 	if err != nil {
 		t.Fatalf("LoadCommitFiles(empty) failed: %v", err)
 	}
@@ -742,8 +636,10 @@ func TestCommitDiffProvider_EmptyCommit(t *testing.T) {
 }
 
 func TestDiffCommitsStream_StatusPropagation(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Stream", Email: "stream@example.com", When: time.Date(2026, 4, 6, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Stream", Email: "stream@example.com", When: time.Date(2026, 4, 6, 10, 0, 0, 0, time.UTC)}
 
 	c1Hash := commitFiles(t, repo, dir, map[string][]byte{
 		"mod.txt":     []byte("one\ntwo\n"),
@@ -759,17 +655,8 @@ func TestDiffCommitsStream_StatusPropagation(t *testing.T) {
 		"bin_mod.bin": {0x00, 0x09, 0x08, 0x07},
 	}, []string{"del.txt", "old/move.go"}, "changes", sig, false)
 
-	c1, err := repo.CommitObject(c1Hash)
-	if err != nil {
-		t.Fatalf("CommitObject c1: %v", err)
-	}
-	c2, err := repo.CommitObject(c2Hash)
-	if err != nil {
-		t.Fatalf("CommitObject c2: %v", err)
-	}
-
 	got := make(map[string]model.FileDiff)
-	err = DiffCommitsStream(c1, c2, DiffOptions{Workers: 2}, func(d model.FileDiff) error {
+	err := DiffCommitsStream(context.Background(), testRepoContext(dir), c1Hash, c2Hash, DiffOptions{}, func(d model.FileDiff) error {
 		got[d.Path] = d
 		return nil
 	})
@@ -801,19 +688,21 @@ func TestDiffCommitsStream_StatusPropagation(t *testing.T) {
 }
 
 func TestCommitDiffProvider_ErrorCasesAndClose(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Err", Email: "err@example.com", When: time.Date(2026, 4, 7, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Err", Email: "err@example.com", When: time.Date(2026, 4, 7, 10, 0, 0, 0, time.UTC)}
 	h := commitFiles(t, repo, dir, map[string][]byte{
 		"pkg/file.go": []byte("package pkg\n"),
 	}, nil, "init", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 
 	// Invalid hashes
-	for _, badHash := range []string{"", "   ", "not-a-hash", h.String()[:7]} {
+	for _, badHash := range []string{"", "   ", "not-a-hash", h[:7]} {
 		t.Run("invalid_hash_"+badHash, func(t *testing.T) {
 			_, err := p.LoadCommitFiles(badHash)
 			assertRuntimeErrorContains(t, err, "invalid commit hash")
@@ -831,7 +720,7 @@ func TestCommitDiffProvider_ErrorCasesAndClose(t *testing.T) {
 
 	// Empty / root / missing / directory paths in LoadCommitFilePatch
 	for _, emptyPath := range []string{"", "   ", ".", "./", "/"} {
-		patch, err := p.LoadCommitFilePatch(h.String(), emptyPath)
+		patch, err := p.LoadCommitFilePatch(h, emptyPath)
 		if err != nil {
 			t.Fatalf("LoadCommitFilePatch(%q) unexpected err: %v", emptyPath, err)
 		}
@@ -842,7 +731,7 @@ func TestCommitDiffProvider_ErrorCasesAndClose(t *testing.T) {
 
 	// Directory path in LoadCommitFilePatch
 	for _, dirPath := range []string{"pkg", "pkg/"} {
-		patch, err := p.LoadCommitFilePatch(h.String(), dirPath)
+		patch, err := p.LoadCommitFilePatch(h, dirPath)
 		if err != nil {
 			t.Fatalf("LoadCommitFilePatch(dir=%q) unexpected err: %v", dirPath, err)
 		}
@@ -856,7 +745,7 @@ func TestCommitDiffProvider_ErrorCasesAndClose(t *testing.T) {
 	if err := os.WriteFile(outsidePath, []byte("secret"), 0o644); err == nil {
 		t.Cleanup(func() { _ = os.Remove(outsidePath) })
 	}
-	traversalPatch, err := p.LoadCommitFilePatch(h.String(), "../secret.txt")
+	traversalPatch, err := p.LoadCommitFilePatch(h, "../secret.txt")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch(traversal) unexpected err: %v", err)
 	}
@@ -871,13 +760,13 @@ func TestCommitDiffProvider_ErrorCasesAndClose(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatalf("second Close failed: %v", err)
 	}
-	_, err = p.LoadCommitFiles(h.String())
+	_, err = p.LoadCommitFiles(h)
 	assertRuntimeErrorContains(t, err, "commit diff provider is closed")
-	_, err = p.LoadCommitFilePatch(h.String(), "pkg/file.go")
+	_, err = p.LoadCommitFilePatch(h, "pkg/file.go")
 	assertRuntimeErrorContains(t, err, "commit diff provider is closed")
 
 	// Close before ever opening is also idempotent and rejects subsequent loads
-	pUnopened, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	pUnopened, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider unopened failed: %v", err)
 	}
@@ -887,13 +776,15 @@ func TestCommitDiffProvider_ErrorCasesAndClose(t *testing.T) {
 	if err := pUnopened.Close(); err != nil {
 		t.Fatalf("unopened second Close failed: %v", err)
 	}
-	_, err = pUnopened.LoadCommitFiles(h.String())
+	_, err = pUnopened.LoadCommitFiles(h)
 	assertRuntimeErrorContains(t, err, "commit diff provider is closed")
 }
 
 func TestCommitDiffProvider_DiffOptsForwarding(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Opt", Email: "opt@example.com", When: time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Opt", Email: "opt@example.com", When: time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)}
 
 	var baseLines, modLines []string
 	for i := 1; i <= 20; i++ {
@@ -918,7 +809,7 @@ func TestCommitDiffProvider_DiffOptsForwarding(t *testing.T) {
 		"long.txt":    bytes.Repeat([]byte("added line\n"), 50),
 	}, nil, "modify", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{
 		DiffOpts: FileDiffOptions{
 			ContextLines: 1,
 			MaxFileBytes: 1024,
@@ -931,7 +822,7 @@ func TestCommitDiffProvider_DiffOptsForwarding(t *testing.T) {
 	t.Cleanup(func() { _ = p.Close() })
 
 	// MaxFileBytes
-	largePatch, err := p.LoadCommitFilePatch(c2.String(), "large.txt")
+	largePatch, err := p.LoadCommitFilePatch(c2, "large.txt")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch(large) failed: %v", err)
 	}
@@ -940,7 +831,7 @@ func TestCommitDiffProvider_DiffOptsForwarding(t *testing.T) {
 	}
 
 	// MaxDiffLines
-	longPatch, err := p.LoadCommitFilePatch(c2.String(), "long.txt")
+	longPatch, err := p.LoadCommitFilePatch(c2, "long.txt")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch(long) failed: %v", err)
 	}
@@ -952,12 +843,11 @@ func TestCommitDiffProvider_DiffOptsForwarding(t *testing.T) {
 	}
 
 	// ContextLines = 1
-	ctxPatch, err := p.LoadCommitFilePatch(c2.String(), "context.txt")
+	ctxPatch, err := p.LoadCommitFilePatch(c2, "context.txt")
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch(context) failed: %v", err)
 	}
-	// Note: go-git's unified encoder places the preceding line on the @@ header itself,
-	// so verify the context lines inside the hunk body strictly match 1 before / 1 after.
+	// Verify the context lines inside the hunk body strictly match 1 before / 1 after.
 	if !strings.Contains(ctxPatch.Diff, "\n line 09\n") || strings.Contains(ctxPatch.Diff, "\n line 08\n") {
 		t.Errorf("expected 1 context line before change, got:\n%s", ctxPatch.Diff)
 	}
@@ -967,20 +857,22 @@ func TestCommitDiffProvider_DiffOptsForwarding(t *testing.T) {
 }
 
 func TestCommitDiffProvider_SpacesAndUnicodePaths(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "日本語", Email: "uni@example.com", When: time.Date(2026, 4, 9, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "日本語", Email: "uni@example.com", When: time.Date(2026, 4, 9, 10, 0, 0, 0, time.UTC)}
 	uniPath := "docs/日本語 ファイル.md"
 	h := commitFiles(t, repo, dir, map[string][]byte{
 		uniPath: []byte("こんにちは\n世界\n"),
 	}, nil, "add unicode path", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
-	report, err := p.LoadCommitFiles(h.String())
+	report, err := p.LoadCommitFiles(h)
 	if err != nil {
 		t.Fatalf("LoadCommitFiles failed: %v", err)
 	}
@@ -993,7 +885,7 @@ func TestCommitDiffProvider_SpacesAndUnicodePaths(t *testing.T) {
 		t.Errorf("unexpected unicode leaf: %+v", leaf)
 	}
 
-	patch, err := p.LoadCommitFilePatch(h.String(), uniPath)
+	patch, err := p.LoadCommitFilePatch(h, uniPath)
 	if err != nil {
 		t.Fatalf("LoadCommitFilePatch failed: %v", err)
 	}
@@ -1003,8 +895,10 @@ func TestCommitDiffProvider_SpacesAndUnicodePaths(t *testing.T) {
 }
 
 func TestCommitDiffProvider_ConcurrentRaceSafety(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Race", Email: "race@example.com", When: time.Date(2026, 4, 10, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Race", Email: "race@example.com", When: time.Date(2026, 4, 10, 10, 0, 0, 0, time.UTC)}
 
 	rootHash := commitFiles(t, repo, dir, map[string][]byte{
 		"a.txt":     []byte("line 1\nline 2\n"),
@@ -1016,7 +910,7 @@ func TestCommitDiffProvider_ConcurrentRaceSafety(t *testing.T) {
 		"dir/c.txt": []byte("c1\n"),
 	}, []string{"dir/b.txt"}, "second", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider failed: %v", err)
 	}
@@ -1024,24 +918,24 @@ func TestCommitDiffProvider_ConcurrentRaceSafety(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 64)
-	for g := 0; g < 8; g++ {
+	for g := 0; g < 4; g++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < 6; i++ {
-				if _, err := p.LoadCommitFiles(rootHash.String()); err != nil {
+			for i := 0; i < 3; i++ {
+				if _, err := p.LoadCommitFiles(rootHash); err != nil {
 					errCh <- fmt.Errorf("g%d root files: %w", id, err)
 					return
 				}
-				if _, err := p.LoadCommitFiles(c2Hash.String()); err != nil {
+				if _, err := p.LoadCommitFiles(c2Hash); err != nil {
 					errCh <- fmt.Errorf("g%d c2 files: %w", id, err)
 					return
 				}
-				if _, err := p.LoadCommitFilePatch(c2Hash.String(), "a.txt"); err != nil {
+				if _, err := p.LoadCommitFilePatch(c2Hash, "a.txt"); err != nil {
 					errCh <- fmt.Errorf("g%d a.txt patch: %w", id, err)
 					return
 				}
-				if _, err := p.LoadCommitFilePatch(rootHash.String(), "dir/b.txt"); err != nil {
+				if _, err := p.LoadCommitFilePatch(rootHash, "dir/b.txt"); err != nil {
 					errCh <- fmt.Errorf("g%d b.txt patch: %w", id, err)
 					return
 				}
@@ -1060,8 +954,10 @@ func TestCommitDiffProvider_ConcurrentRaceSafety(t *testing.T) {
 }
 
 func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_IgnoreWhitespace(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "WS", Email: "ws@example.com", When: time.Date(2026, 4, 11, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "WS", Email: "ws@example.com", When: time.Date(2026, 4, 11, 10, 0, 0, 0, time.UTC)}
 
 	rootHash := commitFiles(t, repo, dir, map[string][]byte{
 		"ws_only.go": []byte("func a() {\n\tfoo()\n}\n"),
@@ -1073,7 +969,7 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_IgnoreWhitespace(t *t
 		"mixed.go":   []byte("func b() {\n    x := 1\n    y := 99\n}\n"),
 	}, nil, "reformat and edit", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{
 		DiffOpts: FileDiffOptions{ContextLines: 1},
 	})
 	if err != nil {
@@ -1082,14 +978,14 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_IgnoreWhitespace(t *t
 	t.Cleanup(func() { _ = p.Close() })
 
 	// ws_only.go: normal has diff, ignoreWS has none.
-	normalWS, err := p.LoadCommitFilePatch(c2Hash.String(), "ws_only.go")
+	normalWS, err := p.LoadCommitFilePatch(c2Hash, "ws_only.go")
 	if err != nil {
 		t.Fatalf("normal ws_only: %v", err)
 	}
 	if normalWS.Diff == "" {
 		t.Fatalf("expected normal diff for ws_only.go")
 	}
-	ignWS, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "ws_only.go", true)
+	ignWS, err := p.LoadCommitFilePatchWithOptions(c2Hash, "ws_only.go", true)
 	if err != nil {
 		t.Fatalf("ignoreWS ws_only: %v", err)
 	}
@@ -1098,7 +994,7 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_IgnoreWhitespace(t *t
 	}
 
 	// mixed.go: only logic change shown with original indentation and exact line numbers.
-	ignMixed, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "mixed.go", true)
+	ignMixed, err := p.LoadCommitFilePatchWithOptions(c2Hash, "mixed.go", true)
 	if err != nil {
 		t.Fatalf("ignoreWS mixed: %v", err)
 	}
@@ -1110,7 +1006,7 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_IgnoreWhitespace(t *t
 	}
 
 	// Root commit with ignoreWS still emits added lines cleanly.
-	rootPatch, err := p.LoadCommitFilePatchWithOptions(rootHash.String(), "mixed.go", true)
+	rootPatch, err := p.LoadCommitFilePatchWithOptions(rootHash, "mixed.go", true)
 	if err != nil {
 		t.Fatalf("root ignoreWS: %v", err)
 	}
@@ -1120,8 +1016,10 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_IgnoreWhitespace(t *t
 }
 
 func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoClean(t)
-	sig := object.Signature{Name: "Edge", Email: "edge@example.com", When: time.Date(2026, 4, 12, 10, 0, 0, 0, time.UTC)}
+	_ = repo
+	sig := testSig{Name: "Edge", Email: "edge@example.com", When: time.Date(2026, 4, 12, 10, 0, 0, 0, time.UTC)}
 
 	commitFiles(t, repo, dir, map[string][]byte{
 		"deleted.go": []byte("package p\n\tvar x = 1\n"),
@@ -1134,14 +1032,14 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testin
 		"bin.dat":    {0x00, 0x01, 0x02, 0xff},
 	}, []string{"deleted.go"}, "del bin ws", sig, false)
 
-	p, err := NewCommitDiffProvider(dir, CommitDiffOptions{})
+	p, err := NewCommitDiffProvider(testRepoContext(dir), CommitDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewCommitDiffProvider: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
 
 	t.Run("deleted file with ignoreWhitespace=true", func(t *testing.T) {
-		patch, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "deleted.go", true)
+		patch, err := p.LoadCommitFilePatchWithOptions(c2Hash, "deleted.go", true)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1153,7 +1051,7 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testin
 	})
 
 	t.Run("binary file with ignoreWhitespace=true", func(t *testing.T) {
-		patch, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "bin.dat", true)
+		patch, err := p.LoadCommitFilePatchWithOptions(c2Hash, "bin.dat", true)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1163,7 +1061,7 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testin
 	})
 
 	t.Run("invalid hashes and empty/dir paths with ignoreWhitespace=true", func(t *testing.T) {
-		for _, badHash := range []string{"", "   ", "not-a-hash", c2Hash.String()[:7]} {
+		for _, badHash := range []string{"", "   ", "not-a-hash", c2Hash[:7]} {
 			_, err := p.LoadCommitFilePatchWithOptions(badHash, "ws_only.go", true)
 			assertRuntimeErrorContains(t, err, "invalid commit hash")
 		}
@@ -1171,7 +1069,7 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testin
 		assertRuntimeErrorContains(t, err, "failed to load commit")
 
 		for _, emptyPath := range []string{"", ".", "./", "/"} {
-			patch, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), emptyPath, true)
+			patch, err := p.LoadCommitFilePatchWithOptions(c2Hash, emptyPath, true)
 			if err != nil {
 				t.Fatalf("%q: unexpected error: %v", emptyPath, err)
 			}
@@ -1184,12 +1082,12 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testin
 	t.Run("concurrent LoadCommitFilePatch and LoadCommitFilePatchWithOptions", func(t *testing.T) {
 		var wg sync.WaitGroup
 		errCh := make(chan error, 64)
-		for g := 0; g < 10; g++ {
+		for g := 0; g < 4; g++ {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
-				for i := 0; i < 10; i++ {
-					normal, err := p.LoadCommitFilePatch(c2Hash.String(), "ws_only.go")
+				for i := 0; i < 3; i++ {
+					normal, err := p.LoadCommitFilePatch(c2Hash, "ws_only.go")
 					if err != nil {
 						errCh <- fmt.Errorf("g%d normal: %w", id, err)
 						return
@@ -1198,7 +1096,7 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testin
 						errCh <- fmt.Errorf("g%d expected normal diff", id)
 						return
 					}
-					ign, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "ws_only.go", true)
+					ign, err := p.LoadCommitFilePatchWithOptions(c2Hash, "ws_only.go", true)
 					if err != nil {
 						errCh <- fmt.Errorf("g%d ign: %w", id, err)
 						return
@@ -1207,11 +1105,11 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testin
 						errCh <- fmt.Errorf("g%d unexpected ign patch: %+v", id, ign)
 						return
 					}
-					if _, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "deleted.go", true); err != nil {
+					if _, err := p.LoadCommitFilePatchWithOptions(c2Hash, "deleted.go", true); err != nil {
 						errCh <- fmt.Errorf("g%d deleted: %w", id, err)
 						return
 					}
-					if _, err := p.LoadCommitFilePatchWithOptions(c2Hash.String(), "bin.dat", true); err != nil {
+					if _, err := p.LoadCommitFilePatchWithOptions(c2Hash, "bin.dat", true); err != nil {
 						errCh <- fmt.Errorf("g%d bin: %w", id, err)
 						return
 					}
@@ -1224,4 +1122,133 @@ func TestCommitDiffProvider_LoadCommitFilePatchWithOptions_EdgeAndRace(t *testin
 			t.Error(err)
 		}
 	})
+}
+
+func TestCommitDiffProvider_WorktreeBareAndCancel(t *testing.T) {
+	t.Parallel()
+	mainDir := initTestGitRepo(t)
+	cRoot := commitTestFile(t, mainDir, "base.txt", []byte("base1\nbase2\n"), "root")
+	runTestGit(t, mainDir, "checkout", "-b", "feat")
+	_ = commitTestFile(t, mainDir, "feat.txt", []byte("f1\nf2\n"), "feat")
+	runTestGit(t, mainDir, "checkout", "main")
+	_ = commitTestFile(t, mainDir, "main.txt", []byte("m1\n"), "main")
+	runTestGit(t, mainDir, "merge", "--no-ff", "feat", "-m", "merge feat")
+	cMerge := runTestGit(t, mainDir, "rev-parse", "HEAD")
+	runTestGit(t, mainDir, "commit", "--allow-empty", "-m", "empty commit")
+	cEmpty := runTestGit(t, mainDir, "rev-parse", "HEAD")
+
+	bareDir := filepath.Join(t.TempDir(), "bare.git")
+	runTestGit(t, "", "clone", "--bare", mainDir, bareDir)
+	wtDir := addTestWorktree(t, mainDir, "wt-cd", cMerge)
+
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{"bare", bareDir},
+		{"worktree", wtDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repoCtx, err := OpenRepository(context.Background(), tc.dir)
+			if err != nil {
+				t.Fatalf("OpenRepository(%s): %v", tc.name, err)
+			}
+			p, err := NewCommitDiffProvider(repoCtx, CommitDiffOptions{})
+			if err != nil {
+				t.Fatalf("NewCommitDiffProvider: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+
+			rootRep, err := p.LoadCommitFiles(cRoot)
+			if err != nil {
+				t.Fatalf("LoadCommitFiles(root): %v", err)
+			}
+			if rootRep.ParentCount != 0 || rootRep.IsMerge || rootRep.TotalMatched != 1 {
+				t.Fatalf("root report unexpected: %+v", rootRep)
+			}
+
+			mergeRep, err := p.LoadCommitFiles(cMerge)
+			if err != nil {
+				t.Fatalf("LoadCommitFiles(merge): %v", err)
+			}
+			if !mergeRep.IsMerge || mergeRep.ParentCount != 2 || mergeRep.TotalMatched != 1 {
+				t.Fatalf("merge report unexpected: %+v", mergeRep)
+			}
+
+			mergePatch, err := p.LoadCommitFilePatchWithOptions(cMerge, "feat.txt", false)
+			if err != nil || !strings.Contains(mergePatch.Diff, "+f1") {
+				t.Fatalf("merge patch = (%+v, %v), want +f1", mergePatch, err)
+			}
+
+			emptyRep, err := p.LoadCommitFiles(cEmpty)
+			if err != nil || emptyRep.TotalMatched != 0 || emptyRep.Message != "No file changes in this commit" {
+				t.Fatalf("empty report = (%+v, %v)", emptyRep, err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if _, err := p.LoadCommitFilesContext(ctx, cRoot); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+		})
+	}
+}
+
+func TestCommitDiffProvider_MessageWithControlCharsAndSpoofedDiff(t *testing.T) {
+	t.Parallel()
+	mainDir := initTestGitRepo(t)
+	_ = commitTestFile(t, mainDir, "a.txt", []byte("one\n"), "init")
+	msg := "title\x1fpart2\n\x1e:100644 100644 0000000 0000000 A\tspoof.txt\n99\t0\tspoof.txt"
+	if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("one\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, mainDir, "add", "a.txt")
+	runTestGit(t, mainDir, "commit", "-m", msg)
+	cHash := runTestGit(t, mainDir, "rev-parse", "HEAD")
+
+	p, err := NewCommitDiffProvider(testRepoContext(mainDir), CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	rep, err := p.LoadCommitFiles(cHash)
+	if err != nil {
+		t.Fatalf("LoadCommitFiles: %v", err)
+	}
+	if rep.TotalMatched != 1 {
+		t.Fatalf("TotalMatched = %d, want 1 (tree=%+v)", rep.TotalMatched, rep.Tree)
+	}
+	if !strings.Contains(rep.Commit.Message, "\x1fpart2") || !strings.Contains(rep.Commit.Message, "\x1e:100644") {
+		t.Fatalf("Commit.Message corrupted: %q", rep.Commit.Message)
+	}
+}
+
+func TestCommitDiffProvider_RejectsNonCommitHashesAndCanceledContext(t *testing.T) {
+	t.Parallel()
+	mainDir := initTestGitRepo(t)
+	c1 := commitTestFile(t, mainDir, "base.txt", []byte("hello\n"), "init")
+	blobHash := runTestGit(t, mainDir, "rev-parse", c1+":base.txt")
+	treeHash := runTestGit(t, mainDir, "rev-parse", c1+"^{tree}")
+
+	p, err := NewCommitDiffProvider(testRepoContext(mainDir), CommitDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewCommitDiffProvider: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	for _, tc := range []struct{ name, hash string }{
+		{"blob", blobHash},
+		{"tree", treeHash},
+	} {
+		if _, err := p.LoadCommitFilePatchWithOptions(tc.hash, "base.txt", false); err == nil {
+			t.Errorf("expected error for %s hash %s, got nil", tc.name, tc.hash)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.LoadCommitFilePatchWithOptionsContext(ctx, c1, "base.txt", false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
 }

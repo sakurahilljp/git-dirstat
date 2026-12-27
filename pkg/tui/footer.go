@@ -206,8 +206,8 @@ func (m *AppModel) renderFooter() string {
 		})
 	}
 
-	blameEnabled := m.opts.BlameLoader != nil && m.opts.DiffLoader != nil
-	logEnabled := m.opts.LogLoader != nil
+	blameEnabled := m.hasBlameLoader() && m.opts.DiffLoader != nil
+	logEnabled := m.hasLogLoader()
 
 	if m.focus == focusDetail {
 		statusLine, hints := m.detailFooterParts(blameEnabled, logEnabled)
@@ -405,7 +405,7 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 	if m.threshold != thresholdOff {
 		statusParts = append(statusParts, fmt.Sprintf("Min: %s (%d hidden)", m.threshold.Label(), m.thresholdHiddenFiles))
 	}
-	if m.opts.RiskLoader != nil {
+	if m.hasRiskLoader() {
 		if m.riskLoading && m.isRiskActive() {
 			statusParts = append(statusParts, "Analyzing risk...")
 		} else if m.riskMode == riskModeBadge {
@@ -433,7 +433,7 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 		footerHint{text: "[p] %", priority: 3},
 		footerHint{text: "[g] Graph", priority: 3},
 	)
-	if m.opts.RiskLoader != nil {
+	if m.hasRiskLoader() {
 		switch m.riskMode {
 		case riskModeBadge:
 			hints = append(hints, footerHint{text: "[c] Risk:badge", priority: 1})

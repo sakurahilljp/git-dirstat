@@ -2,96 +2,185 @@ package test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/cmd"
 	"github.com/sakurahilljp/git-dirstat/pkg/gitutil"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
-func setupTestRepo(t *testing.T) (string, *git.Repository) {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "git-dirstat-e2e-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
-	}
+var (
+	sharedTestBinPath     string
+	sharedRepoTemplateDir string
+)
 
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
-		t.Fatalf("failed to init repo: %v", err)
-	}
-
-	return dir, repo
+func TestMain(m *testing.M) {
+	os.Exit(runE2ETests(m))
 }
 
-func commitFile(t *testing.T, repo *git.Repository, dir, relPath, content string, msg string) plumbing.Hash {
-	t.Helper()
-	fullPath := filepath.Join(dir, relPath)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
-		t.Fatalf("failed to mkdir: %v", err)
-	}
-	if err := os.WriteFile(fullPath, []byte(content), 0644); err != nil {
-		t.Fatalf("failed to write file: %v", err)
-	}
-
-	wt, err := repo.Worktree()
+func runE2ETests(m *testing.M) int {
+	tmpDir, err := os.MkdirTemp("", "git-dirstat-e2e-*")
 	if err != nil {
-		t.Fatalf("failed to get worktree: %v", err)
+		fmt.Fprintf(os.Stderr, "failed to create temp dir: %v\n", err)
+		return 1
 	}
-	if _, err := wt.Add(relPath); err != nil {
-		t.Fatalf("failed to add file: %v", err)
-	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	hash, err := wt.Commit(msg, &git.CommitOptions{
-		Author: &object.Signature{
-			Name:  "Test User",
-			Email: "test@example.com",
-			When:  time.Now(),
-		},
-	})
-	if err != nil {
-		t.Fatalf("failed to commit: %v", err)
-	}
-	return hash
-}
-
-func runCmdInDir(dir string, args ...string) (string, error) {
-	origDir, _ := os.Getwd()
-	_ = os.Chdir(dir)
-	defer func() { _ = os.Chdir(origDir) }()
-
-	root := cmd.NewRootCommand()
-	var outBuf bytes.Buffer
-	root.SetOut(&outBuf)
-	root.SetArgs(args)
-
-	err := root.Execute()
-	return outBuf.String(), err
-}
-
-func buildTestBinary(t *testing.T) string {
-	t.Helper()
 	binName := "git-dirstat"
 	if runtime.GOOS == "windows" {
 		binName += ".exe"
 	}
-	binPath := filepath.Join(t.TempDir(), binName)
+	binPath := filepath.Join(tmpDir, binName)
 	buildCmd := exec.Command("go", "build", "-o", binPath, "..")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("failed to build test binary: %v\nOutput: %s", err, out)
+		fmt.Fprintf(os.Stderr, "failed to build test binary: %v\nOutput: %s\n", err, out)
+		return 1
 	}
-	return binPath
+	sharedTestBinPath = binPath
+
+	tplDir := filepath.Join(tmpDir, "repo-tpl")
+	initCmd := exec.Command("git", "init", "-q", tplDir)
+	initCmd.Env = append(os.Environ(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	)
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to init template repo: %v\nOutput: %s\n", err, out)
+		return 1
+	}
+	if err := os.WriteFile(filepath.Join(tplDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write template HEAD: %v\n", err)
+		return 1
+	}
+	sharedRepoTemplateDir = tplDir
+
+	return m.Run()
+}
+
+func copyDirContents(t *testing.T, src, dst string) {
+	t.Helper()
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatalf("failed to read template dir %s: %v", src, err)
+	}
+	for _, d := range entries {
+		srcPath := filepath.Join(src, d.Name())
+		dstPath := filepath.Join(dst, d.Name())
+		if d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				t.Fatalf("failed to stat template dir %s: %v", srcPath, err)
+			}
+			perm := info.Mode().Perm()
+			if perm == 0 {
+				perm = 0o755
+			}
+			if err := os.MkdirAll(dstPath, perm); err != nil {
+				t.Fatalf("failed to mkdir %s: %v", dstPath, err)
+			}
+			copyDirContents(t, srcPath, dstPath)
+			continue
+		}
+		info, err := d.Info()
+		if err != nil {
+			t.Fatalf("failed to stat template file %s: %v", srcPath, err)
+		}
+		data, err := os.ReadFile(srcPath)
+		if err != nil {
+			t.Fatalf("failed to read template file %s: %v", srcPath, err)
+		}
+		if err := os.WriteFile(dstPath, data, info.Mode().Perm()); err != nil {
+			t.Fatalf("failed to write %s: %v", dstPath, err)
+		}
+	}
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	fullArgs := []string{
+		"--no-pager",
+		"-c", "commit.gpgsign=false",
+		"-c", "tag.gpgsign=false",
+		"-c", "core.autocrlf=false",
+	}
+	if dir != "" {
+		fullArgs = append(fullArgs, "-C", dir)
+	}
+	fullArgs = append(fullArgs, args...)
+	c := exec.Command("git", fullArgs...)
+	c.Env = append(os.Environ(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=Test User",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test User",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	var stdout, stderr bytes.Buffer
+	c.Stdout = &stdout
+	c.Stderr = &stderr
+	if err := c.Run(); err != nil {
+		t.Fatalf("git %s failed: %v\nstderr: %s", strings.Join(args, " "), err, stderr.String())
+	}
+	return strings.TrimSpace(stdout.String())
+}
+
+func setupTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	copyDirContents(t, sharedRepoTemplateDir, dir)
+	return dir
+}
+
+func commitFile(t *testing.T, dir, relPath, content string, msg string) string {
+	t.Helper()
+	fullPath := filepath.Join(dir, relPath)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatalf("failed to mkdir: %v", err)
+	}
+	if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("failed to write file: %v", err)
+	}
+	runTestGit(t, dir, "add", "--", relPath)
+	runTestGit(t, dir, "commit", "-m", msg)
+	return runTestGit(t, dir, "rev-parse", "HEAD")
+}
+
+func runCmdInDir(dir string, args ...string) (string, error) {
+	c := exec.Command(sharedTestBinPath, args...)
+	c.Dir = dir
+	var stdout, stderr bytes.Buffer
+	c.Stdout = &stdout
+	c.Stderr = &stderr
+	err := c.Run()
+	if err == nil {
+		return stdout.String(), nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return stdout.String(), &model.ExitCodeError{
+			Code: exitErr.ExitCode(),
+			Err:  errors.New(strings.TrimSpace(stderr.String())),
+		}
+	}
+	return stdout.String(), err
+}
+
+func buildTestBinary(t *testing.T) string {
+	t.Helper()
+	if sharedTestBinPath == "" {
+		t.Fatal("shared test binary not initialized")
+	}
+	return sharedTestBinPath
 }
 
 func runBinaryInDir(t *testing.T, binPath, dir string, args ...string) (string, string, int) {
@@ -113,35 +202,31 @@ func runBinaryInDir(t *testing.T, binPath, dir string, args ...string) (string, 
 }
 
 func TestE2E_Comprehensive(t *testing.T) {
-	dir, repo := setupTestRepo(t)
-	defer os.RemoveAll(dir)
+	t.Parallel()
+	dir := setupTestRepo(t)
 
 	// Initial commit (c1) on main branch
-	c1 := commitFile(t, repo, dir, "src/components/button.tsx", "line 1\nline 2\nline 3\n", "initial button")
-	commitFile(t, repo, dir, "src/index.ts", "import button\n", "initial index")
-	commitFile(t, repo, dir, "README.md", "# Project\n", "initial readme")
+	c1 := commitFile(t, dir, "src/components/button.tsx", "line 1\nline 2\nline 3\n", "initial button")
+	commitFile(t, dir, "src/index.ts", "import button\n", "initial index")
+	commitFile(t, dir, "README.md", "# Project\n", "initial readme")
 	_ = c1
 
-	// Create branch "feature" from c1
-	wt, _ := repo.Worktree()
-	featureBranch := plumbing.NewBranchReferenceName("feature")
-	headRef, _ := repo.Head()
-	_ = repo.Storer.SetReference(plumbing.NewReferenceFromStrings(featureBranch.String(), headRef.Hash().String()))
+	// Create branch "feature" at HEAD
+	headHash := runTestGit(t, dir, "rev-parse", "HEAD")
+	runTestGit(t, dir, "branch", "feature", headHash)
 
 	// On main: commit c2
-	c2 := commitFile(t, repo, dir, "src/services/api.ts", "line 1\nline 2\n", "add service on main")
+	c2 := commitFile(t, dir, "src/services/api.ts", "line 1\nline 2\n", "add service on main")
 
 	// Checkout feature branch and commit c3
-	_ = wt.Checkout(&git.CheckoutOptions{
-		Branch: featureBranch,
-	})
-	c3 := commitFile(t, repo, dir, "src/components/modal.tsx", "modal 1\nmodal 2\nmodal 3\n", "add modal on feature")
+	runTestGit(t, dir, "checkout", "feature")
+	c3 := commitFile(t, dir, "src/components/modal.tsx", "modal 1\nmodal 2\nmodal 3\n", "add modal on feature")
 	_ = c3
 
 	// 1. Three-dot range (main...feature): common ancestor is c1. Diff c1 vs feature (c3).
 	// Expect modal.tsx to be present in diff, but api.ts should NOT be present.
 	t.Run("three-dot range", func(t *testing.T) {
-		out, err := runCmdInDir(dir, c2.String()[:7]+"...feature", "-t", "src/", "-f", "json")
+		out, err := runCmdInDir(dir, c2[:7]+"...feature", "-t", "src/", "-f", "json")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -171,8 +256,8 @@ func TestE2E_Comprehensive(t *testing.T) {
 
 		// Create a new file and stage it (staged change)
 		stagedFile := filepath.Join(dir, "src/staged.ts")
-		_ = os.WriteFile(stagedFile, []byte("export const a = 1;\n"), 0644)
-		_, _ = wt.Add("src/staged.ts")
+		_ = os.WriteFile(stagedFile, []byte("export const a = 1;\n"), 0o644)
+		runTestGit(t, dir, "add", "--", "src/staged.ts")
 
 		// Create an untracked file (should be ignored)
 		untrackedFile := filepath.Join(dir, "src/untracked.ts")
@@ -252,24 +337,17 @@ func TestE2E_Comprehensive(t *testing.T) {
 		}
 	})
 
-	t.Run("exit code 2 on negative workers", func(t *testing.T) {
-		for _, tc := range []struct {
-			args    []string
-			wantMsg string
-		}{
-			{args: []string{"--workers", "-1"}, wantMsg: "workers must be non-negative, got -1"},
-			{args: []string{"-W", "-100"}, wantMsg: "workers must be non-negative, got -100"},
+	t.Run("removed workers flag rejected", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"--workers", "2"},
+			{"-W", "2"},
 		} {
-			_, err := runCmdInDir(dir, tc.args...)
+			_, err := runCmdInDir(dir, args...)
 			if err == nil {
-				t.Fatalf("args %v: expected error, got nil", tc.args)
+				t.Fatalf("args %v: expected error, got nil", args)
 			}
-			var exitErr *model.ExitCodeError
-			if !errors.As(err, &exitErr) || exitErr.Code != 2 {
-				t.Errorf("args %v: expected exit code 2, got %v", tc.args, err)
-			}
-			if !strings.Contains(err.Error(), tc.wantMsg) {
-				t.Errorf("args %v: error = %q, want substring %q", tc.args, err.Error(), tc.wantMsg)
+			if !strings.Contains(err.Error(), "unknown") {
+				t.Errorf("args %v: error = %q, want unknown flag error", args, err.Error())
 			}
 		}
 	})
@@ -291,39 +369,16 @@ func TestE2E_Comprehensive(t *testing.T) {
 
 	// 7. Git Worktree Support
 	t.Run("worktree support", func(t *testing.T) {
-		wtDir := t.TempDir()
-		wtGitDir := filepath.Join(dir, ".git", "worktrees", "wt-e2e")
-		if err := os.MkdirAll(wtGitDir, 0755); err != nil {
-			t.Fatalf("failed to mkdir worktree git dir: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0644); err != nil {
-			t.Fatalf("failed to write worktree .git file: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0644); err != nil {
-			t.Fatalf("failed to write commondir: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(wtGitDir, "gitdir"), []byte(filepath.Join(wtDir, ".git")+"\n"), 0644); err != nil {
-			t.Fatalf("failed to write gitdir: %v", err)
-		}
-		headRef, err := repo.Head()
-		if err != nil {
-			t.Fatalf("failed to get head ref: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte("ref: "+headRef.Name().String()+"\n"), 0644); err != nil {
-			t.Fatalf("failed to write HEAD: %v", err)
-		}
+		wtDir := filepath.Join(t.TempDir(), "wt-e2e")
+		runTestGit(t, dir, "worktree", "add", "--detach", wtDir, "HEAD")
 
-		// Open repo from wtDir and checkout HEAD to populate the worktree
-		wtCtx, err := gitutil.OpenRepository(wtDir)
+		// Open repo from wtDir
+		wtCtx, err := gitutil.OpenRepository(context.Background(), wtDir)
 		if err != nil {
 			t.Fatalf("failed to open worktree repo: %v", err)
 		}
-		wtObj, err := wtCtx.Repo.Worktree()
-		if err != nil {
-			t.Fatalf("failed to get worktree: %v", err)
-		}
-		if err := wtObj.Checkout(&git.CheckoutOptions{Force: true}); err != nil {
-			t.Fatalf("failed to checkout worktree: %v", err)
+		if !wtCtx.HasWorkTree || wtCtx.IsBare {
+			t.Fatalf("expected worktree context HasWorkTree=true, IsBare=false, got %+v", wtCtx)
 		}
 
 		// Modify a tracked file in the worktree directory
@@ -355,7 +410,7 @@ func TestE2E_Comprehensive(t *testing.T) {
 		defer os.Remove(ignoreFile)
 
 		// Compare c1..feature with --exclude-from .dirstatignore
-		out, err := runCmdInDir(dir, c1.String()[:7]+"..feature", "--exclude-from", ".dirstatignore", "-f", "json")
+		out, err := runCmdInDir(dir, c1[:7]+"..feature", "--exclude-from", ".dirstatignore", "-f", "json")
 		if err != nil {
 			t.Fatalf("runCmdInDir failed: %v", err)
 		}
@@ -381,7 +436,7 @@ func TestE2E_Comprehensive(t *testing.T) {
 
 	t.Run("percent_graph_stat", func(t *testing.T) {
 		// Test --percent flag
-		rangeArg := c1.String()[:7] + "..feature"
+		rangeArg := c1[:7] + "..feature"
 		outPercent, err := runCmdInDir(dir, rangeArg, "--percent")
 		if err != nil {
 			t.Fatalf("runCmdInDir with --percent failed: %v", err)
@@ -450,18 +505,18 @@ func TestE2E_Comprehensive(t *testing.T) {
 }
 
 func TestE2E_AutoLoadIgnoreFile(t *testing.T) {
-	dir, repo := setupTestRepo(t)
-	defer os.RemoveAll(dir)
+	t.Parallel()
+	dir := setupTestRepo(t)
 
-	c1 := commitFile(t, repo, dir, "README.md", "# Base\n", "base commit")
-	commitFile(t, repo, dir, "src/app/main.go", "package app\nfunc main() {}\n", "add app")
-	commitFile(t, repo, dir, "src/gen/generated.go", "package gen\nvar x = 1\n", "add gen")
-	commitFile(t, repo, dir, "src/sub/keep.go", "package sub\nfunc keep() {}\n", "add sub keep")
-	commitFile(t, repo, dir, "src/sub/skip.tmp", "temp line 1\n", "add sub tmp")
-	commitFile(t, repo, dir, "vendor/lib/lib.go", "package lib\nfunc lib() {}\n", "add vendor lib")
-	c2 := commitFile(t, repo, dir, "docs/guide/page.md", "# Guide\nline 2\n", "add docs guide")
+	c1 := commitFile(t, dir, "README.md", "# Base\n", "base commit")
+	commitFile(t, dir, "src/app/main.go", "package app\nfunc main() {}\n", "add app")
+	commitFile(t, dir, "src/gen/generated.go", "package gen\nvar x = 1\n", "add gen")
+	commitFile(t, dir, "src/sub/keep.go", "package sub\nfunc keep() {}\n", "add sub keep")
+	commitFile(t, dir, "src/sub/skip.tmp", "temp line 1\n", "add sub tmp")
+	commitFile(t, dir, "vendor/lib/lib.go", "package lib\nfunc lib() {}\n", "add vendor lib")
+	c2 := commitFile(t, dir, "docs/guide/page.md", "# Guide\nline 2\n", "add docs guide")
 
-	rangeArg := c1.String()[:7] + ".." + c2.String()[:7]
+	rangeArg := c1[:7] + ".." + c2[:7]
 	subDir := filepath.Join(dir, "src", "sub")
 
 	writeTempFile := func(t *testing.T, path, content string) {
@@ -740,24 +795,24 @@ func TestE2E_AutoLoadIgnoreFile(t *testing.T) {
 }
 
 func TestE2E_GitignoreExcludeSyntax(t *testing.T) {
-	dir, repo := setupTestRepo(t)
-	defer os.RemoveAll(dir)
+	t.Parallel()
+	dir := setupTestRepo(t)
 
-	c1 := commitFile(t, repo, dir, "README.md", "# Base\n", "base commit")
-	commitFile(t, repo, dir, "vendor/drop.go", "package vendor\n", "vendor drop")
-	commitFile(t, repo, dir, "vendor/keep.go", "package vendor\n", "vendor keep")
-	commitFile(t, repo, dir, "pkg/vendor/nested.go", "package vendor\n", "nested vendor")
-	commitFile(t, repo, dir, "src/main.go", "package src\n", "src main")
-	commitFile(t, repo, dir, "src/sub/deep.go", "package sub\n", "src sub deep")
-	commitFile(t, repo, dir, "a/b/c/match1.go", "package c\n", "b/c match 1")
-	commitFile(t, repo, dir, "x/b/y/b/c/match2.go", "package c\n", "b/c match 2")
-	commitFile(t, repo, dir, "app.js", "console.log(1)\n", "app js")
-	commitFile(t, repo, dir, "app.ts", "export {}\n", "app ts")
-	commitFile(t, repo, dir, "app.{js,ts}", "literal\n", "app literal braces")
-	commitFile(t, repo, dir, "#hash.txt", "hash\n", "hash file")
-	c2 := commitFile(t, repo, dir, "!bang.txt", "bang\n", "bang file")
+	c1 := commitFile(t, dir, "README.md", "# Base\n", "base commit")
+	commitFile(t, dir, "vendor/drop.go", "package vendor\n", "vendor drop")
+	commitFile(t, dir, "vendor/keep.go", "package vendor\n", "vendor keep")
+	commitFile(t, dir, "pkg/vendor/nested.go", "package vendor\n", "nested vendor")
+	commitFile(t, dir, "src/main.go", "package src\n", "src main")
+	commitFile(t, dir, "src/sub/deep.go", "package sub\n", "src sub deep")
+	commitFile(t, dir, "a/b/c/match1.go", "package c\n", "b/c match 1")
+	commitFile(t, dir, "x/b/y/b/c/match2.go", "package c\n", "b/c match 2")
+	commitFile(t, dir, "app.js", "console.log(1)\n", "app js")
+	commitFile(t, dir, "app.ts", "export {}\n", "app ts")
+	commitFile(t, dir, "app.{js,ts}", "literal\n", "app literal braces")
+	commitFile(t, dir, "#hash.txt", "hash\n", "hash file")
+	c2 := commitFile(t, dir, "!bang.txt", "bang\n", "bang file")
 
-	rangeArg := c1.String()[:7] + ".." + c2.String()[:7]
+	rangeArg := c1[:7] + ".." + c2[:7]
 
 	runJSON := func(t *testing.T, args ...string) model.Report {
 		t.Helper()
@@ -908,12 +963,11 @@ func TestE2E_GitignoreExcludeSyntax(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("Windows strips trailing spaces from filenames")
 		}
-		spaceDir, spaceRepo := setupTestRepo(t)
-		defer os.RemoveAll(spaceDir)
+		spaceDir := setupTestRepo(t)
 
-		s1 := commitFile(t, spaceRepo, spaceDir, "README.md", "# Base\n", "base commit")
-		s2 := commitFile(t, spaceRepo, spaceDir, "trailing ", "space\n", "trailing space file")
-		spaceRange := s1.String()[:7] + ".." + s2.String()[:7]
+		s1 := commitFile(t, spaceDir, "README.md", "# Base\n", "base commit")
+		s2 := commitFile(t, spaceDir, "trailing ", "space\n", "trailing space file")
+		spaceRange := s1[:7] + ".." + s2[:7]
 
 		runSpaceJSON := func(args ...string) model.Report {
 			t.Helper()
@@ -943,8 +997,8 @@ func TestE2E_GitignoreExcludeSyntax(t *testing.T) {
 }
 
 func TestE2E_BlameDateFlagRemoved(t *testing.T) {
-	dir, _ := setupTestRepo(t)
-	defer os.RemoveAll(dir)
+	t.Parallel()
+	dir := setupTestRepo(t)
 
 	binPath := buildTestBinary(t)
 
@@ -974,4 +1028,82 @@ func TestE2E_BlameDateFlagRemoved(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestE2E_TargetPathspecAndExcludes(t *testing.T) {
+	t.Parallel()
+	dir := setupTestRepo(t)
+
+	base := commitFile(t, dir, "base.txt", "base\n", "base")
+	commitFile(t, dir, "src/api/keep.go", "package api\n", "api keep")
+	commitFile(t, dir, "src/api/drop.go", "package api\n", "api drop")
+	commitFile(t, dir, "src/api/gen/reinclude.go", "package gen\n", "api reinclude")
+	commitFile(t, dir, "src/api2/sibling.go", "package api2\n", "sibling")
+	head := commitFile(t, dir, "dir[1]/item.go", "package bracket\n", "bracket")
+
+	// Auto-loaded .git-dirstat-ignore excludes drop.go and gen/
+	if err := os.WriteFile(filepath.Join(dir, cmd.DefaultIgnoreFileName), []byte("drop.go\ngen/\n"), 0o644); err != nil {
+		t.Fatalf("write ignore file: %v", err)
+	}
+
+	runJSON := func(args ...string) model.Report {
+		t.Helper()
+		out, err := runCmdInDir(dir, args...)
+		if err != nil {
+			t.Fatalf("args %v failed: %v\nOutput: %s", args, err, out)
+		}
+		var rep model.Report
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("parse json: %v\nOutput: %s", err, out)
+		}
+		return rep
+	}
+
+	assertEntryFiles := func(want map[string]int, entries []model.Entry, label string) {
+		t.Helper()
+		if len(entries) != len(want) {
+			t.Errorf("%s len(Entries) = %d, want %d (entries=%v)", label, len(entries), len(want), entries)
+		}
+		for _, e := range entries {
+			wantFiles, ok := want[e.Path]
+			if !ok {
+				t.Errorf("%s unexpected entry path %q (entries=%v)", label, e.Path, entries)
+				continue
+			}
+			if e.Files != wantFiles {
+				t.Errorf("%s entry %q Files = %d, want %d", label, e.Path, e.Files, wantFiles)
+			}
+		}
+	}
+
+	// Commit diff with -t src/api + auto-loaded ignore + CLI -e negation
+	rep := runJSON(base+".."+head, "-t", "src/api", "-e", "!src/api/gen/reinclude.go", "-f", "json", "-d", "2")
+	if rep.Summary.TotalFiles != 2 {
+		t.Errorf("commit diff -t src/api TotalFiles = %d, want 2 (entries=%v)", rep.Summary.TotalFiles, rep.Entries)
+	}
+	assertEntryFiles(map[string]int{"src/api/": 1, "src/api/gen/": 1}, rep.Entries, "commit diff -t src/api")
+
+	// Commit diff with glob-meta directory fallback
+	repMeta := runJSON(base+".."+head, "-t", "dir[1]", "-f", "json")
+	if repMeta.Summary.TotalFiles != 1 {
+		t.Errorf("commit diff -t dir[1] TotalFiles = %d, want 1 (entries=%v)", repMeta.Summary.TotalFiles, repMeta.Entries)
+	}
+	assertEntryFiles(map[string]int{"dir[1]/": 1}, repMeta.Entries, "commit diff -t dir[1]")
+
+	// Working tree diff with -t src/api + excludes + sibling edit
+	for _, rel := range []string{"src/api/keep.go", "src/api/drop.go", "src/api/gen/reinclude.go", "src/api2/sibling.go", "dir[1]/item.go"} {
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte("updated\nline2\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	wtRep := runJSON("-t", "src/api", "-e", "!src/api/gen/reinclude.go", "-f", "json", "-d", "2")
+	if wtRep.Summary.TotalFiles != 2 {
+		t.Errorf("WT diff -t src/api TotalFiles = %d, want 2 (entries=%v)", wtRep.Summary.TotalFiles, wtRep.Entries)
+	}
+	assertEntryFiles(map[string]int{"src/api/": 1, "src/api/gen/": 1}, wtRep.Entries, "WT diff -t src/api")
+	wtMeta := runJSON("-t", "dir[1]", "-f", "json")
+	if wtMeta.Summary.TotalFiles != 1 {
+		t.Errorf("WT diff -t dir[1] TotalFiles = %d, want 1 (entries=%v)", wtMeta.Summary.TotalFiles, wtMeta.Entries)
+	}
+	assertEntryFiles(map[string]int{"dir[1]/": 1}, wtMeta.Entries, "WT diff -t dir[1]")
 }

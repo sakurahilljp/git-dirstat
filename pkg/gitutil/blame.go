@@ -1,28 +1,33 @@
 package gitutil
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"sync"
+	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/utils/diff"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
-	"github.com/sergi/go-diff/diffmatchpatch"
 )
 
 const (
 	// DefaultMaxBlameFileBytes is the default maximum file size (in bytes) for running blame.
-	DefaultMaxBlameFileBytes = 1 * 1024 * 1024 // 1 MiB
+	DefaultMaxBlameFileBytes = 4 * 1024 * 1024 // 4 MiB
 	// DefaultMaxBlameLines is the default maximum line count for running blame.
-	DefaultMaxBlameLines = 5000
+	DefaultMaxBlameLines = 20000
 	shortHashLen         = 7
+	gitShowCommitFormat  = "--format=%H%x1f%an%x1f%ae%x1f%at%x1f%B"
+)
+
+var (
+	errBlobBinary       = errors.New("blob is binary")
+	errBlobTooManyLines = errors.New("blob exceeds max line count")
 )
 
 // FileBlameOptions configures on-demand single-file blame generation.
@@ -32,30 +37,33 @@ type FileBlameOptions struct {
 }
 
 // FileBlameProvider computes line-level blame metadata, full-file annotated source views,
-// and commit messages for individual files on demand using go-git.
-// It opens an independent git.Repository handle so blame execution can run concurrently with
-// FileDiffProvider without sharing mutable go-git ObjectStorage state.
-// It is safe for concurrent use from Bubble Tea command goroutines.
+// and commit messages for individual files on demand using the external git CLI
+// (`git blame --porcelain` and `git show`).
+// It holds no persistent repository handle and no load-path mutex, so concurrent calls
+// execute independently and can be canceled immediately via Context or Close.
 type FileBlameProvider struct {
-	mu            sync.Mutex
+	providerBase
 	isWorkingTree bool
+	gitDir        string
 	repoRootClean string
 	evalRepoRoot  string
-	repo          *git.Repository
-	headCommit    *object.Commit
-	fromCommit    *object.Commit
-	toCommit      *object.Commit
+	headHash      string
+	fromHash      string
+	toHash        string
 	opts          FileBlameOptions
 }
 
 // NewFileBlameProvider creates a FileBlameProvider bound to the resolved comparison target.
-// It opens a dedicated repository handle at repoRoot to remain race-free alongside FileDiffProvider.
-func NewFileBlameProvider(resolved *ResolvedCommits, repoRoot string, opts FileBlameOptions) (*FileBlameProvider, error) {
+// It performs only in-memory validation without spawning git subprocesses. Callers should pass
+// commit hashes validated by OpenRepository / ResolveCommits, because `cat-file --batch-check`
+// reports nonexistent commit specs as missing blobs rather than commit errors during Load.
+// Repository and object errors from `git show` / `git blame` are surfaced on Load / LoadCommit calls.
+func NewFileBlameProvider(resolved *ResolvedCommits, repoCtx *RepositoryContext, opts FileBlameOptions) (*FileBlameProvider, error) {
 	if resolved == nil {
 		return nil, model.NewRuntimeError("resolved commits must not be nil")
 	}
-	if strings.TrimSpace(repoRoot) == "" {
-		return nil, model.NewRuntimeError("repository root is required for blame")
+	if repoCtx == nil || strings.TrimSpace(repoCtx.GitDir) == "" {
+		return nil, model.NewRuntimeError("repository context with git directory is required for blame")
 	}
 
 	if opts.MaxFileBytes <= 0 {
@@ -65,81 +73,69 @@ func NewFileBlameProvider(resolved *ResolvedCommits, repoRoot string, opts FileB
 		opts.MaxFileLines = DefaultMaxBlameLines
 	}
 
+	var (
+		headHash      string
+		fromHash      string
+		toHash        string
+		repoRootClean string
+		evalRepoRoot  string
+	)
 	if resolved.IsWorkingTree {
-		if resolved.HeadCommit == nil {
+		if !repoCtx.HasWorkTree || strings.TrimSpace(repoCtx.RepoRoot) == "" {
+			return nil, model.NewRuntimeError("working tree blame requires a git worktree (bare repository or .git directory is not supported)")
+		}
+		headHash = normalizeObjectHash(resolved.HeadHash)
+		if headHash == "" {
 			return nil, model.NewRuntimeError("HEAD commit is required for working tree blame")
 		}
+		if !isValidObjectHash(headHash) || isZeroObjectHash(headHash) {
+			return nil, model.NewRuntimeError("invalid HEAD commit hash %q for blame", resolved.HeadHash)
+		}
+		repoRootClean = filepath.Clean(strings.TrimSpace(repoCtx.RepoRoot))
+		evalRepoRoot = repoRootClean
+		if resolvedRoot, rootErr := filepath.EvalSymlinks(repoRootClean); rootErr == nil {
+			evalRepoRoot = resolvedRoot
+		}
 	} else {
-		if resolved.FromCommit == nil || resolved.ToCommit == nil {
+		fromHash = normalizeObjectHash(resolved.FromHash)
+		toHash = normalizeObjectHash(resolved.ToHash)
+		if fromHash == "" || toHash == "" {
 			return nil, model.NewRuntimeError("from and to commits are required for commit blame")
 		}
+		if !isValidObjectHash(fromHash) || isZeroObjectHash(fromHash) {
+			return nil, model.NewRuntimeError("invalid base commit hash %q for blame", resolved.FromHash)
+		}
+		if !isValidObjectHash(toHash) || isZeroObjectHash(toHash) {
+			return nil, model.NewRuntimeError("invalid target commit hash %q for blame", resolved.ToHash)
+		}
 	}
 
-	repoCtx, err := OpenRepository(repoRoot)
-	if err != nil {
-		return nil, err
-	}
-
-	repoRootClean := filepath.Clean(repoRoot)
-	evalRepoRoot := repoRootClean
-	if resolvedRoot, rootErr := filepath.EvalSymlinks(repoRootClean); rootErr == nil {
-		evalRepoRoot = resolvedRoot
-	}
-
-	p := &FileBlameProvider{
+	return &FileBlameProvider{
+		providerBase:  newProviderBase("blame"),
 		isWorkingTree: resolved.IsWorkingTree,
+		gitDir:        filepath.Clean(strings.TrimSpace(repoCtx.GitDir)),
 		repoRootClean: repoRootClean,
 		evalRepoRoot:  evalRepoRoot,
-		repo:          repoCtx.Repo,
+		headHash:      headHash,
+		fromHash:      fromHash,
+		toHash:        toHash,
 		opts:          opts,
-	}
-	closeOnErr := true
-	defer func() {
-		if closeOnErr {
-			_ = p.Close()
-		}
-	}()
-
-	if resolved.IsWorkingTree {
-		headCommit, err := p.repo.CommitObject(resolved.HeadCommit.Hash)
-		if err != nil {
-			return nil, model.NewRuntimeError("failed to resolve HEAD commit %s for blame: %w", resolved.HeadCommit.Hash, err)
-		}
-		p.headCommit = headCommit
-	} else {
-		fromCommit, err := p.repo.CommitObject(resolved.FromCommit.Hash)
-		if err != nil {
-			return nil, model.NewRuntimeError("failed to resolve base commit %s for blame: %w", resolved.FromCommit.Hash, err)
-		}
-		toCommit, err := p.repo.CommitObject(resolved.ToCommit.Hash)
-		if err != nil {
-			return nil, model.NewRuntimeError("failed to resolve target commit %s for blame: %w", resolved.ToCommit.Hash, err)
-		}
-		p.fromCommit = fromCommit
-		p.toCommit = toCommit
-	}
-
-	closeOnErr = false
-	return p, nil
-}
-
-// Close releases underlying repository resources if the storer implements io.Closer.
-func (p *FileBlameProvider) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.repo == nil || p.repo.Storer == nil {
-		return nil
-	}
-	if closer, ok := p.repo.Storer.(io.Closer); ok {
-		return closer.Close()
-	}
-	return nil
+	}, nil
 }
 
 // Load computes blame metadata and full-file source lines for a single repository-relative file path.
 func (p *FileBlameProvider) Load(filePath string) (model.FileBlame, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	return p.LoadContext(context.Background(), filePath)
+}
+
+// LoadContext computes blame metadata and full-file source lines with cancellation support via ctx.
+// If ctx is canceled (or Close is called), the underlying git subprocess is terminated immediately.
+func (p *FileBlameProvider) LoadContext(ctx context.Context, filePath string) (model.FileBlame, error) {
+	reqCtx, cancel, err := p.requestContext(ctx)
+	if err != nil {
+		return model.FileBlame{}, err
+	}
+	defer cancel()
 
 	normPath := normalizeDiffPath(filePath)
 	if normPath == "" {
@@ -151,44 +147,80 @@ func (p *FileBlameProvider) Load(filePath string) (model.FileBlame, error) {
 	}
 
 	if p.isWorkingTree {
-		return p.loadWorkingTree(normPath)
+		return p.loadWorkingTree(reqCtx, normPath)
 	}
-	return p.loadCommits(normPath)
+	return p.loadCommits(reqCtx, normPath)
 }
 
 // LoadCommit loads commit metadata and full commit message for a commit SHA-1 hash.
 func (p *FileBlameProvider) LoadCommit(hash string) (model.CommitInfo, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	return p.LoadCommitContext(context.Background(), hash)
+}
 
-	trimmed := strings.TrimSpace(hash)
-	if trimmed == "" || !plumbing.IsHash(trimmed) {
+// LoadCommitContext loads commit metadata and full commit message with cancellation support via ctx.
+func (p *FileBlameProvider) LoadCommitContext(ctx context.Context, hash string) (model.CommitInfo, error) {
+	reqCtx, cancel, err := p.requestContext(ctx)
+	if err != nil {
+		return model.CommitInfo{}, err
+	}
+	defer cancel()
+
+	trimmed := normalizeObjectHash(hash)
+	if !isValidObjectHash(trimmed) || isZeroObjectHash(trimmed) {
 		return model.CommitInfo{}, model.NewRuntimeError("invalid commit hash %q", hash)
 	}
 
-	commit, err := p.repo.CommitObject(plumbing.NewHash(trimmed))
+	out, err := runGitCommandWithGitDir(reqCtx, p.gitDir, nil,
+		"show", "-s", "--no-color", "--no-use-mailmap", "-z", gitShowCommitFormat, trimmed, "--",
+	)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return model.CommitInfo{}, err
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			return model.CommitInfo{}, err
+		}
 		return model.CommitInfo{}, model.NewRuntimeError("failed to load commit %s: %w", shortCommitHash(trimmed), err)
 	}
 
-	fullHash := commit.Hash.String()
+	info, err := parseGitShowCommit(out)
+	if err != nil {
+		return model.CommitInfo{}, model.NewRuntimeError("failed to load commit %s: %w", shortCommitHash(trimmed), err)
+	}
+	return info, nil
+}
+
+func parseGitShowCommit(out []byte) (model.CommitInfo, error) {
+	out = bytes.TrimSuffix(out, []byte{0})
+	parts := bytes.SplitN(out, []byte{0x1f}, 5)
+	if len(parts) < 5 {
+		return model.CommitInfo{}, errors.New("unexpected git show output format")
+	}
+
+	fullHash := string(parts[0])
+	var date time.Time
+	if sec, err := strconv.ParseInt(strings.TrimSpace(string(parts[3])), 10, 64); err == nil {
+		date = time.Unix(sec, 0).UTC()
+	}
+
 	return model.CommitInfo{
 		Hash:        fullHash,
 		ShortHash:   shortCommitHash(fullHash),
-		AuthorName:  commit.Author.Name,
-		AuthorEmail: commit.Author.Email,
-		Date:        commit.Author.When,
-		Message:     commit.Message,
+		AuthorName:  string(parts[1]),
+		AuthorEmail: string(parts[2]),
+		Date:        date,
+		Message:     string(parts[4]),
 	}, nil
 }
 
-func (p *FileBlameProvider) loadWorkingTree(normPath string) (model.FileBlame, error) {
+func (p *FileBlameProvider) loadWorkingTree(ctx context.Context, normPath string) (model.FileBlame, error) {
 	fullDiskPath, err := resolveSafeRepoPath(p.repoRootClean, p.evalRepoRoot, normPath)
 	if err != nil {
 		return model.FileBlame{}, err
 	}
 
-	oldLines, headTexts, headExists, headBin, headSkip, headMsg, err := p.blameCommitFile(p.headCommit, normPath)
+	oldLines, headTexts, headExists, headBin, headSkip, headMsg, err := p.blameCommitFile(ctx, p.headHash, normPath, nil)
 	if err != nil {
 		return model.FileBlame{}, err
 	}
@@ -298,7 +330,31 @@ func (p *FileBlameProvider) loadWorkingTree(normPath string) (model.FileBlame, e
 			}
 		}
 	} else {
-		sourceLines = alignWorkingTreeBlame(strings.Join(headTexts, "\n"), oldLines, diskContent)
+		args := withGitDiffConfigArgs(
+			"diff",
+			"-U0",
+			"--inter-hunk-context=0",
+			"--no-color",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--ignore-submodules=none",
+			p.headHash,
+			"--",
+			":(literal)"+normPath,
+		)
+		diffOut, diffErr := runGitCommand(ctx, p.repoRootClean, nil, args...)
+		if diffErr != nil {
+			if errors.Is(diffErr, context.Canceled) || errors.Is(diffErr, context.DeadlineExceeded) {
+				return model.FileBlame{}, diffErr
+			}
+			var exitErr *model.ExitCodeError
+			if errors.As(diffErr, &exitErr) {
+				return model.FileBlame{}, diffErr
+			}
+			return model.FileBlame{}, model.NewRuntimeError("failed to diff working tree for blame on %s: %w", normPath, diffErr)
+		}
+		hunks := parseUnifiedDiffHunks(diffOut)
+		sourceLines = alignWorkingTreeBlameFromHunks(headTexts, oldLines, diskLines, hunks)
 	}
 
 	return model.FileBlame{
@@ -309,8 +365,23 @@ func (p *FileBlameProvider) loadWorkingTree(normPath string) (model.FileBlame, e
 	}, nil
 }
 
-func (p *FileBlameProvider) loadCommits(normPath string) (model.FileBlame, error) {
-	oldLines, fromTexts, fromExists, oldBin, oldSkip, oldMsg, err := p.blameCommitFile(p.fromCommit, normPath)
+func (p *FileBlameProvider) loadCommits(ctx context.Context, normPath string) (model.FileBlame, error) {
+	if hasDotDotSegment(normPath) || path.Clean(normPath) == "." {
+		return model.FileBlame{
+			Path:    normPath,
+			Message: "No blame available for this path",
+		}, nil
+	}
+	fromMeta, err := p.lookupGitBlobMeta(ctx, p.fromHash, normPath)
+	if err != nil {
+		return model.FileBlame{}, err
+	}
+	toMeta, err := p.lookupGitBlobMeta(ctx, p.toHash, normPath)
+	if err != nil {
+		return model.FileBlame{}, err
+	}
+
+	oldLines, fromTexts, fromExists, oldBin, oldSkip, oldMsg, err := p.blameCommitFile(ctx, p.fromHash, normPath, &fromMeta)
 	if err != nil {
 		return model.FileBlame{}, err
 	}
@@ -329,9 +400,25 @@ func (p *FileBlameProvider) loadCommits(normPath string) (model.FileBlame, error
 		}, nil
 	}
 
-	newLines, toTexts, toExists, newBin, newSkip, newMsg, err := p.blameCommitFile(p.toCommit, normPath)
-	if err != nil {
-		return model.FileBlame{}, err
+	var (
+		newLines []model.BlameLine
+		toTexts  []string
+		toExists bool
+		newBin   bool
+		newSkip  bool
+		newMsg   string
+	)
+	// Fast path: when both revisions reference the exact same blob object and the
+	// commits themselves are identical, reuse the blame result directly.
+	if fromMeta.exists && toMeta.exists && fromMeta.oid != "" && fromMeta.oid == toMeta.oid && p.fromHash == p.toHash {
+		newLines = oldLines
+		toTexts = fromTexts
+		toExists = true
+	} else {
+		newLines, toTexts, toExists, newBin, newSkip, newMsg, err = p.blameCommitFile(ctx, p.toHash, normPath, &toMeta)
+		if err != nil {
+			return model.FileBlame{}, err
+		}
 	}
 	if newBin {
 		return model.FileBlame{
@@ -366,69 +453,299 @@ func (p *FileBlameProvider) loadCommits(normPath string) (model.FileBlame, error
 	}, nil
 }
 
-func (p *FileBlameProvider) blameCommitFile(commit *object.Commit, normPath string) ([]model.BlameLine, []string, bool, bool, bool, string, error) {
-	if commit == nil {
+type gitBlobMeta struct {
+	exists bool
+	size   int64
+	oid    string
+}
+
+func (p *FileBlameProvider) lookupGitBlobMeta(ctx context.Context, commitHash, normPath string) (gitBlobMeta, error) {
+	if isZeroObjectHash(commitHash) {
+		return gitBlobMeta{}, nil
+	}
+	if strings.ContainsAny(normPath, "\r\n") {
+		return gitBlobMeta{}, model.NewRuntimeError("path %q contains unsupported newline character for blame", normPath)
+	}
+	spec := commitHash + ":" + normPath + "\n"
+	out, err := runGitCommandWithGitDir(ctx, p.gitDir, strings.NewReader(spec),
+		"cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)",
+	)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return gitBlobMeta{}, err
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			return gitBlobMeta{}, err
+		}
+		return gitBlobMeta{}, model.NewRuntimeError("failed to inspect %s at commit %s: %w", normPath, shortCommitHash(commitHash), err)
+	}
+	return parseGitBatchCheckLine(string(out)), nil
+}
+
+func parseGitBatchCheckLine(out string) gitBlobMeta {
+	line := strings.TrimSpace(out)
+	if line == "" || strings.HasSuffix(line, " missing") {
+		return gitBlobMeta{}
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 3 || fields[0] != "blob" {
+		return gitBlobMeta{}
+	}
+	size, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return gitBlobMeta{}
+	}
+	return gitBlobMeta{
+		exists: true,
+		size:   size,
+		oid:    fields[2],
+	}
+}
+
+func (p *FileBlameProvider) blameCommitFile(
+	ctx context.Context,
+	commitHash string,
+	normPath string,
+	preloaded *gitBlobMeta,
+) ([]model.BlameLine, []string, bool, bool, bool, string, error) {
+	if isZeroObjectHash(commitHash) {
 		return nil, nil, false, false, false, "", nil
 	}
 
-	file, err := commit.File(normPath)
-	if err != nil {
-		if errors.Is(err, object.ErrFileNotFound) {
-			return nil, nil, false, false, false, "", nil
+	var meta gitBlobMeta
+	if preloaded != nil {
+		meta = *preloaded
+	} else {
+		var err error
+		meta, err = p.lookupGitBlobMeta(ctx, commitHash, normPath)
+		if err != nil {
+			return nil, nil, false, false, false, "", err
 		}
-		return nil, nil, false, false, false, "", model.NewRuntimeError("failed to read %s at commit %s: %w", normPath, shortCommitHash(commit.Hash.String()), err)
 	}
-
-	if file.Size == 0 {
+	if !meta.exists {
+		return nil, nil, false, false, false, "", nil
+	}
+	if meta.size == 0 {
 		return nil, nil, true, false, false, "", nil
 	}
-
-	if file.Size > p.opts.MaxFileBytes {
+	if meta.size > p.opts.MaxFileBytes {
 		return nil, nil, true, false, true, fmt.Sprintf("File too large for blame (limit: %s)", formatByteSize(p.opts.MaxFileBytes)), nil
 	}
 
-	isBin, binErr := file.IsBinary()
-	if binErr == nil && isBin {
-		return nil, nil, true, true, false, "Binary file (blame unavailable)", nil
-	}
-
-	reader, err := file.Reader()
+	spec := commitHash + ":" + normPath
+	lineCount, err := p.inspectBlobBinaryAndLines(ctx, spec)
 	if err != nil {
-		return nil, nil, true, false, false, "", model.NewRuntimeError("failed to open %s at commit %s: %w", normPath, shortCommitHash(commit.Hash.String()), err)
-	}
-	lineCount, countErr := countLinesFromReader(reader)
-	_ = reader.Close()
-	if countErr != nil {
-		return nil, nil, true, false, false, "", model.NewRuntimeError("failed to count lines for %s at commit %s: %w", normPath, shortCommitHash(commit.Hash.String()), countErr)
+		if errors.Is(err, errBlobBinary) {
+			return nil, nil, true, true, false, "Binary file (blame unavailable)", nil
+		}
+		if errors.Is(err, errBlobTooManyLines) {
+			return nil, nil, true, false, true, fmt.Sprintf("File has too many lines for blame (limit: %d)", p.opts.MaxFileLines), nil
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, true, false, false, "", err
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			return nil, nil, true, false, false, "", err
+		}
+		return nil, nil, true, false, false, "", model.NewRuntimeError("failed to read %s at commit %s: %w", normPath, shortCommitHash(commitHash), err)
 	}
 	if lineCount == 0 {
 		return nil, nil, true, false, false, "", nil
 	}
-	if lineCount > p.opts.MaxFileLines {
-		return nil, nil, true, false, true, fmt.Sprintf("File has too many lines for blame (limit: %d)", p.opts.MaxFileLines), nil
-	}
 
-	res, err := git.Blame(commit, normPath)
+	out, err := runGitCommandWithGitDir(ctx, p.gitDir, nil,
+		"blame", "--porcelain", "--no-textconv", commitHash, "--", normPath,
+	)
 	if err != nil {
-		return nil, nil, true, false, false, "", model.NewRuntimeError("failed to blame %s at commit %s: %w", normPath, shortCommitHash(commit.Hash.String()), err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, true, false, false, "", err
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			return nil, nil, true, false, false, "", err
+		}
+		return nil, nil, true, false, false, "", model.NewRuntimeError("failed to blame %s at commit %s: %w", normPath, shortCommitHash(commitHash), err)
 	}
 
-	out := make([]model.BlameLine, len(res.Lines))
-	texts := make([]string, len(res.Lines))
-	for i, l := range res.Lines {
-		if l == nil {
+	lines, texts, err := parseGitBlamePorcelain(out)
+	if err != nil {
+		return nil, nil, true, false, false, "", model.NewRuntimeError("failed to parse blame for %s at commit %s: %w", normPath, shortCommitHash(commitHash), err)
+	}
+	return lines, texts, true, false, false, "", nil
+}
+
+func (p *FileBlameProvider) inspectBlobBinaryAndLines(ctx context.Context, spec string) (int, error) {
+	lineCount := 0
+	streamErr := runGitCommandWithGitDirStream(ctx, p.gitDir, []string{"cat-file", "blob", spec}, func(r io.Reader) error {
+		buf := make([]byte, 32*1024)
+		sample := make([]byte, 0, binarySniffLen)
+		checkedBinary := false
+		hasBytes := false
+		lastByte := byte(0)
+
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				chunk := buf[:n]
+				hasBytes = true
+				lastByte = chunk[n-1]
+
+				if !checkedBinary {
+					need := binarySniffLen - len(sample)
+					if need > 0 {
+						take := min(need, len(chunk))
+						sample = append(sample, chunk[:take]...)
+					}
+					if len(sample) >= binarySniffLen || err == io.EOF {
+						checkedBinary = true
+						if isBinaryBytes(sample) {
+							return errBlobBinary
+						}
+					}
+				}
+
+				lineCount += bytes.Count(chunk, []byte{'\n'})
+				if checkedBinary && lineCount > p.opts.MaxFileLines {
+					return errBlobTooManyLines
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+		}
+
+		if hasBytes && !checkedBinary && len(sample) > 0 {
+			if isBinaryBytes(sample) {
+				return errBlobBinary
+			}
+		}
+		if hasBytes && lastByte != '\n' {
+			lineCount++
+		}
+		if lineCount > p.opts.MaxFileLines {
+			return errBlobTooManyLines
+		}
+		return nil
+	})
+	if streamErr != nil {
+		return 0, streamErr
+	}
+	return lineCount, nil
+}
+
+type blameCommitMeta struct {
+	authorName string
+	authorTime int64
+	hasTime    bool
+	authorTZ   string
+}
+
+func (m blameCommitMeta) toTime() time.Time {
+	if !m.hasTime {
+		return time.Time{}
+	}
+	t := time.Unix(m.authorTime, 0).UTC()
+	if m.authorTZ != "" {
+		if parsed, err := time.Parse("-0700", m.authorTZ); err == nil {
+			t = t.In(parsed.Location())
+		}
+	}
+	return t
+}
+
+// parseGitBlamePorcelain parses output of `git blame --porcelain`.
+// Unknown header lines are ignored for forward compatibility with future Git versions.
+func parseGitBlamePorcelain(out []byte) ([]model.BlameLine, []string, error) {
+	if len(out) == 0 {
+		return nil, nil, nil
+	}
+
+	rawLines := bytes.Split(out, []byte{'\n'})
+	// Drop single trailing empty slice from final '\n'.
+	if len(rawLines) > 0 && len(rawLines[len(rawLines)-1]) == 0 {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
+
+	metaCache := make(map[string]blameCommitMeta)
+	blameLines := make([]model.BlameLine, 0)
+	texts := make([]string, 0)
+
+	for i := 0; i < len(rawLines); {
+		header := string(rawLines[i])
+		if header == "" {
+			i++
 			continue
 		}
-		fullHash := l.Hash.String()
-		out[i] = model.BlameLine{
+		fields := strings.Fields(header)
+		if len(fields) < 3 || !isHexString(fields[0]) || len(fields[0]) < shortHashLen {
+			return nil, nil, fmt.Errorf("unexpected blame header line: %q", header)
+		}
+		fullHash := fields[0]
+		meta := metaCache[fullHash]
+		i++
+
+		foundText := false
+		var text string
+		for i < len(rawLines) {
+			cur := rawLines[i]
+			i++
+			if len(cur) > 0 && cur[0] == '\t' {
+				text = strings.TrimSuffix(string(cur[1:]), "\r")
+				foundText = true
+				break
+			}
+			lineStr := string(cur)
+			key, val, hasSpace := strings.Cut(lineStr, " ")
+			if !hasSpace {
+				// Ignore flag-only headers (e.g., "boundary") and unknown keys.
+				continue
+			}
+			switch key {
+			case "author":
+				meta.authorName = val
+			case "author-time":
+				if sec, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil {
+					meta.authorTime = sec
+					meta.hasTime = true
+				}
+			case "author-tz":
+				meta.authorTZ = strings.TrimSpace(val)
+			}
+		}
+		if !foundText {
+			return nil, nil, fmt.Errorf("missing source line content for commit %s", shortCommitHash(fullHash))
+		}
+
+		metaCache[fullHash] = meta
+		blameLines = append(blameLines, model.BlameLine{
 			Hash:       shortCommitHash(fullHash),
 			FullHash:   fullHash,
-			AuthorName: l.AuthorName,
-			Date:       l.Date,
-		}
-		texts[i] = strings.TrimSuffix(l.Text, "\r")
+			AuthorName: meta.authorName,
+			Date:       meta.toTime(),
+		})
+		texts = append(texts, text)
 	}
-	return out, texts, true, false, false, "", nil
+
+	return blameLines, texts, nil
+}
+
+func isHexString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 func buildCommittedSourceLines(texts []string, blames []model.BlameLine) []model.SourceBlameLine {
@@ -450,69 +767,166 @@ func buildCommittedSourceLines(texts []string, blames []model.BlameLine) []model
 	return out
 }
 
-func alignWorkingTreeBlame(headContent string, headBlame []model.BlameLine, diskContent string) []model.SourceBlameLine {
-	diskLines := splitSourceLines(diskContent)
+type unifiedDiffHunk struct {
+	oldStart int
+	oldCount int
+	newStart int
+	newCount int
+}
+
+func parseHunkRange(spec string) (start, count int, ok bool) {
+	startStr, countStr, hasComma := strings.Cut(spec, ",")
+	s, err := strconv.Atoi(startStr)
+	if err != nil || s < 0 {
+		return 0, 0, false
+	}
+	if !hasComma {
+		return s, 1, true
+	}
+	c, err := strconv.Atoi(countStr)
+	if err != nil || c < 0 {
+		return 0, 0, false
+	}
+	return s, c, true
+}
+
+func parseUnifiedDiffHunks(diffOut []byte) []unifiedDiffHunk {
+	if len(diffOut) == 0 {
+		return nil
+	}
+	var hunks []unifiedDiffHunk
+	for _, rawLine := range bytes.Split(diffOut, []byte{'\n'}) {
+		if !bytes.HasPrefix(rawLine, []byte("@@ -")) {
+			continue
+		}
+		line := string(rawLine[4:])
+		endIdx := strings.Index(line, " @@")
+		if endIdx < 0 {
+			continue
+		}
+		oldSpec, newSpec, ok := strings.Cut(line[:endIdx], " +")
+		if !ok {
+			continue
+		}
+		oldStart, oldCount, okOld := parseHunkRange(oldSpec)
+		newStart, newCount, okNew := parseHunkRange(newSpec)
+		if !okOld || !okNew {
+			continue
+		}
+		hunks = append(hunks, unifiedDiffHunk{
+			oldStart: oldStart,
+			oldCount: oldCount,
+			newStart: newStart,
+			newCount: newCount,
+		})
+	}
+	return hunks
+}
+
+func alignWorkingTreeBlameFromHunks(
+	headTexts []string,
+	headBlame []model.BlameLine,
+	diskLines []string,
+	hunks []unifiedDiffHunk,
+) []model.SourceBlameLine {
 	if len(diskLines) == 0 {
 		return nil
 	}
 
-	// Normalize CRLF -> LF and ensure trailing newline on non-empty sides so line-mode
-	// diff chunks always count complete lines accurately (including files without EOF '\n').
-	normHead := strings.ReplaceAll(headContent, "\r\n", "\n")
-	normDisk := strings.ReplaceAll(diskContent, "\r\n", "\n")
-	if normHead != "" && !strings.HasSuffix(normHead, "\n") {
-		normHead += "\n"
-	}
-	if normDisk != "" && !strings.HasSuffix(normDisk, "\n") {
-		normDisk += "\n"
-	}
-	dmpDiffs := diff.Do(normHead, normDisk)
-
 	out := make([]model.SourceBlameLine, 0, len(diskLines))
-	headIdx := 0
-	diskIdx := 0
-	for _, d := range dmpDiffs {
-		chunkLines := countDiffChunkLines(d.Text)
-		if chunkLines == 0 {
-			continue
+	appendHeadLine := func(headIdx, diskIdx int) {
+		var bl model.BlameLine
+		if headIdx >= 0 && headIdx < len(headBlame) {
+			bl = headBlame[headIdx]
 		}
-		switch d.Type {
-		case diffmatchpatch.DiffEqual:
-			for i := 0; i < chunkLines && diskIdx < len(diskLines); i++ {
-				var bl model.BlameLine
-				if headIdx >= 0 && headIdx < len(headBlame) {
-					bl = headBlame[headIdx]
-				}
-				out = append(out, model.SourceBlameLine{
-					LineNo:  diskIdx + 1,
-					Text:    diskLines[diskIdx],
-					Blame:   bl,
-					IsLocal: false,
-				})
-				headIdx++
-				diskIdx++
-			}
-		case diffmatchpatch.DiffInsert:
-			for i := 0; i < chunkLines && diskIdx < len(diskLines); i++ {
-				out = append(out, model.SourceBlameLine{
-					LineNo:  diskIdx + 1,
-					Text:    diskLines[diskIdx],
-					IsLocal: true,
-				})
-				diskIdx++
-			}
-		case diffmatchpatch.DiffDelete:
-			headIdx += chunkLines
-		}
+		out = append(out, model.SourceBlameLine{
+			LineNo:  diskIdx + 1,
+			Text:    diskLines[diskIdx],
+			Blame:   bl,
+			IsLocal: false,
+		})
 	}
-
-	// Defensive tail fill if diff chunking stopped short of diskLines.
-	for diskIdx < len(diskLines) {
+	appendLocalLine := func(diskIdx int) {
 		out = append(out, model.SourceBlameLine{
 			LineNo:  diskIdx + 1,
 			Text:    diskLines[diskIdx],
 			IsLocal: true,
 		})
+	}
+
+	headIdx := 0
+	diskIdx := 0
+	for _, h := range hunks {
+		// Convert 1-based git hunk offsets to 0-based indices.
+		// In `git diff -U0`, a pure insertion has oldCount==0 and oldStart is the line before
+		// the insertion point (0 means before line 1). Similarly for newCount==0.
+		oldTarget := h.oldStart - 1
+		if h.oldCount == 0 {
+			oldTarget = h.oldStart
+		}
+		newTarget := h.newStart - 1
+		if h.newCount == 0 {
+			newTarget = h.newStart
+		}
+		if oldTarget < headIdx {
+			oldTarget = headIdx
+		}
+		if newTarget < diskIdx {
+			newTarget = diskIdx
+		}
+
+		for diskIdx < newTarget && diskIdx < len(diskLines) {
+			appendHeadLine(headIdx, diskIdx)
+			headIdx++
+			diskIdx++
+		}
+		headIdx = oldTarget
+
+		// For replacement hunks, trim identical leading/trailing lines so lines whose only
+		// difference is CRLF vs LF or missing EOF newline preserve their committed HEAD blame.
+		oldRem := h.oldCount
+		newRem := h.newCount
+		if oldRem > 0 && newRem > 0 {
+			for oldRem > 0 && newRem > 0 && headIdx < len(headTexts) && diskIdx < len(diskLines) && headTexts[headIdx] == diskLines[diskIdx] {
+				appendHeadLine(headIdx, diskIdx)
+				headIdx++
+				diskIdx++
+				oldRem--
+				newRem--
+			}
+			suffixMatch := 0
+			for suffixMatch < oldRem && suffixMatch < newRem {
+				hi := headIdx + oldRem - 1 - suffixMatch
+				di := diskIdx + newRem - 1 - suffixMatch
+				if hi < 0 || hi >= len(headTexts) || di < 0 || di >= len(diskLines) || headTexts[hi] != diskLines[di] {
+					break
+				}
+				suffixMatch++
+			}
+			localCount := newRem - suffixMatch
+			for i := 0; i < localCount && diskIdx < len(diskLines); i++ {
+				appendLocalLine(diskIdx)
+				diskIdx++
+			}
+			headIdx += oldRem - suffixMatch
+			for i := 0; i < suffixMatch && diskIdx < len(diskLines); i++ {
+				appendHeadLine(headIdx, diskIdx)
+				headIdx++
+				diskIdx++
+			}
+			continue
+		}
+
+		for i := 0; i < newRem && diskIdx < len(diskLines); i++ {
+			appendLocalLine(diskIdx)
+			diskIdx++
+		}
+		headIdx += oldRem
+	}
+
+	for diskIdx < len(diskLines) {
+		appendHeadLine(headIdx, diskIdx)
+		headIdx++
 		diskIdx++
 	}
 	return out
@@ -528,13 +942,6 @@ func splitSourceLines(content string) []string {
 		return []string{""}
 	}
 	return strings.Split(normalized, "\n")
-}
-
-func countDiffChunkLines(text string) int {
-	if text == "" {
-		return 0
-	}
-	return strings.Count(text, "\n")
 }
 
 func shortCommitHash(hex string) string {

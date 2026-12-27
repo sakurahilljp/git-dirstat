@@ -21,7 +21,7 @@
 | 項目 | 採用方針 | 理由 |
 | :--- | :--- | :--- |
 | **差分取得方式** | オンデマンド単一ファイル生成 ＋ メモリキャッシュ | ストリーミング設計と整合し、初期起動コストとメモリ消費を最小化 |
-| **Git エンジン** | 純 Go（`go-git v5` のみ、外部 `git` 禁止） | プロジェクト規約（[AGENTS.md](../AGENTS.md)）に準拠、追加パッケージ不要 |
+| **Git エンジン** | 外部 `git` CLI（`>= 1.9.0`、ロックフリー、`context.Context` キャンセル対応） | 現在は `go-git` 依存を完全廃止し、`AGENTS.md` の Git CLI Engine Policy に準拠（初期導入時は `go-git v5` で実装） |
 | **読み込みタイミング** | ファイルへカーソルを合わせた時点で自動非同期ロード | 操作の即時性と探索体験を両立（`loadSeq` で連続移動時の競合を防止） |
 | **左右ペイン幅比率** | 80〜159 列では通常 `60:40` / 右フォーカス時 `30:70`、160 列以上のワイド端末では固定（左 32%・上限 68 列、残り右） | 狭い画面では `Tab` で横幅を確保し、広い画面ではフォーカス切替時のレイアウト揺れと折り返し再計算を防止 |
 | **長い diff 行の扱い** | 右ペイン幅で折り返し（wrap） | 横スクロールなしで全体を読みやすく表示。折り返し後に色付けし途中切れを防止 |
@@ -43,7 +43,7 @@ flowchart LR
     Async --> Provider
     Provider -->|model.FilePatch| Msg["diffLoadedMsg\n(seq 一致チェック)"]
     Msg --> Cache
-    Wrap --> Viewport["bubbles/viewport\n(右ペイン描画)"]
+    Wrap --> Viewport["detailViewport\n(仮想スクロール右ペイン)"]
 ```
 
 ### 3.2 非同期ロード・競合防止シーケンス
@@ -54,7 +54,7 @@ flowchart LR
 sequenceDiagram
     actor User
     participant App as pkg/tui/app.go
-    participant Loader as FileDiffProvider.Load
+    participant Loader as FileDiffProvider.LoadContext
 
     User->>App: j で fileA.go を選択
     App->>App: loadSeq=1, diffLoading=true
@@ -75,12 +75,12 @@ sequenceDiagram
 | ファイル | 種別 | 内容 |
 | :--- | :---: | :--- |
 | [pkg/model/diff.go](../pkg/model/diff.go) | 更新 | 単一ファイル diff 結果を表す `model.FilePatch`（`Path`, `Diff`, `IsBinary`, `Truncated`, `Message`）を追加 |
-| [pkg/gitutil/filediff.go](../pkg/gitutil/filediff.go) | 新規 | コミット間・ワーキングツリー両対応の `FileDiffProvider`。`utils/diff.Do` + `plumbing/format/diff.UnifiedEncoder`（コンテキスト 3 行）でプレーン unified diff を生成 |
-| [cmd/tui.go](../cmd/tui.go) | 更新 | `gitutil.NewFileDiffProvider` を初期化し、`diffProvider.Load` を `tui.Options.DiffLoader` へ注入 |
+| [pkg/gitutil/filediff.go](../pkg/gitutil/filediff.go) | 新規 | コミット間・ワーキングツリー両対応のロックフリーな `FileDiffProvider`（現在は外部 `git` CLI `git diff` / `git diff-tree`・コンテキスト 3 行でプレーン unified diff を生成。初期導入時は `go-git` の `UnifiedEncoder` で実装） |
+| [cmd/tui.go](../cmd/tui.go) | 更新 | `gitutil.NewFileDiffProvider`（`*RepositoryContext` 受取・eager `git` 起動ゼロ）を初期化し、`diffProvider.LoadContext` を `tui.Options.DiffLoader` へ注入 |
 | [pkg/tui/styles.go](../pkg/tui/styles.go) | 更新 | ファイルヘッダー、ハンクヘッダー、追加、削除、コンテキスト、メタ情報用の `lipgloss` スタイルを追加 |
-| [pkg/tui/app.go](../pkg/tui/app.go) | 更新 | 非同期ロード・キャッシュ、`Tab` フォーカス切替（80〜159 列は `60:40` ⇔ `30:70`、160 列以上は固定幅）、`bubbles/viewport` スクロール、行サニタイズ・折り返し・ハンク認識色付け、オプトイン式 Churn/Author リスク指標（`c` 3 段階切替: `Off` → `Badge` → `Badge+Churn`、初回 ON 時に遅延非同期ロード、ON 時のみ右ペインリスク行・`Top Risk Files`・`risk`/`commits` ソート有効、詳細は [tui-risk-guide.md](tui-risk-guide.md)）、固定サイズ・タブ形式ヘルプモーダル（`1 Keybindings` ⇄ `2 Risk Scoring`）、`--no-color` 完全対応、ヘルプ／フッター更新 |
+| [pkg/tui/app.go](../pkg/tui/app.go) | 更新 | 非同期ロード・キャッシュ、`Tab` フォーカス切替（80〜159 列は `60:40` ⇔ `30:70`、160 列以上は固定幅）、仮想スクロール `detailViewport`（`pkg/tui/detail_viewport.go`）、行サニタイズ・折り返し・ハンク認識色付け、オプトイン式 Churn/Author リスク指標（`c` 3 段階切替: `Off` → `Badge` → `Badge+Churn`、初回 ON 時に遅延非同期ロード、ON 時のみ右ペインリスク行・`Top Risk Files`・`risk`/`commits` ソート有効、詳細は [tui-risk-guide.md](tui-risk-guide.md)）、固定サイズ・タブ形式ヘルプモーダル（`1 Keybindings` ⇄ `2 Risk Scoring`）、`--no-color` 完全対応、ヘルプ／フッター更新 |
 | [pkg/model/risk.go](../pkg/model/risk.go) | 新規 | リスクレベル（`LOW`/`MED`/`HIGH`）、`NodeRisk` / `RiskReport`、`ClassifyCommitSubject`、`ComputeFileRiskScore`、`NormalizeRiskDirPath` |
-| [pkg/gitutil/risk.go](../pkg/gitutil/risk.go) | 新規 | 独立 `*git.Repository` ハンドルを持つ非同期 `RiskProvider`（`object.DiffTree` のみ使用、マージ除外、コミット範囲／Working Tree 直近 90 日・200 件上限） |
+| [pkg/gitutil/risk.go](../pkg/gitutil/risk.go) | 新規 | ロックフリーな外部 `git` CLI（`git -c diff.renames=false ... log --no-merges --ignore-submodules=none --root -z --name-only`）による非同期 `RiskProvider`（マージ除外、コミット範囲／Working Tree 直近 90 日・200 件上限） |
 | [pkg/gitutil/filediff_test.go](../pkg/gitutil/filediff_test.go) | 新規 | コミット間・ワーキングツリー・境界値・パストラバーサル・symlink 脱出・並行実行の単体テスト |
 | [pkg/tui/app_test.go](../pkg/tui/app_test.go) | 更新 | 非同期ロード・キャッシュ・`seq` 競合防止・色付け・`NoColor`・折り返し・フォーカス切替・スクロール・サニタイズ等のテスト |
 | [README.md](../README.md) / [CHANGELOG.md](../CHANGELOG.md) / [docs/software-design.md](software-design.md) / [docs/git-dirstat-spec.md](git-dirstat-spec.md) | 更新 | ユーザー向け説明、変更履歴、設計書、仕様書を同期 |
@@ -89,10 +89,10 @@ sequenceDiagram
 
 ## 5. 安全ガード・品質対策
 
-- **並行安全性**: `go-git` の `*object.Tree`（`FindEntry` 内部キャッシュ）は並列呼び出しに安全でないため、`FileDiffProvider.Load` を `sync.Mutex` で直列化。
-- **バイナリ判定**: コミット間ではハッシュ一致時に `"No textual changes"`、不一致／片側バイナリ時に `IsBinary: true`（`"Binary file (diff unavailable)"`）を返却。ワーキングツリーでも `compareBinaryFiles` で同様に判定。
+- **並行安全性**: 現在は外部 `git` CLI（`exec.CommandContext`）ベースで常駐リポジトリハンドルやロード経路の `sync.Mutex` を持たないロックフリー実装（初期導入時は `go-git` の `*object.Tree` 競合回避のため `sync.Mutex` で直列化）。
+- **バイナリ判定**: コミット間ではハッシュ一致時に `"No textual changes"`、不一致／片側バイナリ時に `IsBinary: true`（`"Binary file (diff unavailable)"`）を返却。ワーキングツリーでは `git diff --quiet` を用いて判定します（なお、追跡済みバイナリファイルのモード変更のみでは `git diff --quiet` が終了コード `1` を返すため `"Binary file (diff unavailable)"` を表示。詳細は [known-issues.md](known-issues.md) §3.1 を参照）。
 - **サイズ・行数上限**:
-  - 1 ファイル片側あたり **2 MiB**（`DefaultMaxDiffFileBytes`）を超える場合は `Contents()` / `os.ReadFile` 前に打ち切り。
+  - 1 ファイル片側あたり **2 MiB**（`DefaultMaxDiffFileBytes`）を超える場合は `git cat-file --batch-check`（コミット間）や `os.Stat` / `io.LimitReader`（ワーキングツリー未追跡ファイル等）の事前検査で打ち切り。
   - unified diff 出力が **2,000 行**（`DefaultMaxDiffLines`）を超える場合は先頭 2,000 行に打ち切り、末尾に通知メッセージを表示。
 - **パス安全性（ワーキングツリー）**:
   - `repoRoot` 外への相対パストラバーサル（`../` 等）を拒否（Exit Code 2 相当の `InputError`）。
@@ -139,8 +139,8 @@ sequenceDiagram
 - `make build`: PASS
 
 ### 既知の関連事項・将来の改善候補
-1. **既存コードの data race（本拡張スコープ外）**: `go test -race ./...` 実行時、既存の [pkg/gitutil/diff.go](../pkg/gitutil/diff.go) `DiffWorkingTreeStream`（`headTree.File` の並列呼び出し）で data race が検出されます。本機能の新規コード（`FileDiffProvider`）は `sync.Mutex` で保護済みです。
-2. **デバウンス / キャンセル制御**: 超大規模ファイル連続移動時の `FileDiffProvider.mu` 待機を短縮するため、`tea.Tick` による 50〜100ms のデバウンスや世代チェック導入が今後の候補です。
+1. **既存コードの data race（解消済み）**: 初期導入時に `go-git` 時代の `DiffWorkingTreeStream`（`headTree.File` の並列呼び出し）で検出された data race は、その後の修正および外部 `git` CLI 全面移行（`FileDiffProvider` を含むロックフリー化）により完全に解消済みです。
+2. **デバウンス（任意）**: 現在はロックフリーな外部 `git` CLI 実行および `LoadContext` による即時キャンセルへ移行済み（`FileDiffProvider.mu` 待機は解消済み）。超大規模リポジトリでの連続カーソル移動時のサブプロセス起動回数をさらに抑えたい場合は、`tea.Tick` による 50〜100ms のデバウンスが今後の候補です。
 3. **`--no-color` 時のフォーカス境界表現**: `NoColor` モードでもフォーカス中のペイン枠を `ThickBorder()` / `DoubleBorder()` で区別すると視認性がさらに向上します。
 4. **エラー結果のキャッシュ戦略**: 現在は一時的な読み込みエラーもセッション中キャッシュされるため、再試行キーやエラー非キャッシュ化を検討できます。
 
@@ -148,9 +148,9 @@ sequenceDiagram
 
 ## 8. 全体 Blame ビュー・行カーソル・コミット詳細パネル（`b` / `B` / `Space`）
 
-右側ペインを拡張し、純 Go（`go-git v5` `git.Blame`）による **ファイル全体 Blame 表示**・**論理行カーソル**・**コミット詳細サブペイン** を実装しました。
+右側ペインを拡張し、**ファイル全体 Blame 表示**・**論理行カーソル**・**コミット詳細サブペイン** を実装しました（現在は外部 `git` CLI `git blame --porcelain` / `git show -s -z` ベースでロックフリー・`context.Context` キャンセル対応。初期導入時は `go-git v5` で実装）。
 
-- **独立リポジトリハンドル**: `go-git` の `storage/filesystem.ObjectStorage` は `index` / `packfiles` map にロックを持たないため、`pkg/gitutil/blame.go` の `FileBlameProvider` は `OpenRepository(repoRoot)` で別個の `*git.Repository` を開き、専用の `sync.Mutex` で直列化します（`Load` / `LoadCommit` / `Close`）。これにより diff プレビューをブロックせず、並列実行しても data race を起こしません。
+- **ロックフリーな外部 `git` CLI 実行**: `pkg/gitutil/blame.go` の `FileBlameProvider` は常駐リポジトリハンドルやロード経路の `sync.Mutex` を持たず、`exec.CommandContext` ベースで実行・即時キャンセルします（`Load` / `LoadContext`, `LoadCommit` / `LoadCommitContext`, `Close`）。これにより diff プレビューをブロックせず、並列実行しても data race を起こしません。
 - **操作・表示**:
   - `b`: `Blame+Date`（日付あり）モードトグル（`Diff`/`Blame` ⇄ `Blame+Date`）。`Diff` からの遷移時は対応するソース行番号へ同期ジャンプ（非同期ロード時は完了後に自動適用、検索有効時は検索ジャンプを優先）、`Blame` からの遷移時はカーソル維持。
   - `B`: `Blame`（日付なし）モードトグル（`Diff`/`Blame+Date` ⇄ `Blame`）。`Diff` からの遷移時は対応するソース行番号へ同期ジャンプ（非同期ロード時は完了後に自動適用、検索有効時は検索ジャンプを優先）、`Blame+Date` からの遷移時はカーソル維持。
@@ -160,15 +160,15 @@ sequenceDiagram
   - 右側ペインフォーカス時は Diff / Blame 共通で論理行カーソル（初期位置 0 行目）を持ち、`↑`/`k`・`↓`/`j`・`u`/`d`・`PgUp`/`PgDn`・`g`/`G` で移動。Diff 表示時は `]`/`[` でハンク（`@@ ... @@`）先頭間をラップアラウンド移動（移動後はハンクヘッダをビューポート上部に配置）。カラー時は現在論理行の全折り返し行を左ペインと同じ背景色（`colorSelected`、行幅全体）＋太字表示、`--no-color` 時は ANSI エスケープを抑止し先頭に `>` マーカーを表示。
   - 上部ヘッダには `gitutil.FormatComparisonRange` で生成された比較範囲・ブランチ／タグ情報（`Options.RangeLabel`、例: `Working Tree (main)`, `v0.9.0..v0.10.0`, `main...feature`）を常時表示（プレーン幅で切り詰め、`--no-color` およびサニタイズ対応）。
   - 右側ペインで `Space` を押すと下側にコミット詳細パネル（最大 14 行）を表示／再押下で非表示。Diff モードでもオンデマンドで blame → commit を取得し、カーソル移動に自動追従。`(local)` 行・diff ヘッダー等ではパネルを開いたまま案内を表示し、ファイル切替時に閉じる。
-- **安全ガード**: バイナリ・空ファイル・1 MiB 超・5,000 行超を安全にスキップし、本文幅が 16 桁未満となる狭いペインでは自動的にガターを省略（`[narrow]`）。Working Tree 読み取りは共通の `resolveSafeRepoPath` でパストラバーサル／symlink 脱出を拒否。`AuthorName`・コミットメッセージも ANSI/OSC・改行サニタイズを実施し、`--no-color` では ANSI エスケープを完全抑止します。
+- **安全ガード**: バイナリ・空ファイル・4 MiB 超・20,000 行超を安全にスキップし、本文幅が 16 桁未満となる狭いペインでは自動的にガターを省略（`[narrow]`）。Working Tree 読み取りは共通の `resolveSafeRepoPath` でパストラバーサル／symlink 脱出を拒否。`AuthorName`・コミットメッセージも ANSI/OSC・改行サニタイズを実施し、`--no-color` では ANSI エスケープを完全抑止します。
 
 ---
 
 ## 9. コミットログビュー（`l` / `L`）
 
-右側ペインで、選択中のルート・ディレクトリ・ファイルに対する純 Go（`go-git v5` `repo.Log`）のコミット履歴を表示できます。
+右側ペインで、選択中のルート・ディレクトリ・ファイルに対するコミット履歴を表示できます（現在は外部 `git` CLI `git log -z --format=...` ベースでロックフリー・`context.Context` キャンセル対応。初期導入時は `go-git v5` で実装）。
 
-- **独立リポジトリハンドル**: `pkg/gitutil/log.go` の `FileLogProvider` は `OpenRepository(repoRoot)` で別個の `*git.Repository` を開き、専用の `sync.Mutex`（`Load` / `Close`）で直列化します。
+- **ロックフリーな外部 `git` CLI 実行**: `pkg/gitutil/log.go` の `FileLogProvider` は常駐リポジトリハンドルやロード経路の `sync.Mutex` を持たず、`exec.CommandContext` ベースで実行・即時キャンセルします（`Load` / `LoadContext`, `Close`）。
 - **キー操作・状態遷移**:
   - `l`: ワンライナーログ（`<shortHash:7> <YYYY-MM-DD> <author:8> <subject>`、1 コミット 1 行で幅超過時は `…` 省略）
   - `L`: 詳細ログ（フルハッシュ・日時・著者・メール・コミット全体の変更統計 `N file(s) changed, +A / -D`・フルメッセージ折り返し、コミット間を区切り線 `─` で分離）
@@ -202,7 +202,7 @@ sequenceDiagram
 
 右ペインのコミット行（`l` ワンライナーログ、`L` 詳細ログの本文／メタ行含む、Blame、Blame ロード済み Diff）で `Enter` を押すと、そのコミットで変更された**リポジトリ全体のファイル一覧と単一コミット Diff** を独立した 2 ペイン画面で確認できます。
 
-- **バックエンド**: `pkg/gitutil/commit_diff.go` の `CommitDiffProvider`（遅延 `OpenRepository`＋`sync.Mutex`＋`Close()`、第 1 親との比較、ルートコミットは空ツリー比較、マージは `[Merge]` 注記、500 ファイル上限）が `filediff.go` から抽出した `diffTreesForFile` を再利用して単一ファイル Diff を生成します。
+- **バックエンド**: `pkg/gitutil/commit_diff.go` の `CommitDiffProvider`（ロックフリーな外部 `git` CLI、`Close()` + `Context` キャンセル、第 1 親との比較、ルートコミットは空ツリー比較、マージは `[Merge]` 注記、500 ファイル上限）が `filediff.go` の `loadCommitFilePatchCLI` を再利用して単一ファイル Diff を生成します。`commitDrillState` は `filesCancel` / `patchCancel` を独立管理し、脱出・再進入・ファイル切替・`w` トグル・終了時にキャンセルします（`context.Canceled` / `context.DeadlineExceeded` はキャッシュ非汚染）。
 - **状態隔離・完全復帰**: すべての状態は `commitDrillState`（[pkg/tui/commit_drill.go](../pkg/tui/commit_drill.go)）に閉じ込めて保持されるため、`Backspace` または左ペインの `Esc`（フィルタ未適用時）で元の画面（カーソル・スクロール・Log/Blame・検索・フィルタ・Risk）へ完全に復帰します。
 - **左ペイン（`Commit Files`）**: 初期全展開のディレクトリツリー。ファイル行に `[A]`/`[M]`/`[D]`/`[B]` バッジを表示し、`j`/`k`、`Space`/`Enter`/`→`/`←`/`h`、`o`/`O`、`s`（カーソル保持ソート）、`/` パスフィルタに対応。
 - **右ペイン**: ディレクトリ／ルート選択時はコミット全文と直下ファイル一覧、ファイル選択時は単一コミット統一 Diff（`[`/`]` Hunk ジャンプ、`/` インクリメンタル検索、`n`/`N`、スクロール）を表示します。
@@ -220,7 +220,7 @@ sequenceDiagram
 
 ## 13. 空白無視 Diff トグル（`w`）＆ しきい値フィルタ（`t`）
 
-- **空白無視トグル（`w` キー）**: `FileDiffProvider.LoadWithOptions` / `CommitDiffProvider.LoadCommitFilePatchWithOptions` により、ASCII 空白（`' '`, `'\t'`, `'\r'`, `'\n'`, `'\v'`, `'\f'`、全角空白は保持）を比較時のみ正規化し、元のインデントと正確な `@@` 行番号を復元した `git diff -w` 相当の差分を右ペインに表示します。通常 Diff と別キャッシュで保持され、`Details / Diff [ignore-ws]`（ドリルダウンでは `Commit / Diff [ignore-ws]`）ヘッダ・`[w] IgnoreWS:on` フッタで状態を示します。Blame 行同期・検索・ドリルダウン引き継ぎ／復帰に対応。
+- **空白無視トグル（`w` キー）**: 一本化された `Options.DiffLoader` / `Options.CommitPatchLoader`（`FileDiffProvider.LoadContext` / `CommitDiffProvider.LoadCommitFilePatchWithOptionsContext`）により、ネイティブ `git diff -w`（`--no-ext-diff --no-textconv` 等と設定隔離）による差分を右ペインに表示します。通常 Diff と別キャッシュで保持され、`diffCancel` / `patchCancel` によるキャンセル制御（キャンセル時はキャッシュ非汚染）、`Details / Diff [ignore-ws]`（ドリルダウンでは `Commit / Diff [ignore-ws]`）ヘッダ・`[w] IgnoreWS:on` フッタで状態を示します。Blame 行同期・検索・ドリルダウン引き継ぎ／復帰に対応。
 - **しきい値フィルタ（`t` キー）**: メイン左ペインで `Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L` → `Off` の 5 段階を循環し、微小変更や 0 行バイナリファイルを非表示にします。`/` パスフィルタ・`S` Author フィルタと AND 合成し、展開状態・カーソル位置を維持しつつ非表示件数（`[>=1%: N hidden]` / `Min: >=1% (N hidden)`）を明示します。Tree フォーカス時の `Esc` は `/` → Author → `t` の 3 段階で解除されます。
 
 ---

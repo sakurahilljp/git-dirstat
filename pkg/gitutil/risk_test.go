@@ -1,77 +1,79 @@
 package gitutil
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/filemode"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
 func TestNewRiskProvider_ValidationErrors(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	h := addCommit(t, repo, dir, "a.txt", []byte("hello\n"), "init")
-	commit, err := repo.CommitObject(h)
-	if err != nil {
-		t.Fatalf("failed to load commit: %v", err)
-	}
+	_ = repo
+	h := commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
+	commit := h
+	_ = commit
 	nonRepoDir := t.TempDir()
+
+	repoCtx := testRepoContext(dir)
+	nonRepoCtx := &RepositoryContext{RepoRoot: nonRepoDir, GitDir: nonRepoDir, HasWorkTree: true}
 
 	tests := []struct {
 		name     string
 		resolved *ResolvedCommits
-		repoRoot string
+		repoCtx  *RepositoryContext
 		wantSub  string
 	}{
 		{
 			name:     "nil resolved",
 			resolved: nil,
-			repoRoot: dir,
+			repoCtx:  repoCtx,
 			wantSub:  "resolved commits must not be nil",
 		},
 		{
-			name:     "empty repoRoot",
-			resolved: &ResolvedCommits{IsWorkingTree: true, HeadCommit: commit},
-			repoRoot: "",
-			wantSub:  "repository root is required for risk analysis",
+			name:     "nil repoCtx",
+			resolved: &ResolvedCommits{IsWorkingTree: true, HeadHash: commit},
+			repoCtx:  nil,
+			wantSub:  "repository context with git directory is required for risk analysis",
 		},
 		{
-			name:     "whitespace repoRoot",
-			resolved: &ResolvedCommits{IsWorkingTree: true, HeadCommit: commit},
-			repoRoot: "   \t ",
-			wantSub:  "repository root is required for risk analysis",
+			name:     "whitespace gitDir",
+			resolved: &ResolvedCommits{IsWorkingTree: true, HeadHash: commit},
+			repoCtx:  &RepositoryContext{RepoRoot: dir, GitDir: "   \t ", HasWorkTree: true},
+			wantSub:  "repository context with git directory is required for risk analysis",
 		},
 		{
 			name:     "working tree nil HeadCommit",
-			resolved: &ResolvedCommits{IsWorkingTree: true, HeadCommit: nil},
-			repoRoot: dir,
+			resolved: &ResolvedCommits{IsWorkingTree: true, HeadHash: ""},
+			repoCtx:  repoCtx,
 			wantSub:  "HEAD commit is required for working tree risk analysis",
 		},
 		{
 			name:     "commit diff nil FromCommit",
-			resolved: &ResolvedCommits{IsWorkingTree: false, FromCommit: nil, ToCommit: commit},
-			repoRoot: dir,
+			resolved: &ResolvedCommits{IsWorkingTree: false, FromHash: "", ToHash: commit},
+			repoCtx:  repoCtx,
 			wantSub:  "base commit is required for commit range risk analysis",
 		},
 		{
 			name:     "commit diff nil ToCommit",
-			resolved: &ResolvedCommits{IsWorkingTree: false, FromCommit: commit, ToCommit: nil},
-			repoRoot: dir,
+			resolved: &ResolvedCommits{IsWorkingTree: false, FromHash: commit, ToHash: ""},
+			repoCtx:  repoCtx,
 			wantSub:  "target commit is required for commit range risk analysis",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := NewRiskProvider(tc.resolved, tc.repoRoot, RiskOptions{})
+			p, err := NewRiskProvider(tc.resolved, tc.repoCtx, RiskOptions{})
 			if err == nil {
 				_ = p.Close()
 				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
@@ -86,30 +88,27 @@ func TestNewRiskProvider_ValidationErrors(t *testing.T) {
 		})
 	}
 
-	t.Run("lazy_open_non_git_repoRoot_fails_on_Load", func(t *testing.T) {
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: commit}, nonRepoDir, RiskOptions{})
+	t.Run("lazy_open_non_git_repoCtx_fails_on_Load", func(t *testing.T) {
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: commit}, nonRepoCtx, RiskOptions{})
 		if err != nil {
 			t.Fatalf("expected lazy NewRiskProvider to succeed, got %v", err)
 		}
 		defer func() { _ = p.Close() }()
-		if p.repo != nil {
-			t.Errorf("expected repo to remain nil before first Load")
-		}
 		_, err = p.Load(map[string]int{"a.go": 10})
 		if err == nil {
-			t.Fatalf("expected Load on non-git repoRoot to fail")
+			t.Fatalf("expected Load on non-git repoCtx to fail")
 		}
 		var exitErr *model.ExitCodeError
 		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
 			t.Errorf("expected ExitCodeError(1), got %T (%v)", err, err)
 		}
-		if !strings.Contains(strings.ToLower(err.Error()), "failed to open git repository") {
-			t.Errorf("error %q does not contain %q", err.Error(), "failed to open git repository")
+		if !strings.Contains(strings.ToLower(err.Error()), "failed to analyze risk history") {
+			t.Errorf("error %q does not contain %q", err.Error(), "failed to analyze risk history")
 		}
 	})
 
 	t.Run("default options", func(t *testing.T) {
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: commit}, dir, RiskOptions{
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: commit}, testRepoContext(dir), RiskOptions{
 			WorkingTreeDays:       0,
 			WorkingTreeMaxCommits: -3,
 		})
@@ -117,9 +116,6 @@ func TestNewRiskProvider_ValidationErrors(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		defer func() { _ = p.Close() }()
-		if p.repo != nil {
-			t.Errorf("expected repo to remain nil until first Load")
-		}
 		if p.opts.WorkingTreeDays != DefaultRiskWorkingTreeDays {
 			t.Errorf("WorkingTreeDays = %d, want %d", p.opts.WorkingTreeDays, DefaultRiskWorkingTreeDays)
 		}
@@ -133,38 +129,36 @@ func TestNewRiskProvider_ValidationErrors(t *testing.T) {
 }
 
 func TestRiskProvider_CommitRangeAndThreeDot(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2026, 1, 10, 10, 0, 0, 0, time.UTC)
 
 	// Ancestor & base commit (must be excluded from from..to).
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv0\n"), "fix: ancestor fix", "OldDev", "old@example.com", base)
-	baseHash := addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv1\n"), "revert ancestor", "BaseDev", "base@example.com", base.Add(time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv0\n"), "fix: ancestor fix", "OldDev", "old@example.com", base)
+	baseHash := addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv1\n"), "revert ancestor", "BaseDev", "base@example.com", base.Add(time.Minute))
 
 	// Commits inside range baseHash..headHash.
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv2\n"), "feat: update core", "Alice", "alice@example.com", base.Add(2*time.Minute))
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv3\n"), "fix: handle nil", "Alice Cap", "ALICE@EXAMPLE.COM", base.Add(3*time.Minute))
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv4\n"), `Revert "fix: handle nil"`, "Bob", "", base.Add(4*time.Minute))
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv5\n"), "chore: style", "bob", "", base.Add(5*time.Minute))
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv6\n"), "chore: unknown author", "", "", base.Add(6*time.Minute))
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv7\n"), "chore: email only", "", "carol@example.com", base.Add(7*time.Minute))
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv8\n"), "chore: extra dave", "Dave", "dave@example.com", base.Add(8*time.Minute))
-	addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv9\n"), "chore: extra eve", "Eve", "eve@example.com", base.Add(9*time.Minute))
-	headHash := addCommitWithAuthor(t, repo, dir, "pkg/core.go", []byte("package pkg\nv10\n"), "chore: extra frank", "Frank", "frank@example.com", base.Add(10*time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv2\n"), "feat: update core", "Alice", "alice@example.com", base.Add(2*time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv3\n"), "fix: handle nil", "Alice Cap", "ALICE@EXAMPLE.COM", base.Add(3*time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv4\n"), `Revert "fix: handle nil"`, "Bob", "", base.Add(4*time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv5\n"), "chore: style", "bob", "", base.Add(5*time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv6\n"), "chore: unknown author", "", "", base.Add(6*time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv7\n"), "chore: email only", "", "carol@example.com", base.Add(7*time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv8\n"), "chore: extra dave", "Dave", "dave@example.com", base.Add(8*time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv9\n"), "chore: extra eve", "Eve", "eve@example.com", base.Add(9*time.Minute))
+	headHash := addCommitWithAuthor(t, dir, "pkg/core.go", []byte("package pkg\nv10\n"), "chore: extra frank", "Frank", "frank@example.com", base.Add(10*time.Minute))
 
-	fromCommit, err := repo.CommitObject(baseHash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	toCommit, err := repo.CommitObject(headHash)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fromCommit := baseHash
+	_ = fromCommit
+	toCommit := headHash
+	_ = toCommit
 
 	provider, err := NewRiskProvider(&ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    fromCommit,
-		ToCommit:      toCommit,
-	}, dir, RiskOptions{})
+		FromHash:      fromCommit,
+		ToHash:        toCommit,
+	}, testRepoContext(dir), RiskOptions{})
 	if err != nil {
 		t.Fatalf("NewRiskProvider failed: %v", err)
 	}
@@ -211,8 +205,8 @@ func TestRiskProvider_CommitRangeAndThreeDot(t *testing.T) {
 	// Same commit range (from == to) and reversed range (to..from) analyze 0 commits.
 	for _, tc := range []struct {
 		name string
-		from *object.Commit
-		to   *object.Commit
+		from string
+		to   string
 	}{
 		{name: "same_commit", from: toCommit, to: toCommit},
 		{name: "reversed_range", from: toCommit, to: fromCommit},
@@ -220,9 +214,9 @@ func TestRiskProvider_CommitRangeAndThreeDot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := NewRiskProvider(&ResolvedCommits{
 				IsWorkingTree: false,
-				FromCommit:    tc.from,
-				ToCommit:      tc.to,
-			}, dir, RiskOptions{})
+				FromHash:      tc.from,
+				ToHash:        tc.to,
+			}, testRepoContext(dir), RiskOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -244,35 +238,22 @@ func TestRiskProvider_CommitRangeAndThreeDot(t *testing.T) {
 	// 3-dot merge-base via ResolveCommits.
 	t.Run("three_dot_merge_base", func(t *testing.T) {
 		dir3, repo3 := initTempRepoForFileDiff(t)
-		mb := addCommitWithAuthor(t, repo3, dir3, "x.go", []byte("base\n"), "base", "Base", "base@example.com", base)
-		wt, err := repo3.Worktree()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := wt.Checkout(&git.CheckoutOptions{
-			Branch: plumbing.NewBranchReferenceName("feature"),
-			Create: true,
-			Hash:   mb,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		feat1 := addCommitWithAuthor(t, repo3, dir3, "x.go", []byte("feat1\n"), "fix: feat1", "Alice", "a@example.com", base.Add(time.Minute))
-		if err := wt.Checkout(&git.CheckoutOptions{
-			Branch: plumbing.NewBranchReferenceName("master"),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		main1 := addCommitWithAuthor(t, repo3, dir3, "x.go", []byte("main1\n"), "revert main1", "Bob", "b@example.com", base.Add(2*time.Minute))
+		_ = repo3
+		mb := addCommitWithAuthor(t, dir3, "x.go", []byte("base\n"), "base", "Base", "base@example.com", base)
+		checkoutTestBranch(t, dir3, "feature", mb, true)
+		feat1 := addCommitWithAuthor(t, dir3, "x.go", []byte("feat1\n"), "fix: feat1", "Alice", "a@example.com", base.Add(time.Minute))
+		checkoutTestBranch(t, dir3, "main", mb, false)
+		main1 := addCommitWithAuthor(t, dir3, "x.go", []byte("main1\n"), "revert main1", "Bob", "b@example.com", base.Add(2*time.Minute))
 
-		resolved, err := ResolveCommits(repo3, model.CommitOptions{
+		resolved, err := ResolveCommits(context.Background(), testRepoContext(dir3), model.CommitOptions{
 			SpecType: model.CommitSpecThreeDot,
-			Commit1:  main1.String(),
-			Commit2:  feat1.String(),
+			Commit1:  main1,
+			Commit2:  feat1,
 		})
 		if err != nil {
 			t.Fatalf("ResolveCommits 3-dot failed: %v", err)
 		}
-		p, err := NewRiskProvider(resolved, dir3, RiskOptions{})
+		p, err := NewRiskProvider(resolved, testRepoContext(dir3), RiskOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -293,17 +274,19 @@ func TestRiskProvider_CommitRangeAndThreeDot(t *testing.T) {
 }
 
 func TestRiskProvider_DirectoryUniqueRollupAndBubbleUp(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2026, 2, 1, 9, 0, 0, 0, time.UTC)
 
 	// Commit 1 touches BOTH files in pkg/a/. Must count as 1 commit & 1 author for pkg/a, pkg, and "".
-	commitMultipleFiles(t, repo, dir, map[string][]byte{
+	commitMultipleFiles(t, "", dir, map[string][]byte{
 		"pkg/a/one.go": []byte("package a\nvar One = 1\n"),
 		"pkg/a/two.go": []byte("package a\nvar Two = 2\n"),
 	}, "feat: init pkg/a", "Alice", "alice@example.com", base)
 
 	// Commit 2 touches pkg/a/one.go and pkg/b/three.go (fix commit by Bob).
-	commitMultipleFiles(t, repo, dir, map[string][]byte{
+	commitMultipleFiles(t, "", dir, map[string][]byte{
 		"pkg/a/one.go":   []byte("package a\nvar One = 2\n"),
 		"pkg/b/three.go": []byte("package b\nvar Three = 3\n"),
 	}, "fix: cross-package bug", "Bob", "bob@example.com", base.Add(time.Minute))
@@ -312,13 +295,11 @@ func TestRiskProvider_DirectoryUniqueRollupAndBubbleUp(t *testing.T) {
 	// Wait: pkg/a/two.go has commits=1, authors=1, fix=0, revert=0, changedLines=10 => score 0 LOW.
 	// pkg/b/three.go has commits=1, authors=1, fix=1 (+2), changedLines=120 (+1) => score 3 MED.
 	// README.md has 0 commits in repo (changed only in commit 4 below? No, keep untracked) -> changedLines=10 => LOW.
-	headHash := addCommitWithAuthor(t, repo, dir, "pkg/a/one.go", []byte("package a\nvar One = 1\n"), "revert one", "Carol", "carol@example.com", base.Add(2*time.Minute))
+	headHash := addCommitWithAuthor(t, dir, "pkg/a/one.go", []byte("package a\nvar One = 1\n"), "revert one", "Carol", "carol@example.com", base.Add(2*time.Minute))
 
-	head, err := repo.CommitObject(headHash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+	head := headHash
+	_ = head
+	p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 		Now: func() time.Time { return base.Add(24 * time.Hour) },
 	})
 	if err != nil {
@@ -388,16 +369,14 @@ func TestRiskProvider_DirectoryUniqueRollupAndBubbleUp(t *testing.T) {
 
 	// Test single commit touching 2 files in pkg/a specifically (verifying exact 1 commit / 1 author).
 	t.Run("single_commit_two_files_same_dir", func(t *testing.T) {
-		dir2, repo2 := initTempRepoForFileDiff(t)
-		h1 := commitMultipleFiles(t, repo2, dir2, map[string][]byte{
+		dir2, _ := initTempRepoForFileDiff(t)
+		h1 := commitMultipleFiles(t, "", dir2, map[string][]byte{
 			"pkg/a/x.go": []byte("x\n"),
 			"pkg/a/y.go": []byte("y\n"),
 		}, "feat: add x and y", "Alice", "alice@example.com", base)
-		head2, err := repo2.CommitObject(h1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p2, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head2}, dir2, RiskOptions{
+		head2 := h1
+		_ = head2
+		p2, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head2}, testRepoContext(dir2), RiskOptions{
 			Now: func() time.Time { return base.Add(time.Hour) },
 		})
 		if err != nil {
@@ -418,34 +397,32 @@ func TestRiskProvider_DirectoryUniqueRollupAndBubbleUp(t *testing.T) {
 }
 
 func TestRiskProvider_MergeCommitExclusion(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
 
-	cRootHash := addCommitWithAuthor(t, repo, dir, "a.go", []byte("v0\n"), "root", "Alice", "a@example.com", base)
+	cRootHash := addCommitWithAuthor(t, dir, "a.go", []byte("v0\n"), "root", "Alice", "a@example.com", base)
 
-	vMainBlob := storeBlob(t, repo, []byte("v-main\n"))
-	vSideBlob := storeBlob(t, repo, []byte("v-side\n"))
-	vMergeBlob := storeBlob(t, repo, []byte("v-merge\n"))
+	vMainBlob := storeBlob(t, dir, []byte("v-main\n"))
+	vSideBlob := storeBlob(t, dir, []byte("v-side\n"))
+	vMergeBlob := storeBlob(t, dir, []byte("v-merge\n"))
 
-	mainTree := storeTree(t, repo, []object.TreeEntry{{Name: "a.go", Mode: filemode.Regular, Hash: vMainBlob}})
-	sideTree := storeTree(t, repo, []object.TreeEntry{{Name: "a.go", Mode: filemode.Regular, Hash: vSideBlob}})
-	mergeTree := storeTree(t, repo, []object.TreeEntry{{Name: "a.go", Mode: filemode.Regular, Hash: vMergeBlob}})
+	mainTree := storeTree(t, dir, []testTreeEntry{{Name: "a.go", Mode: "100644", Type: "blob", Hash: vMainBlob}})
+	sideTree := storeTree(t, dir, []testTreeEntry{{Name: "a.go", Mode: "100644", Type: "blob", Hash: vSideBlob}})
+	mergeTree := storeTree(t, dir, []testTreeEntry{{Name: "a.go", Mode: "100644", Type: "blob", Hash: vMergeBlob}})
 
-	cMainHash := createCommitObject(t, repo, mainTree, []plumbing.Hash{cRootHash}, "main change", "Alice", "a@example.com", base.Add(time.Minute))
-	cSideHash := createCommitObject(t, repo, sideTree, []plumbing.Hash{cRootHash}, "fix: side change", "Bob", "b@example.com", base.Add(2*time.Minute))
-	cMergeHash := createCommitObject(t, repo, mergeTree, []plumbing.Hash{cMainHash, cSideHash}, "revert merge commit", "Carol", "c@example.com", base.Add(3*time.Minute))
+	cMainHash := createCommitObject(t, dir, mainTree, []string{cRootHash}, "main change", "Alice", "a@example.com", base.Add(time.Minute))
+	cSideHash := createCommitObject(t, dir, sideTree, []string{cRootHash}, "fix: side change", "Bob", "b@example.com", base.Add(2*time.Minute))
+	cMergeHash := createCommitObject(t, dir, mergeTree, []string{cMainHash, cSideHash}, "revert merge commit", "Carol", "c@example.com", base.Add(3*time.Minute))
 
-	cRoot, err := repo.CommitObject(cRootHash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cMerge, err := repo.CommitObject(cMergeHash)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cRoot := cRootHash
+	_ = cRoot
+	cMerge := cMergeHash
+	_ = cMerge
 
 	// Working-tree mode: root, main, side counted (3); merge excluded.
-	wtProvider, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: cMerge}, dir, RiskOptions{
+	wtProvider, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: cMerge}, testRepoContext(dir), RiskOptions{
 		Now: func() time.Time { return base.Add(time.Hour) },
 	})
 	if err != nil {
@@ -467,9 +444,9 @@ func TestRiskProvider_MergeCommitExclusion(t *testing.T) {
 	// Commit-diff range mode (cRoot..cMerge): main and side counted (2); root & merge excluded.
 	rangeProvider, err := NewRiskProvider(&ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    cRoot,
-		ToCommit:      cMerge,
-	}, dir, RiskOptions{})
+		FromHash:      cRoot,
+		ToHash:        cMerge,
+	}, testRepoContext(dir), RiskOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,31 +465,23 @@ func TestRiskProvider_MergeCommitExclusion(t *testing.T) {
 }
 
 func TestRiskProvider_RootCommitAndRename(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
 
 	// Root commit creates pkg/old.go.
-	addCommitWithAuthor(t, repo, dir, "pkg/old.go", []byte("package pkg\nfunc Old() {}\n"), "initial commit", "Alice", "a@example.com", base)
+	rootHash := addCommitWithAuthor(t, dir, "pkg/old.go", []byte("package pkg\nfunc Old() {}\n"), "initial commit", "Alice", "a@example.com", base)
 
-	// Rename commit moves pkg/old.go -> pkg/new.go via Worktree Move.
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := wt.Move("pkg/old.go", "pkg/new.go"); err != nil {
-		t.Fatalf("wt.Move failed: %v", err)
-	}
-	sig := &object.Signature{Name: "Bob", Email: "b@example.com", When: base.Add(time.Minute)}
-	headHash, err := wt.Commit("rename old to new", &git.CommitOptions{Author: sig, Committer: sig})
-	if err != nil {
-		t.Fatalf("rename commit failed: %v", err)
-	}
+	// Rename commit moves pkg/old.go -> pkg/new.go via git mv.
+	runTestGit(t, dir, "mv", "pkg/old.go", "pkg/new.go")
+	treeRen := runTestGit(t, dir, "write-tree")
+	headHash := writeTestCommit(t, dir, treeRen, "Bob", "b@example.com", base.Add(time.Minute), "rename old to new", rootHash)
+	setTestRef(t, dir, "HEAD", headHash)
 
-	head, err := repo.CommitObject(headHash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+	head := headHash
+	_ = head
+	p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 		Now: func() time.Time { return base.Add(time.Hour) },
 	})
 	if err != nil {
@@ -542,29 +511,29 @@ func TestRiskProvider_RootCommitAndRename(t *testing.T) {
 }
 
 func TestRiskProvider_WorkingTreeWindowAndCap(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	exactCutoff := now.AddDate(0, 0, -90)
 
 	// Strictly outside 90d cutoff (-90d - 1s): must be excluded.
-	addCommitWithAuthor(t, repo, dir, "old.go", []byte("old\n"), "outside window", "Old", "old@example.com", exactCutoff.Add(-time.Second))
+	addCommitWithAuthor(t, dir, "old.go", []byte("old\n"), "outside window", "Old", "old@example.com", exactCutoff.Add(-time.Second))
 	// Exactly at 90d cutoff (not Before(since)): must be included.
-	addCommitWithAuthor(t, repo, dir, "seq.go", []byte("v1\n"), "at cutoff", "Alice", "a@example.com", exactCutoff)
-	addCommitWithAuthor(t, repo, dir, "seq.go", []byte("v2\n"), "mid", "Bob", "b@example.com", now.AddDate(0, 0, -10))
-	hNewest := addCommitWithAuthor(t, repo, dir, "seq.go", []byte("v3\n"), "newest", "Carol", "c@example.com", now.AddDate(0, 0, -1))
+	addCommitWithAuthor(t, dir, "seq.go", []byte("v1\n"), "at cutoff", "Alice", "a@example.com", exactCutoff)
+	addCommitWithAuthor(t, dir, "seq.go", []byte("v2\n"), "mid", "Bob", "b@example.com", now.AddDate(0, 0, -10))
+	hNewest := addCommitWithAuthor(t, dir, "seq.go", []byte("v3\n"), "newest", "Carol", "c@example.com", now.AddDate(0, 0, -1))
 
 	// Add a merge commit inside the window; it must NOT count toward WorkingTreeMaxCommits.
-	baseBlob := storeBlob(t, repo, []byte("v3\n"))
-	baseTree := storeTree(t, repo, []object.TreeEntry{{Name: "seq.go", Mode: filemode.Regular, Hash: baseBlob}})
-	mergeHash := createCommitObject(t, repo, baseTree, []plumbing.Hash{hNewest, hNewest}, "merge noop", "MergeBot", "m@example.com", now)
+	baseBlob := storeBlob(t, dir, []byte("v3\n"))
+	baseTree := storeTree(t, dir, []testTreeEntry{{Name: "seq.go", Mode: "100644", Type: "blob", Hash: baseBlob}})
+	mergeHash := createCommitObject(t, dir, baseTree, []string{hNewest, hNewest}, "merge noop", "MergeBot", "m@example.com", now)
 
-	head, err := repo.CommitObject(mergeHash)
-	if err != nil {
-		t.Fatal(err)
-	}
+	head := mergeHash
+	_ = head
 
 	// Exact cap == 3 non-merge commits -> Truncated == false.
-	pExact, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+	pExact, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 		WorkingTreeDays:       90,
 		WorkingTreeMaxCommits: 3,
 		Now:                   func() time.Time { return now },
@@ -604,7 +573,7 @@ func TestRiskProvider_WorkingTreeWindowAndCap(t *testing.T) {
 	}
 
 	// Cap == 2 < 3 non-merge commits -> Truncated == true.
-	pCap, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+	pCap, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 		WorkingTreeDays:       90,
 		WorkingTreeMaxCommits: 2,
 		Now:                   func() time.Time { return now },
@@ -634,15 +603,15 @@ func TestRiskProvider_WorkingTreeWindowAndCap(t *testing.T) {
 }
 
 func TestRiskProvider_EmptyNormalizationCloseAndConcurrency(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
-	h := addCommitWithAuthor(t, repo, dir, "pkg/a.go", []byte("v1\n"), "init", "Alice", "a@example.com", base)
-	head, err := repo.CommitObject(h)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := addCommitWithAuthor(t, dir, "pkg/a.go", []byte("v1\n"), "init", "Alice", "a@example.com", base)
+	head := h
+	_ = head
 
-	p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+	p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 		Now: func() time.Time { return base.Add(time.Hour) },
 	})
 	if err != nil {
@@ -740,16 +709,14 @@ func TestRiskProvider_EmptyNormalizationCloseAndConcurrency(t *testing.T) {
 
 	// Author display name prefers a non-empty Author.Name over an earlier email-only commit.
 	t.Run("author_display_name_upgrade", func(t *testing.T) {
-		upgradeDir, upgradeRepo := initTempRepoForFileDiff(t)
+		upgradeDir, _ := initTempRepoForFileDiff(t)
 		ts := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
 		// Older commit has full Name; newer commit (visited first by newest-first walk) has empty Name.
-		addCommitWithAuthor(t, upgradeRepo, upgradeDir, "pkg/u.go", []byte("v1\n"), "feat: init", "Carol", "carol@example.com", ts)
-		h := addCommitWithAuthor(t, upgradeRepo, upgradeDir, "pkg/u.go", []byte("v2\n"), "feat: email only", "", "CAROL@EXAMPLE.COM", ts.Add(time.Minute))
-		hc, err := upgradeRepo.CommitObject(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		up, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: hc}, upgradeDir, RiskOptions{
+		addCommitWithAuthor(t, upgradeDir, "pkg/u.go", []byte("v1\n"), "feat: init", "Carol", "carol@example.com", ts)
+		h := addCommitWithAuthor(t, upgradeDir, "pkg/u.go", []byte("v2\n"), "feat: email only", "", "CAROL@EXAMPLE.COM", ts.Add(time.Minute))
+		hc := h
+		_ = hc
+		up, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: hc}, testRepoContext(upgradeDir), RiskOptions{
 			Now: func() time.Time { return ts.Add(2 * time.Minute) },
 		})
 		if err != nil {
@@ -768,8 +735,8 @@ func TestRiskProvider_EmptyNormalizationCloseAndConcurrency(t *testing.T) {
 
 	// Missing commit hash returns runtime ExitCodeError(1).
 	t.Run("missing_commit_errors", func(t *testing.T) {
-		missing := &object.Commit{Hash: plumbing.NewHash("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")}
-		pWT, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: missing}, dir, RiskOptions{})
+		missing := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+		pWT, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: missing}, testRepoContext(dir), RiskOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -783,7 +750,7 @@ func TestRiskProvider_EmptyNormalizationCloseAndConcurrency(t *testing.T) {
 			}
 		}
 
-		pRange, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: false, FromCommit: missing, ToCommit: head}, dir, RiskOptions{})
+		pRange, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: false, FromHash: missing, ToHash: head}, testRepoContext(dir), RiskOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -800,13 +767,13 @@ func TestRiskProvider_EmptyNormalizationCloseAndConcurrency(t *testing.T) {
 }
 
 func TestRiskProvider_LazyOpenAndCloseLifecycle(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
-	h := addCommitWithAuthor(t, repo, dir, "pkg/a.go", []byte("v1\n"), "init", "Alice", "a@example.com", base)
-	head, err := repo.CommitObject(h)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := addCommitWithAuthor(t, dir, "pkg/a.go", []byte("v1\n"), "init", "Alice", "a@example.com", base)
+	head := h
+	_ = head
 	nonRepoDir := t.TempDir()
 
 	assertClosedErr := func(t *testing.T, err error) {
@@ -824,17 +791,13 @@ func TestRiskProvider_LazyOpenAndCloseLifecycle(t *testing.T) {
 	}
 
 	t.Run("lazy_open_and_empty_early_return", func(t *testing.T) {
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return base.Add(time.Hour) },
 		})
 		if err != nil {
 			t.Fatalf("NewRiskProvider failed: %v", err)
 		}
 		defer func() { _ = p.Close() }()
-
-		if p.repo != nil {
-			t.Fatalf("expected p.repo == nil after NewRiskProvider")
-		}
 
 		for name, fc := range map[string]map[string]int{
 			"nil":       nil,
@@ -848,17 +811,11 @@ func TestRiskProvider_LazyOpenAndCloseLifecycle(t *testing.T) {
 			if rep.Files == nil || rep.Dirs == nil || len(rep.Files) != 0 || len(rep.Dirs) != 0 {
 				t.Errorf("empty Load(%s) unexpected report: %+v", name, rep)
 			}
-			if p.repo != nil {
-				t.Errorf("expected p.repo to stay nil after empty Load(%s)", name)
-			}
 		}
 
 		rep, err := p.Load(map[string]int{"pkg/a.go": 10})
 		if err != nil {
 			t.Fatalf("first non-empty Load failed: %v", err)
-		}
-		if p.repo == nil {
-			t.Fatalf("expected p.repo to be opened on first non-empty Load")
 		}
 		if rep.Files["pkg/a.go"].Commits != 1 {
 			t.Errorf("pkg/a.go Commits = %d, want 1", rep.Files["pkg/a.go"].Commits)
@@ -866,20 +823,14 @@ func TestRiskProvider_LazyOpenAndCloseLifecycle(t *testing.T) {
 	})
 
 	t.Run("non_repo_dir_lazy_open_failure", func(t *testing.T) {
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, nonRepoDir, RiskOptions{})
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, &RepositoryContext{RepoRoot: nonRepoDir, GitDir: nonRepoDir}, RiskOptions{})
 		if err != nil {
 			t.Fatalf("NewRiskProvider should not open repo eagerly, got %v", err)
 		}
 		defer func() { _ = p.Close() }()
 
-		if p.repo != nil {
-			t.Fatalf("expected p.repo == nil before Load")
-		}
 		if _, err := p.Load(nil); err != nil {
 			t.Fatalf("expected empty Load to return early without opening repo, got %v", err)
-		}
-		if p.repo != nil {
-			t.Fatalf("expected p.repo == nil after empty Load")
 		}
 
 		_, err = p.Load(map[string]int{"pkg/a.go": 5})
@@ -890,37 +841,25 @@ func TestRiskProvider_LazyOpenAndCloseLifecycle(t *testing.T) {
 		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
 			t.Errorf("expected ExitCodeError(1), got %T (%v)", err, err)
 		}
-		if p.repo != nil {
-			t.Errorf("expected p.repo to remain nil after failed open")
-		}
 	})
 
 	t.Run("close_before_first_load_prevents_load", func(t *testing.T) {
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{})
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{})
 		if err != nil {
 			t.Fatalf("NewRiskProvider failed: %v", err)
 		}
-		if p.repo != nil {
-			t.Fatalf("expected p.repo == nil after NewRiskProvider")
-		}
 		if err := p.Close(); err != nil {
 			t.Fatalf("Close before Load failed: %v", err)
-		}
-		if p.repo != nil {
-			t.Errorf("expected p.repo to remain nil after Close before Load")
 		}
 
 		_, err = p.Load(nil)
 		assertClosedErr(t, err)
 		_, err = p.Load(map[string]int{"pkg/a.go": 10})
 		assertClosedErr(t, err)
-		if p.repo != nil {
-			t.Errorf("expected p.repo to remain nil after rejected Load")
-		}
 	})
 
 	t.Run("load_after_close_empty_and_non_empty", func(t *testing.T) {
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return base.Add(time.Hour) },
 		})
 		if err != nil {
@@ -929,14 +868,8 @@ func TestRiskProvider_LazyOpenAndCloseLifecycle(t *testing.T) {
 		if _, err := p.Load(map[string]int{"pkg/a.go": 10}); err != nil {
 			t.Fatalf("initial Load failed: %v", err)
 		}
-		if p.repo == nil {
-			t.Fatalf("expected p.repo != nil after non-empty Load")
-		}
 		if err := p.Close(); err != nil {
 			t.Fatalf("Close failed: %v", err)
-		}
-		if p.repo != nil {
-			t.Errorf("expected p.repo == nil after Close")
 		}
 
 		_, err = p.Load(nil)
@@ -949,18 +882,18 @@ func TestRiskProvider_LazyOpenAndCloseLifecycle(t *testing.T) {
 }
 
 func TestRiskProvider_AuthorDisplayNameUpgradeAndReverse(t *testing.T) {
+	t.Parallel()
 	ts := time.Date(2026, 7, 2, 10, 0, 0, 0, time.UTC)
 
 	t.Run("email_only_first_then_named_upgrades", func(t *testing.T) {
 		dir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 		// Working-tree walk is newest-first: empty-name commit is visited before named commit.
-		addCommitWithAuthor(t, repo, dir, "pkg/u.go", []byte("v1\n"), "feat: named older", "Carol", "carol@example.com", ts)
-		h := addCommitWithAuthor(t, repo, dir, "pkg/u.go", []byte("v2\n"), "feat: email newer", "", "CAROL@EXAMPLE.COM", ts.Add(time.Minute))
-		hc, err := repo.CommitObject(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: hc}, dir, RiskOptions{
+		addCommitWithAuthor(t, dir, "pkg/u.go", []byte("v1\n"), "feat: named older", "Carol", "carol@example.com", ts)
+		h := addCommitWithAuthor(t, dir, "pkg/u.go", []byte("v2\n"), "feat: email newer", "", "CAROL@EXAMPLE.COM", ts.Add(time.Minute))
+		hc := h
+		_ = hc
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: hc}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return ts.Add(time.Hour) },
 		})
 		if err != nil {
@@ -982,14 +915,13 @@ func TestRiskProvider_AuthorDisplayNameUpgradeAndReverse(t *testing.T) {
 
 	t.Run("named_first_then_email_only_preserves_name", func(t *testing.T) {
 		dir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 		// Working-tree walk is newest-first: named commit is visited before email-only commit.
-		addCommitWithAuthor(t, repo, dir, "pkg/u.go", []byte("v1\n"), "feat: email older", "", "CAROL@EXAMPLE.COM", ts)
-		h := addCommitWithAuthor(t, repo, dir, "pkg/u.go", []byte("v2\n"), "feat: named newer", "Carol", "carol@example.com", ts.Add(time.Minute))
-		hc, err := repo.CommitObject(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: hc}, dir, RiskOptions{
+		addCommitWithAuthor(t, dir, "pkg/u.go", []byte("v1\n"), "feat: email older", "", "CAROL@EXAMPLE.COM", ts)
+		h := addCommitWithAuthor(t, dir, "pkg/u.go", []byte("v2\n"), "feat: named newer", "Carol", "carol@example.com", ts.Add(time.Minute))
+		hc := h
+		_ = hc
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: hc}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return ts.Add(time.Hour) },
 		})
 		if err != nil {
@@ -1011,10 +943,10 @@ func TestRiskProvider_AuthorDisplayNameUpgradeAndReverse(t *testing.T) {
 
 	t.Run("accumulator_duplicate_hash_and_tiebreak", func(t *testing.T) {
 		acc := newRiskAccumulator()
-		h1 := plumbing.NewHash("1111111111111111111111111111111111111111")
-		h2 := plumbing.NewHash("2222222222222222222222222222222222222222")
-		h3 := plumbing.NewHash("3333333333333333333333333333333333333333")
-		h4 := plumbing.NewHash("4444444444444444444444444444444444444444")
+		h1 := "1111111111111111111111111111111111111111"
+		h2 := "2222222222222222222222222222222222222222"
+		h3 := "3333333333333333333333333333333333333333"
+		h4 := "4444444444444444444444444444444444444444"
 
 		acc.addCommit(h1, "carol@example.com", "CAROL@EXAMPLE.COM", true, false)
 		// Duplicate hash must be ignored entirely.
@@ -1041,6 +973,7 @@ func TestRiskProvider_AuthorDisplayNameUpgradeAndReverse(t *testing.T) {
 }
 
 func TestRiskProvider_WalkAncestorDirsAndTouchedTargetFilesEdgeCases(t *testing.T) {
+	t.Parallel()
 	t.Run("walkAncestorDirs_cases", func(t *testing.T) {
 		tests := []struct {
 			name string
@@ -1092,26 +1025,17 @@ func TestRiskProvider_WalkAncestorDirsAndTouchedTargetFilesEdgeCases(t *testing.
 		}
 	})
 
-	t.Run("touchedTargetFiles_and_load_deep_nested_normalization", func(t *testing.T) {
+	t.Run("extractTouchedTargetFilesZ_and_load_deep_nested_normalization", func(t *testing.T) {
 		dir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 		ts := time.Date(2026, 7, 3, 10, 0, 0, 0, time.UTC)
 
-		h1 := addCommitWithAuthor(t, repo, dir, "a/b/c/d/file.go", []byte("v1\n"), "init deep", "Alice", "alice@example.com", ts)
-		h2 := addCommitWithAuthor(t, repo, dir, "a/b/c/d/file.go", []byte("v2\n"), "fix: update deep", "Bob", "bob@example.com", ts.Add(time.Minute))
-		h3 := addCommitWithAuthor(t, repo, dir, "other.go", []byte("other\n"), "chore: unrelated", "Carol", "carol@example.com", ts.Add(2*time.Minute))
+		addCommitWithAuthor(t, dir, "a/b/c/d/file.go", []byte("v1\n"), "init deep", "Alice", "alice@example.com", ts)
+		addCommitWithAuthor(t, dir, "a/b/c/d/file.go", []byte("v2\n"), "fix: update deep", "Bob", "bob@example.com", ts.Add(time.Minute))
+		h3 := addCommitWithAuthor(t, dir, "other.go", []byte("other\n"), "chore: unrelated", "Carol", "carol@example.com", ts.Add(2*time.Minute))
 
-		c1, err := repo.CommitObject(h1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		c2, err := repo.CommitObject(h2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		c3, err := repo.CommitObject(h3)
-		if err != nil {
-			t.Fatal(err)
-		}
+		c3 := h3
+		_ = c3
 
 		targetFiles := normalizeRiskFileChanges(map[string]int{
 			"/a/b/c/d/file.go":  10,
@@ -1122,32 +1046,23 @@ func TestRiskProvider_WalkAncestorDirsAndTouchedTargetFilesEdgeCases(t *testing.
 			t.Fatalf("normalizeRiskFileChanges() = %v, want {a/b/c/d/file.go: 25}", targetFiles)
 		}
 
-		got1, err := touchedTargetFiles(c1, targetFiles)
-		if err != nil {
-			t.Fatal(err)
-		}
+		got1 := extractTouchedTargetFilesZ([]byte("\x00\na/b/c/d/file.go\x00./a/b/c/d/file.go\x00other.go\x00"), targetFiles)
 		if !reflect.DeepEqual(got1, []string{"a/b/c/d/file.go"}) {
-			t.Errorf("root commit touchedTargetFiles() = %v, want [a/b/c/d/file.go]", got1)
+			t.Errorf("extractTouchedTargetFilesZ() = %v, want [a/b/c/d/file.go]", got1)
 		}
 
-		got2, err := touchedTargetFiles(c2, targetFiles)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(got2, []string{"a/b/c/d/file.go"}) {
-			t.Errorf("child commit touchedTargetFiles() = %v, want [a/b/c/d/file.go]", got2)
+		got2 := extractTouchedTargetFilesZ([]byte("\x00\nother.go\x00"), targetFiles)
+		if len(got2) != 0 {
+			t.Errorf("unrelated extractTouchedTargetFilesZ() = %v, want empty", got2)
 		}
 
-		got3, err := touchedTargetFiles(c3, targetFiles)
-		if err != nil {
-			t.Fatal(err)
-		}
+		got3 := extractTouchedTargetFilesZ([]byte("\x00\n"), targetFiles)
 		if len(got3) != 0 {
-			t.Errorf("unrelated commit touchedTargetFiles() = %v, want empty", got3)
+			t.Errorf("empty extractTouchedTargetFilesZ() = %v, want empty", got3)
 		}
 
 		// End-to-end Load verifies all 5 ancestor dir buckets get identical unique metrics.
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: c3}, dir, RiskOptions{
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: c3}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return ts.Add(time.Hour) },
 		})
 		if err != nil {
@@ -1181,44 +1096,44 @@ func TestRiskProvider_WalkAncestorDirsAndTouchedTargetFilesEdgeCases(t *testing.
 }
 
 func TestRiskProvider_AuthorSummaries(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
 
 	t.Run("aggregation_dedup_fix_revert_topdirs_and_nontarget_ignored", func(t *testing.T) {
 		dir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 
 		// Alice: 3 commits touching targets (1 feat multi-file, 1 fix multi-file, 1 Revert "fix: ...")
 		// plus 1 commit touching ONLY a non-target file (must NOT count).
 		// Wait: working-tree walk is newest-first, so put email-only commit NEWER than named commit
 		// to verify display-name upgrade (email-only -> real name).
-		commitMultipleFiles(t, repo, dir, map[string][]byte{
+		commitMultipleFiles(t, "", dir, map[string][]byte{
 			"pkg/tui/a.go": []byte("v1\n"),
 			"pkg/tui/b.go": []byte("v1\n"),
 			"README.md":    []byte("v1\n"),
 			"ignored.txt":  []byte("ign1\n"),
 		}, "feat: init multi", "Alice", "alice@example.com", base)
-		commitMultipleFiles(t, repo, dir, map[string][]byte{
+		commitMultipleFiles(t, "", dir, map[string][]byte{
 			"pkg/model/m.go": []byte("v1\n"),
 			"pkg/tui/a.go":   []byte("v2\n"),
 		}, "fix: handle edge case", "Alice", "ALICE@EXAMPLE.COM", base.Add(time.Minute))
 		// Email-only newer commit: visited first in newest-first walk; older commits upgrade Name -> "Alice".
-		addCommitWithAuthor(t, repo, dir, "pkg/gitutil/g.go", []byte("v1\n"), `Revert "fix: handle edge case"`, "", "ALICE@EXAMPLE.COM", base.Add(2*time.Minute))
+		addCommitWithAuthor(t, dir, "pkg/gitutil/g.go", []byte("v1\n"), `Revert "fix: handle edge case"`, "", "ALICE@EXAMPLE.COM", base.Add(2*time.Minute))
 		// Non-target only commit by Alice: must not increment Alice's Commits or FixCommits.
-		addCommitWithAuthor(t, repo, dir, "unrelated/only.go", []byte("u1\n"), "fix: unrelated", "Alice", "alice@example.com", base.Add(3*time.Minute))
+		addCommitWithAuthor(t, dir, "unrelated/only.go", []byte("u1\n"), "fix: unrelated", "Alice", "alice@example.com", base.Add(3*time.Minute))
 
 		// Bob: 1 commit touching root file + pkg/gitutil/g.go.
-		commitMultipleFiles(t, repo, dir, map[string][]byte{
+		commitMultipleFiles(t, "", dir, map[string][]byte{
 			"README.md":        []byte("v2\n"),
 			"pkg/gitutil/g.go": []byte("v2\n"),
 		}, "fix: docs and gitutil", "Bob", "bob@example.com", base.Add(4*time.Minute))
 
 		// Carol: 1 commit touching ONLY non-target file -> must not appear in Authors at all.
-		headHash := addCommitWithAuthor(t, repo, dir, "unrelated/carol.go", []byte("c1\n"), "feat: unrelated", "Carol", "carol@example.com", base.Add(5*time.Minute))
+		headHash := addCommitWithAuthor(t, dir, "unrelated/carol.go", []byte("c1\n"), "feat: unrelated", "Carol", "carol@example.com", base.Add(5*time.Minute))
 
-		head, err := repo.CommitObject(headHash)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+		head := headHash
+		_ = head
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return base.Add(24 * time.Hour) },
 		})
 		if err != nil {
@@ -1287,29 +1202,28 @@ func TestRiskProvider_AuthorSummaries(t *testing.T) {
 
 	t.Run("sort_order_commits_files_name_key", func(t *testing.T) {
 		dir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 		ts := base
 
 		// HighCommits: 2 commits, 1 file.
-		addCommitWithAuthor(t, repo, dir, "f1.go", []byte("1\n"), "c1", "Zed", "zed@example.com", ts)
-		addCommitWithAuthor(t, repo, dir, "f1.go", []byte("2\n"), "c2", "Zed", "zed@example.com", ts.Add(time.Minute))
+		addCommitWithAuthor(t, dir, "f1.go", []byte("1\n"), "c1", "Zed", "zed@example.com", ts)
+		addCommitWithAuthor(t, dir, "f1.go", []byte("2\n"), "c2", "Zed", "zed@example.com", ts.Add(time.Minute))
 
 		// Tie Commits=1, MoreFiles=2: must precede Commits=1, Files=1.
-		commitMultipleFiles(t, repo, dir, map[string][]byte{
+		commitMultipleFiles(t, "", dir, map[string][]byte{
 			"f2.go": []byte("1\n"),
 			"f3.go": []byte("1\n"),
 		}, "c3", "Mike", "mike@example.com", ts.Add(2*time.Minute))
 
 		// Tie Commits=1, Files=1, Name asc: "Alex" before "Beta".
 		// Tie Commits=1, Files=1, Name="Alex": Key asc puts "a@example.com" before "z@example.com".
-		addCommitWithAuthor(t, repo, dir, "f4.go", []byte("1\n"), "c4", "Beta", "beta@example.com", ts.Add(3*time.Minute))
-		addCommitWithAuthor(t, repo, dir, "f5.go", []byte("1\n"), "c5", "Alex", "z@example.com", ts.Add(4*time.Minute))
-		headHash := addCommitWithAuthor(t, repo, dir, "f6.go", []byte("1\n"), "c6", "Alex", "a@example.com", ts.Add(5*time.Minute))
+		addCommitWithAuthor(t, dir, "f4.go", []byte("1\n"), "c4", "Beta", "beta@example.com", ts.Add(3*time.Minute))
+		addCommitWithAuthor(t, dir, "f5.go", []byte("1\n"), "c5", "Alex", "z@example.com", ts.Add(4*time.Minute))
+		headHash := addCommitWithAuthor(t, dir, "f6.go", []byte("1\n"), "c6", "Alex", "a@example.com", ts.Add(5*time.Minute))
 
-		head, err := repo.CommitObject(headHash)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+		head := headHash
+		_ = head
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return ts.Add(time.Hour) },
 		})
 		if err != nil {
@@ -1342,19 +1256,16 @@ func TestRiskProvider_AuthorSummaries(t *testing.T) {
 
 	t.Run("empty_and_no_matching_commits", func(t *testing.T) {
 		dir, repo := initTempRepoForFileDiff(t)
-		h1 := addCommitWithAuthor(t, repo, dir, "other.go", []byte("v1\n"), "init", "Alice", "a@example.com", base)
-		h2 := addCommitWithAuthor(t, repo, dir, "other.go", []byte("v2\n"), "update", "Bob", "b@example.com", base.Add(time.Minute))
-		c1, err := repo.CommitObject(h1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		c2, err := repo.CommitObject(h2)
-		if err != nil {
-			t.Fatal(err)
-		}
+		_ = repo
+		h1 := addCommitWithAuthor(t, dir, "other.go", []byte("v1\n"), "init", "Alice", "a@example.com", base)
+		h2 := addCommitWithAuthor(t, dir, "other.go", []byte("v2\n"), "update", "Bob", "b@example.com", base.Add(time.Minute))
+		c1 := h1
+		_ = c1
+		c2 := h2
+		_ = c2
 
 		// Commit range with no target files touched.
-		pRange, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: false, FromCommit: c1, ToCommit: c2}, dir, RiskOptions{})
+		pRange, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: false, FromHash: c1, ToHash: c2}, testRepoContext(dir), RiskOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1368,7 +1279,7 @@ func TestRiskProvider_AuthorSummaries(t *testing.T) {
 		}
 
 		// Same commit range (from == to).
-		pSame, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: false, FromCommit: c2, ToCommit: c2}, dir, RiskOptions{})
+		pSame, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: false, FromHash: c2, ToHash: c2}, testRepoContext(dir), RiskOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1382,7 +1293,7 @@ func TestRiskProvider_AuthorSummaries(t *testing.T) {
 		}
 
 		// Working-tree all commits older than 90d window.
-		pOld, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: c2}, dir, RiskOptions{
+		pOld, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: c2}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return base.AddDate(0, 0, 91) },
 		})
 		if err != nil {
@@ -1400,30 +1311,36 @@ func TestRiskProvider_AuthorSummaries(t *testing.T) {
 
 	t.Run("default_working_tree_90d_200_commit_window", func(t *testing.T) {
 		dir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 		now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 
-		// Commit 0 (older than 90d) by OldAuthor; use addCommitWithAuthor so HEAD exists for OpenRepository.
-		parent := addCommitWithAuthor(t, repo, dir, "a.go", []byte("old\n"), "old commit", "OldAuthor", "old@example.com", now.AddDate(0, 0, -91))
-
-		// Commit 1 (within 90d, oldest of 201 commits) by DroppedAuthor -> pushed out by 200-commit cap.
-		b1 := storeBlob(t, repo, []byte("c1\n"))
-		t1 := storeTree(t, repo, []object.TreeEntry{{Name: "a.go", Mode: filemode.Regular, Hash: b1}})
-		parent = createCommitObject(t, repo, t1, []plumbing.Hash{parent}, "dropped by cap", "DroppedAuthor", "dropped@example.com", now.AddDate(0, 0, -50))
-
-		// 200 newer commits within 90d by RecentAuthor.
+		// Commit 0 (older than 90d) by OldAuthor, commit 1 (within 90d, pushed out by 200-commit cap)
+		// by DroppedAuthor, and 200 newer commits within 90d by RecentAuthor — created via fast-import.
+		var buf bytes.Buffer
+		mark := 1
+		formatFastImportCommit(&buf, "refs/heads/main", mark, "OldAuthor", "old@example.com", now.AddDate(0, 0, -91), "old commit", nil, map[string][]byte{
+			"a.go": []byte("old\n"),
+		})
+		prevMark := mark
+		mark++
+		formatFastImportCommit(&buf, "refs/heads/main", mark, "DroppedAuthor", "dropped@example.com", now.AddDate(0, 0, -50), "dropped by cap", []int{prevMark}, map[string][]byte{
+			"a.go": []byte("c1\n"),
+		})
+		prevMark = mark
 		for i := 1; i <= 200; i++ {
-			b := storeBlob(t, repo, []byte(fmt.Sprintf("v%d\n", i)))
-			tr := storeTree(t, repo, []object.TreeEntry{{Name: "a.go", Mode: filemode.Regular, Hash: b}})
+			mark++
 			when := now.Add(-time.Duration(201-i) * time.Minute)
-			parent = createCommitObject(t, repo, tr, []plumbing.Hash{parent}, fmt.Sprintf("chore: %d", i), "RecentAuthor", "recent@example.com", when)
+			formatFastImportCommit(&buf, "refs/heads/main", mark, "RecentAuthor", "recent@example.com", when, fmt.Sprintf("chore: %d", i), []int{prevMark}, map[string][]byte{
+				"a.go": []byte(fmt.Sprintf("v%d\n", i)),
+			})
+			prevMark = mark
 		}
-
-		head, err := repo.CommitObject(parent)
-		if err != nil {
-			t.Fatal(err)
-		}
+		buf.WriteString("done\n")
+		marks := fastImportTestRepo(t, dir, buf.String())
+		head := marks[prevMark]
+		_ = head
 		// Zero values select DefaultRiskWorkingTreeDays (90) and DefaultRiskWorkingTreeMaxCommits (200).
-		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: head}, dir, RiskOptions{
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return now },
 		})
 		if err != nil {
@@ -1451,8 +1368,8 @@ func TestRiskProvider_AuthorSummaries(t *testing.T) {
 		if got := acc.topDirs(2); got != nil {
 			t.Errorf("empty topDirs(2) = %v, want nil", got)
 		}
-		h1 := plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-		h2 := plumbing.NewHash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+		h1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		h2 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 		acc.add(h1, "ALICE@EXAMPLE.COM", "  ", true, false, "pkg/a/one.go")
 		// Same commit hash touching another file: must NOT add revert or increment commits,
@@ -1475,4 +1392,518 @@ func TestRiskProvider_AuthorSummaries(t *testing.T) {
 			t.Errorf("topDirs(2) = %v, want [pkg/a/]", got)
 		}
 	})
+}
+
+func makeRiskStreamRecord(hash, authorName, authorEmail, subject string, files ...string) string {
+	var b strings.Builder
+	b.WriteByte(0x1e)
+	b.WriteString(hash)
+	b.WriteByte(0x1f)
+	b.WriteString(authorName)
+	b.WriteByte(0x1f)
+	b.WriteString(authorEmail)
+	b.WriteByte(0x1f)
+	b.WriteString(subject)
+	b.WriteByte(0x1f)
+	if len(files) > 0 {
+		b.WriteByte(0)
+		b.WriteByte('\n')
+		for _, f := range files {
+			b.WriteString(f)
+			b.WriteByte(0)
+		}
+	}
+	return b.String()
+}
+
+func TestConsumeGitRiskStream(t *testing.T) {
+	t.Parallel()
+	newState := func(targets map[string]int) (map[string]*riskAccumulator, map[string]*riskAccumulator, func(string) *riskAccumulator, map[string]*authorSummaryAccumulator) {
+		fileAcc := make(map[string]*riskAccumulator, len(targets))
+		for fp := range targets {
+			fileAcc[fp] = newRiskAccumulator()
+		}
+		dirAcc := make(map[string]*riskAccumulator)
+		getDirAcc := func(dirKey string) *riskAccumulator {
+			acc, ok := dirAcc[dirKey]
+			if !ok {
+				acc = newRiskAccumulator()
+				dirAcc[dirKey] = acc
+			}
+			return acc
+		}
+		authorAcc := make(map[string]*authorSummaryAccumulator)
+		return fileAcc, dirAcc, getDirAcc, authorAcc
+	}
+
+	t.Run("empty_stream", func(t *testing.T) {
+		targets := map[string]int{"pkg/a.go": 10}
+		fileAcc, dirAcc, getDirAcc, authorAcc := newState(targets)
+
+		analyzed, truncated, err := consumeGitRiskStream(strings.NewReader(""), targets, 10, fileAcc, getDirAcc, authorAcc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if analyzed != 0 || truncated {
+			t.Fatalf("got analyzed=%d truncated=%v, want 0, false", analyzed, truncated)
+		}
+		if len(fileAcc["pkg/a.go"].commits) != 0 || len(dirAcc) != 0 || len(authorAcc) != 0 {
+			t.Errorf("expected empty accumulators, got file=%d dir=%d author=%d",
+				len(fileAcc["pkg/a.go"].commits), len(dirAcc), len(authorAcc))
+		}
+	})
+
+	t.Run("multiple_commits_dedup_rename_nontarget_and_unicode_spaces", func(t *testing.T) {
+		const (
+			h1 = "1111111111111111111111111111111111111111"
+			h2 = "2222222222222222222222222222222222222222"
+		)
+		unicodePath := "dir with spaces/日本語.go"
+		targets := map[string]int{
+			"pkg/old.go": 5,
+			"pkg/new.go": 5,
+			unicodePath:  8,
+		}
+		fileAcc, dirAcc, getDirAcc, authorAcc := newState(targets)
+
+		// Commit 1 simulates a rename (--no-renames --name-only emits both old & new),
+		// duplicate file entries (raw and ./-prefixed), and a non-target file.
+		// Commit 2 is the final record with NO trailing 0x1e before EOF.
+		stream := makeRiskStreamRecord(
+			h1, "Alice", "alice@example.com", "fix: rename and adjust",
+			"pkg/old.go",
+			"pkg/new.go",
+			"./pkg/new.go",
+			"pkg/old.go",
+			"ignored/non_target.go",
+		) + makeRiskStreamRecord(
+			h2, "Bob", "bob@example.com", "feat: update unicode path",
+			unicodePath,
+			"./"+unicodePath,
+			"another/ignored.txt",
+		)
+
+		analyzed, truncated, err := consumeGitRiskStream(strings.NewReader(stream), targets, 10, fileAcc, getDirAcc, authorAcc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if analyzed != 2 || truncated {
+			t.Fatalf("got analyzed=%d truncated=%v, want 2, false", analyzed, truncated)
+		}
+
+		// Rename old/new each record commit h1 once (duplicates deduplicated).
+		if got := len(fileAcc["pkg/old.go"].commits); got != 1 {
+			t.Errorf("pkg/old.go commits = %d, want 1", got)
+		}
+		if got := len(fileAcc["pkg/new.go"].commits); got != 1 {
+			t.Errorf("pkg/new.go commits = %d, want 1", got)
+		}
+		if got := len(fileAcc[unicodePath].commits); got != 1 {
+			t.Errorf("%q commits = %d, want 1", unicodePath, got)
+		}
+		// Non-target files must be discarded.
+		if _, exists := fileAcc["ignored/non_target.go"]; exists {
+			t.Errorf("non-target file leaked into fileAcc")
+		}
+		if _, exists := dirAcc["ignored"]; exists {
+			t.Errorf("non-target dir leaked into dirAcc")
+		}
+		if _, exists := dirAcc["another"]; exists {
+			t.Errorf("non-target dir 'another' leaked into dirAcc")
+		}
+		// Dir bucket "pkg" must deduplicate h1 across pkg/old.go and pkg/new.go.
+		if d := dirAcc["pkg"]; d == nil || len(d.commits) != 1 || len(d.authors) != 1 || len(d.fixCommits) != 1 {
+			t.Errorf("dirAcc[pkg] = %+v, want 1 commit, 1 author, 1 fix", d)
+		}
+		if d := dirAcc["dir with spaces"]; d == nil || len(d.commits) != 1 || len(d.authors) != 1 {
+			t.Errorf("dirAcc[dir with spaces] = %+v, want 1 commit, 1 author", d)
+		}
+		// Root dir bucket "" must hold both h1 and h2 (2 unique commits, 2 authors).
+		if d := dirAcc[""]; d == nil || len(d.commits) != 2 || len(d.authors) != 2 {
+			t.Errorf("dirAcc[\"\"] = %+v, want 2 commits, 2 authors", d)
+		}
+		// Author summaries must deduplicate duplicate entries within the same commit.
+		alice := authorAcc["alice@example.com"]
+		if alice == nil || len(alice.commits) != 1 || len(alice.files) != 2 || len(alice.fixCommits) != 1 {
+			t.Errorf("alice = %+v, want 1 commit, 2 files, 1 fix", alice)
+		}
+		bob := authorAcc["bob@example.com"]
+		if bob == nil || len(bob.commits) != 1 || len(bob.files) != 1 {
+			t.Errorf("bob = %+v, want 1 commit, 1 file", bob)
+		}
+		if !reflect.DeepEqual(bob.topDirs(2), []string{"dir with spaces/"}) {
+			t.Errorf("bob.topDirs = %v, want [dir with spaces/]", bob.topDirs(2))
+		}
+	})
+
+	t.Run("maxCommits_exact_boundary_vs_plus_one", func(t *testing.T) {
+		const (
+			h1 = "1111111111111111111111111111111111111111"
+			h2 = "2222222222222222222222222222222222222222"
+			h3 = "3333333333333333333333333333333333333333"
+		)
+		targets := map[string]int{"pkg/a.go": 10, "pkg/extra.go": 10}
+		twoCommits := makeRiskStreamRecord(h1, "Alice", "a@example.com", "c1", "pkg/a.go") +
+			makeRiskStreamRecord(h2, "Bob", "b@example.com", "c2", "pkg/a.go")
+		threeCommits := twoCommits +
+			makeRiskStreamRecord(h3, "Carol", "c@example.com", "revert c3", "pkg/extra.go")
+
+		// Exact boundary: len == maxCommits -> truncated=false, all accumulated.
+		fileAcc, dirAcc, getDirAcc, authorAcc := newState(targets)
+		analyzed, truncated, err := consumeGitRiskStream(strings.NewReader(twoCommits), targets, 2, fileAcc, getDirAcc, authorAcc)
+		if err != nil {
+			t.Fatalf("exact boundary unexpected error: %v", err)
+		}
+		if analyzed != 2 || truncated {
+			t.Fatalf("exact boundary got analyzed=%d truncated=%v, want 2, false", analyzed, truncated)
+		}
+		if len(fileAcc["pkg/a.go"].commits) != 2 || len(dirAcc[""].commits) != 2 || len(authorAcc) != 2 {
+			t.Errorf("exact boundary accumulators unexpected: a=%d root=%d authors=%d",
+				len(fileAcc["pkg/a.go"].commits), len(dirAcc[""].commits), len(authorAcc))
+		}
+
+		// maxCommits + 1: truncated=true, extra commit NOT counted or accumulated.
+		fileAcc2, dirAcc2, getDirAcc2, authorAcc2 := newState(targets)
+		analyzed, truncated, err = consumeGitRiskStream(strings.NewReader(threeCommits), targets, 2, fileAcc2, getDirAcc2, authorAcc2)
+		if err != nil {
+			t.Fatalf("overflow unexpected error: %v", err)
+		}
+		if analyzed != 2 || !truncated {
+			t.Fatalf("overflow got analyzed=%d truncated=%v, want 2, true", analyzed, truncated)
+		}
+		if len(fileAcc2["pkg/a.go"].commits) != 2 {
+			t.Errorf("pkg/a.go commits = %d, want 2", len(fileAcc2["pkg/a.go"].commits))
+		}
+		if len(fileAcc2["pkg/extra.go"].commits) != 0 {
+			t.Errorf("extra commit leaked into pkg/extra.go: %d", len(fileAcc2["pkg/extra.go"].commits))
+		}
+		if len(dirAcc2[""].commits) != 2 || len(dirAcc2[""].revertCommits) != 0 {
+			t.Errorf("extra commit leaked into root dirAcc: commits=%d reverts=%d",
+				len(dirAcc2[""].commits), len(dirAcc2[""].revertCommits))
+		}
+		if _, exists := authorAcc2["c@example.com"]; exists {
+			t.Errorf("extra commit author Carol leaked into authorAcc")
+		}
+	})
+
+	t.Run("all_malformed_stream_returns_error", func(t *testing.T) {
+		targets := map[string]int{"pkg/a.go": 10}
+		fileAcc, _, getDirAcc, authorAcc := newState(targets)
+
+		analyzed, truncated, err := consumeGitRiskStream(strings.NewReader("garbage without delimiters\x1emore garbage"), targets, 10, fileAcc, getDirAcc, authorAcc)
+		if err == nil {
+			t.Fatalf("expected error for all-malformed stream, got nil")
+		}
+		if !strings.Contains(err.Error(), "unexpected git log output format") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "unexpected git log output format")
+		}
+		if analyzed != 0 || truncated {
+			t.Errorf("got analyzed=%d truncated=%v, want 0, false", analyzed, truncated)
+		}
+	})
+
+	t.Run("commit_with_empty_file_list_increments_analyzedCommits", func(t *testing.T) {
+		const (
+			h1 = "1111111111111111111111111111111111111111"
+			h2 = "2222222222222222222222222222222222222222"
+		)
+		targets := map[string]int{"pkg/a.go": 10}
+		fileAcc, dirAcc, getDirAcc, authorAcc := newState(targets)
+
+		stream := makeRiskStreamRecord(h1, "Alice", "a@example.com", "empty commit") +
+			makeRiskStreamRecord(h2, "Bob", "b@example.com", "empty commit 2")
+
+		analyzed, truncated, err := consumeGitRiskStream(strings.NewReader(stream), targets, 10, fileAcc, getDirAcc, authorAcc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if analyzed != 2 || truncated {
+			t.Fatalf("got analyzed=%d truncated=%v, want 2, false", analyzed, truncated)
+		}
+		if len(fileAcc["pkg/a.go"].commits) != 0 || len(dirAcc) != 0 || len(authorAcc) != 0 {
+			t.Errorf("empty-file commits should not accumulate files/dirs/authors")
+		}
+	})
+}
+
+func TestBuildGitRiskLogArgs(t *testing.T) {
+	t.Parallel()
+	fromHash := "1111111111111111111111111111111111111111"
+	targetHash := "2222222222222222222222222222222222222222"
+
+	containsArg := func(args []string, want string) bool {
+		for _, a := range args {
+			if a == want {
+				return true
+			}
+		}
+		return false
+	}
+	indexOfArg := func(args []string, want string) int {
+		for i, a := range args {
+			if a == want {
+				return i
+			}
+		}
+		return -1
+	}
+
+	t.Run("working_tree_rounds_up_nonzero_nanoseconds", func(t *testing.T) {
+		since := time.Unix(1700000000, 1).UTC()
+		args := buildGitRiskLogArgs(targetHash, "", true, since, 200)
+
+		if !containsArg(args, "--since=@1700000001") {
+			t.Errorf("expected --since=@1700000001, got %v", args)
+		}
+		nIdx := indexOfArg(args, "-n")
+		if nIdx == -1 || nIdx+1 >= len(args) || args[nIdx+1] != "201" {
+			t.Errorf("expected -n 201, got %v", args)
+		}
+		if !containsArg(args, "--no-use-mailmap") {
+			t.Errorf("expected --no-use-mailmap, got %v", args)
+		}
+		if containsArg(args, "--no-mailmap") {
+			t.Errorf("must NOT contain --no-mailmap, got %v", args)
+		}
+		if containsArg(args, "--no-renames") {
+			t.Errorf("must NOT contain --no-renames (Git >= 1.9.0 compat), got %v", args)
+		}
+		if !containsArg(args, "diff.renames=false") || !containsArg(args, "--ignore-submodules=none") {
+			t.Errorf("expected diff.renames=false and --ignore-submodules=none, got %v", args)
+		}
+		if len(args) < 2 || args[len(args)-2] != targetHash || args[len(args)-1] != "--" {
+			t.Errorf("expected trailing [%s --], got %v", targetHash, args)
+		}
+	})
+
+	t.Run("working_tree_exact_second_untouched_and_zero_maxCommits", func(t *testing.T) {
+		since := time.Unix(1700000000, 0).UTC()
+		args := buildGitRiskLogArgs(targetHash, "", true, since, 0)
+
+		if !containsArg(args, "--since=@1700000000") {
+			t.Errorf("expected exact --since=@1700000000, got %v", args)
+		}
+		if containsArg(args, "-n") {
+			t.Errorf("expected no -n flag when maxCommits == 0, got %v", args)
+		}
+		if !containsArg(args, "--no-use-mailmap") || containsArg(args, "--no-mailmap") {
+			t.Errorf("unexpected mailmap flags in %v", args)
+		}
+	})
+
+	t.Run("commit_range_uses_two_dot_without_limit_or_since", func(t *testing.T) {
+		since := time.Unix(1700000000, 500).UTC()
+		args := buildGitRiskLogArgs(targetHash, fromHash, false, since, 200)
+
+		wantRange := fromHash + ".." + targetHash
+		if len(args) < 2 || args[len(args)-2] != wantRange || args[len(args)-1] != "--" {
+			t.Errorf("expected trailing [%s --], got %v", wantRange, args)
+		}
+		if containsArg(args, "-n") {
+			t.Errorf("commit range must NOT include -n, got %v", args)
+		}
+		for _, a := range args {
+			if strings.HasPrefix(a, "--since=") {
+				t.Errorf("commit range must NOT include --since, got %v", args)
+			}
+		}
+		if !containsArg(args, "--no-use-mailmap") || containsArg(args, "--no-mailmap") {
+			t.Errorf("unexpected mailmap flags in %v", args)
+		}
+	})
+}
+
+func TestRiskProvider_ContextCancelCloseAndMissingGit(t *testing.T) {
+	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
+	base := time.Date(2026, 9, 10, 10, 0, 0, 0, time.UTC)
+	h := addCommitWithAuthor(t, dir, "pkg/a.go", []byte("v1\n"), "init", "Alice", "a@example.com", base)
+	head := h
+	_ = head
+
+	t.Run("pre_canceled_and_deadline_exceeded", func(t *testing.T) {
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
+			Now: func() time.Time { return base.Add(time.Hour) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := p.LoadContext(canceledCtx, map[string]int{"pkg/a.go": 10}); !errors.Is(err, context.Canceled) {
+			t.Errorf("pre-canceled LoadContext err = %v, want context.Canceled", err)
+		}
+
+		deadlineCtx, deadlineCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer deadlineCancel()
+		if _, err := p.LoadContext(deadlineCtx, map[string]int{"pkg/a.go": 10}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("deadline-exceeded LoadContext err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("close_idempotency_initialized_and_zero_value", func(t *testing.T) {
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Close(); err != nil {
+			t.Errorf("first Close() failed: %v", err)
+		}
+		if err := p.Close(); err != nil {
+			t.Errorf("second Close() failed: %v", err)
+		}
+		if _, err := p.LoadContext(context.Background(), map[string]int{"pkg/a.go": 10}); err == nil {
+			t.Errorf("expected LoadContext after Close() to fail")
+		}
+
+		var zero RiskProvider
+		if err := zero.Close(); err != nil {
+			t.Errorf("first zero-value Close() failed: %v", err)
+		}
+		if err := zero.Close(); err != nil {
+			t.Errorf("second zero-value Close() failed: %v", err)
+		}
+	})
+
+	t.Run("missing_git_in_PATH", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+
+		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
+			Now: func() time.Time { return base.Add(time.Hour) },
+		})
+		if err != nil {
+			t.Fatalf("NewRiskProvider should not invoke git: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		// Empty LoadContext still succeeds without invoking git.
+		emptyRep, err := p.LoadContext(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("empty LoadContext failed with missing git: %v", err)
+		}
+		if emptyRep.Files == nil || emptyRep.Dirs == nil || len(emptyRep.Files) != 0 || len(emptyRep.Dirs) != 0 {
+			t.Errorf("unexpected empty report: %+v", emptyRep)
+		}
+
+		// First non-empty LoadContext returns ExitCodeError(1) mentioning missing git and wrapping exec.ErrNotFound.
+		_, err = p.LoadContext(context.Background(), map[string]int{"pkg/a.go": 10})
+		if err == nil {
+			t.Fatalf("expected error on non-empty LoadContext without git in PATH")
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Errorf("expected ExitCodeError(1), got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "git executable not found in PATH") {
+			t.Errorf("error %q does not contain %q", err.Error(), "git executable not found in PATH")
+		}
+		if !errors.Is(err, exec.ErrNotFound) {
+			t.Errorf("error %v does not wrap exec.ErrNotFound", err)
+		}
+	})
+}
+
+func TestRiskProvider_CommitRangeIdenticalCommits(t *testing.T) {
+	t.Parallel()
+	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
+	base := time.Date(2026, 9, 15, 10, 0, 0, 0, time.UTC)
+	h := addCommitWithAuthor(t, dir, "pkg/core.go", []byte("v1\n"), "fix: init", "Alice", "a@example.com", base)
+	commit := h
+	_ = commit
+
+	p, err := NewRiskProvider(&ResolvedCommits{
+		IsWorkingTree: false,
+		FromHash:      commit,
+		ToHash:        commit,
+	}, testRepoContext(dir), RiskOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	rep, err := p.Load(map[string]int{
+		"pkg/core.go": 10,
+		"pkg/big.go":  120,
+		"root.go":     300,
+	})
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if rep.AnalyzedCommits != 0 {
+		t.Errorf("AnalyzedCommits = %d, want 0", rep.AnalyzedCommits)
+	}
+	if rep.Truncated || rep.WindowLabel != "" || len(rep.Authors) != 0 {
+		t.Errorf("unexpected metadata: truncated=%v window=%q authors=%v", rep.Truncated, rep.WindowLabel, rep.Authors)
+	}
+
+	wantFiles := map[string]struct {
+		score int
+		level model.RiskLevel
+	}{
+		"pkg/core.go": {score: 0, level: model.RiskLow},
+		"pkg/big.go":  {score: 1, level: model.RiskLow},
+		"root.go":     {score: 2, level: model.RiskLow},
+	}
+	for fp, want := range wantFiles {
+		got, ok := rep.Files[fp]
+		if !ok {
+			t.Errorf("missing file entry %q", fp)
+			continue
+		}
+		if got.Commits != 0 || got.Authors != 0 || got.FixCommits != 0 || got.RevertCommits != 0 || got.Score != want.score || got.Level != want.level {
+			t.Errorf("Files[%q] = %+v, want 0c/0a/0fix/0rev Score=%d Level=%v", fp, got, want.score, want.level)
+		}
+	}
+	if d := rep.Dirs["pkg"]; d.Commits != 0 || d.Score != 1 || d.Level != model.RiskLow {
+		t.Errorf("Dirs[pkg] = %+v, want 0c Score=1 LOW", d)
+	}
+	if d := rep.Dirs[""]; d.Commits != 0 || d.Score != 2 || d.Level != model.RiskLow {
+		t.Errorf("Dirs[\"\"] = %+v, want 0c Score=2 LOW", d)
+	}
+}
+
+func TestRiskProvider_TruncationWithRecordSepInExtraCommit(t *testing.T) {
+	t.Parallel()
+	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
+	now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+
+	// Oldest commit (cap+1th) touches a file whose tree entry name contains a literal 0x1e
+	// byte so len(parts) == 5 succeeds and ReadBytes(0x1e) returns before EOF, exercising errStreamStop.
+	b1 := storeBlob(t, dir, []byte("v1\n"))
+	b2 := storeBlob(t, dir, []byte("v2\n"))
+	b3 := storeBlob(t, dir, []byte("v3\n"))
+	tExtra := storeTree(t, dir, []testTreeEntry{{Name: "extra\x1efile.go", Mode: "100644", Type: "blob", Hash: b1}})
+	hExtra := createCommitObject(t, dir, tExtra, nil, "extra commit", "Alice", "a@e", now.AddDate(0, 0, -3))
+	t2 := storeTree(t, dir, []testTreeEntry{{Name: "a.go", Mode: "100644", Type: "blob", Hash: b2}})
+	h2 := createCommitObject(t, dir, t2, []string{hExtra}, "second", "Bob", "b@e", now.AddDate(0, 0, -2))
+	t3 := storeTree(t, dir, []testTreeEntry{{Name: "a.go", Mode: "100644", Type: "blob", Hash: b3}})
+	hHead := createCommitObject(t, dir, t3, []string{h2}, "newest", "Carol", "c@e", now.AddDate(0, 0, -1))
+	setMasterHead(t, dir, hHead)
+
+	head := hHead
+	_ = head
+	p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
+		WorkingTreeDays:       90,
+		WorkingTreeMaxCommits: 2,
+		Now:                   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	rep, err := p.Load(map[string]int{"a.go": 5})
+	if err != nil {
+		t.Fatalf("expected Truncated=true without early-stop kill error, got %v", err)
+	}
+	if !rep.Truncated || rep.AnalyzedCommits != 2 {
+		t.Errorf("got Truncated=%v AnalyzedCommits=%d, want true/2", rep.Truncated, rep.AnalyzedCommits)
+	}
+	if rep.Files["a.go"].Commits != 2 {
+		t.Errorf("Files[a.go].Commits = %d, want 2", rep.Files["a.go"].Commits)
+	}
 }

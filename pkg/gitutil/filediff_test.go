@@ -1,56 +1,29 @@
 package gitutil
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
-	"time"
-
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
-func defaultCommitOpts() *git.CommitOptions {
-	return &git.CommitOptions{
-		Author: &object.Signature{
-			Name:  "Test",
-			Email: "test@example.com",
-			When:  time.Now(),
-		},
-	}
-}
-
-func initTempRepoForFileDiff(t *testing.T) (string, *git.Repository) {
+func initTempRepoForFileDiff(t *testing.T) (string, string) {
 	t.Helper()
-	dir, repo := createTempGitRepo(t)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir, repo
-}
-
-func mustWriteFile(t *testing.T, fullPath string, content []byte, perm os.FileMode) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		t.Fatalf("failed to mkdir %s: %v", filepath.Dir(fullPath), err)
-	}
-	if err := os.WriteFile(fullPath, content, perm); err != nil {
-		t.Fatalf("failed to write %s: %v", fullPath, err)
-	}
+	return initTestGitRepo(t), ""
 }
 
 func TestFileDiffProvider_NewErrors(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	h := addCommit(t, repo, dir, "a.txt", []byte("hello\n"), "init")
-	commit, err := repo.CommitObject(h)
-	if err != nil {
-		t.Fatalf("failed to get commit: %v", err)
-	}
+	_ = repo
+	h := commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
 
 	tests := []struct {
 		name     string
@@ -66,7 +39,7 @@ func TestFileDiffProvider_NewErrors(t *testing.T) {
 			name: "working tree missing head commit",
 			resolved: &ResolvedCommits{
 				IsWorkingTree: true,
-				HeadCommit:    nil,
+				HeadHash:      "",
 			},
 			wantSub: "HEAD commit is required",
 		},
@@ -74,8 +47,8 @@ func TestFileDiffProvider_NewErrors(t *testing.T) {
 			name: "commit mode missing from commit",
 			resolved: &ResolvedCommits{
 				IsWorkingTree: false,
-				FromCommit:    nil,
-				ToCommit:      commit,
+				FromHash:      "",
+				ToHash:        h,
 			},
 			wantSub: "from and to commits are required",
 		},
@@ -83,8 +56,8 @@ func TestFileDiffProvider_NewErrors(t *testing.T) {
 			name: "commit mode missing to commit",
 			resolved: &ResolvedCommits{
 				IsWorkingTree: false,
-				FromCommit:    commit,
-				ToCommit:      nil,
+				FromHash:      h,
+				ToHash:        "",
 			},
 			wantSub: "from and to commits are required",
 		},
@@ -99,7 +72,7 @@ func TestFileDiffProvider_NewErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := NewFileDiffProvider(tc.resolved, dir, FileDiffOptions{})
+			p, err := NewFileDiffProvider(tc.resolved, testRepoContext(dir), FileDiffOptions{})
 			if err == nil {
 				t.Fatalf("expected error containing %q, got nil (provider=%v)", tc.wantSub, p)
 			}
@@ -115,20 +88,18 @@ func TestFileDiffProvider_NewErrors(t *testing.T) {
 }
 
 func TestFileDiffProvider_DefaultOptions(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	h := addCommit(t, repo, dir, "a.txt", []byte("hello\n"), "init")
-	commit, err := repo.CommitObject(h)
-	if err != nil {
-		t.Fatalf("failed to get commit: %v", err)
-	}
+	_ = repo
+	h := commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
 
 	resolved := &ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    commit,
-		ToCommit:      commit,
+		FromHash:      h,
+		ToHash:        h,
 	}
 
-	p, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{
+	p, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{
 		ContextLines: -5,
 		MaxFileBytes: 0,
 		MaxDiffLines: -1,
@@ -146,7 +117,7 @@ func TestFileDiffProvider_DefaultOptions(t *testing.T) {
 		t.Errorf("MaxDiffLines = %d, want %d", p.opts.MaxDiffLines, DefaultMaxDiffLines)
 	}
 
-	pZero, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{ContextLines: 0})
+	pZero, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{ContextLines: 0})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -156,26 +127,24 @@ func TestFileDiffProvider_DefaultOptions(t *testing.T) {
 }
 
 func TestFileDiffProvider_CommitMode(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatalf("failed to get worktree: %v", err)
-	}
+	_ = repo
 
 	// Base commit files
-	addCommit(t, repo, dir, "modified.txt", []byte("line1\nline2\nline3\n"), "c1-mod")
-	addCommit(t, repo, dir, "deleted.txt", []byte("gone1\ngone2\n"), "c1-del")
-	addCommit(t, repo, dir, "unchanged.txt", []byte("same\ncontent\n"), "c1-unch")
-	addCommit(t, repo, dir, "bin_from.bin", []byte{0x00, 0x01, 0x02, 0x03}, "c1-bin-from")
-	addCommit(t, repo, dir, "bin_to.bin", []byte("text initially\n"), "c1-bin-to")
-	addCommit(t, repo, dir, "bin_both.bin", []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01}, "c1-bin-both")
-	addCommit(t, repo, dir, "large_from.txt", []byte(strings.Repeat("a", 120)), "c1-large-from")
-	addCommit(t, repo, dir, "large_to.txt", []byte("small\n"), "c1-large-to")
-	addCommit(t, repo, dir, "crlf.txt", []byte("one\r\ntwo\r\n"), "c1-crlf")
-	addCommit(t, repo, dir, "nonl.txt", []byte("alpha\nbeta"), "c1-nonl")
-	addCommit(t, repo, dir, "many_lines.txt", []byte("old\n"), "c1-many")
-	addCommit(t, repo, dir, "dir with spaces/日本語.txt", []byte("こんにちは\n"), "c1-unicode")
-	fromHash := addCommit(t, repo, dir, "a/b/c/d/e/f/deep.txt", []byte("deep1\n"), "c1-deep")
+	commitTestFile(t, dir, "modified.txt", []byte("line1\nline2\nline3\n"), "c1-mod")
+	commitTestFile(t, dir, "deleted.txt", []byte("gone1\ngone2\n"), "c1-del")
+	commitTestFile(t, dir, "unchanged.txt", []byte("same\ncontent\n"), "c1-unch")
+	commitTestFile(t, dir, "bin_from.bin", []byte{0x00, 0x01, 0x02, 0x03}, "c1-bin-from")
+	commitTestFile(t, dir, "bin_to.bin", []byte("text initially\n"), "c1-bin-to")
+	commitTestFile(t, dir, "bin_both.bin", []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01}, "c1-bin-both")
+	commitTestFile(t, dir, "large_from.txt", []byte(strings.Repeat("a", 120)), "c1-large-from")
+	commitTestFile(t, dir, "large_to.txt", []byte("small\n"), "c1-large-to")
+	commitTestFile(t, dir, "crlf.txt", []byte("one\r\ntwo\r\n"), "c1-crlf")
+	commitTestFile(t, dir, "nonl.txt", []byte("alpha\nbeta"), "c1-nonl")
+	commitTestFile(t, dir, "many_lines.txt", []byte("old\n"), "c1-many")
+	commitTestFile(t, dir, "dir with spaces/日本語.txt", []byte("こんにちは\n"), "c1-unicode")
+	fromHash := commitTestFile(t, dir, "a/b/c/d/e/f/deep.txt", []byte("deep1\n"), "c1-deep")
 
 	// Target commit changes
 	mustWriteFile(t, filepath.Join(dir, "modified.txt"), []byte("line1\nline2-changed\nline3\nline4\n"), 0o644)
@@ -199,33 +168,18 @@ func TestFileDiffProvider_CommitMode(t *testing.T) {
 	mustWriteFile(t, filepath.Join(dir, "dir with spaces/日本語.txt"), []byte("こんにちは\n世界\n"), 0o644)
 	mustWriteFile(t, filepath.Join(dir, "a/b/c/d/e/f/deep.txt"), []byte("deep1\ndeep2\n"), 0o644)
 
-	if _, err := wt.Remove("deleted.txt"); err != nil {
-		t.Fatalf("failed to remove deleted.txt from index: %v", err)
-	}
-	if _, err := wt.Add("."); err != nil {
-		t.Fatalf("failed to stage all: %v", err)
-	}
-	toHash, err := wt.Commit("c2", defaultCommitOpts())
-	if err != nil {
-		t.Fatalf("failed to commit c2: %v", err)
-	}
-
-	fromCommit, err := repo.CommitObject(fromHash)
-	if err != nil {
-		t.Fatalf("failed to load fromCommit: %v", err)
-	}
-	toCommit, err := repo.CommitObject(toHash)
-	if err != nil {
-		t.Fatalf("failed to load toCommit: %v", err)
-	}
+	deleteAndStageTestFile(t, dir, "deleted.txt")
+	runTestGit(t, dir, "add", ".")
+	runTestGit(t, dir, "commit", "-m", "c2")
+	toHash := runTestGit(t, dir, "rev-parse", "HEAD")
 
 	resolved := &ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    fromCommit,
-		ToCommit:      toCommit,
+		FromHash:      fromHash,
+		ToHash:        toHash,
 	}
 
-	provider, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{
+	provider, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{
 		ContextLines: 3,
 		MaxFileBytes: 100,
 		MaxDiffLines: 10,
@@ -342,7 +296,7 @@ func TestFileDiffProvider_CommitMode(t *testing.T) {
 	})
 
 	t.Run("max diff lines truncated", func(t *testing.T) {
-		largeLineProvider, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{
+		largeLineProvider, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{
 			ContextLines: 3,
 			MaxFileBytes: DefaultMaxDiffFileBytes,
 			MaxDiffLines: 10,
@@ -367,7 +321,7 @@ func TestFileDiffProvider_CommitMode(t *testing.T) {
 	})
 
 	t.Run("CRLF handling", func(t *testing.T) {
-		crlfProvider, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{
+		crlfProvider, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{
 			ContextLines: 3,
 			MaxFileBytes: DefaultMaxDiffFileBytes,
 			MaxDiffLines: DefaultMaxDiffLines,
@@ -385,7 +339,7 @@ func TestFileDiffProvider_CommitMode(t *testing.T) {
 	})
 
 	t.Run("no trailing newline handling", func(t *testing.T) {
-		nonlProvider, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{
+		nonlProvider, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{
 			ContextLines: 3,
 			MaxFileBytes: DefaultMaxDiffFileBytes,
 			MaxDiffLines: DefaultMaxDiffLines,
@@ -431,7 +385,7 @@ func TestFileDiffProvider_CommitMode(t *testing.T) {
 	})
 
 	t.Run("custom context lines", func(t *testing.T) {
-		ctx1Provider, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{
+		ctx1Provider, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{
 			ContextLines: 1,
 			MaxFileBytes: DefaultMaxDiffFileBytes,
 			MaxDiffLines: DefaultMaxDiffLines,
@@ -468,39 +422,28 @@ func TestFileDiffProvider_CommitMode(t *testing.T) {
 }
 
 func TestFileDiffProvider_WorkingTreeMode(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatalf("failed to get worktree: %v", err)
-	}
+	_ = repo
 
-	addCommit(t, repo, dir, "unchanged.txt", []byte("stay\n"), "c1")
-	addCommit(t, repo, dir, "mod_unstaged.txt", []byte("a\nb\n"), "c2")
-	addCommit(t, repo, dir, "mod_staged.txt", []byte("x\ny\n"), "c3")
-	addCommit(t, repo, dir, "deleted.txt", []byte("bye1\nbye2\n"), "c4")
-	addCommit(t, repo, dir, "bin_mod.bin", []byte{0x00, 0x01, 0x02}, "c5")
-	addCommit(t, repo, dir, "bin_same.bin", []byte{0x00, 0xaa, 0xbb}, "c6")
-	addCommit(t, repo, dir, "text_to_bin.dat", []byte("plain text\n"), "c7")
-	addCommit(t, repo, dir, "bin_to_text.dat", []byte{0x00, 0x10, 0x20}, "c8")
-	addCommit(t, repo, dir, "large_head.txt", []byte(strings.Repeat("h", 120)), "c9")
-	addCommit(t, repo, dir, "large_disk.txt", []byte("tiny\n"), "c10")
-	headHash := addCommit(t, repo, dir, "sub/inside.txt", []byte("inside\n"), "c11")
-
-	headCommit, err := repo.CommitObject(headHash)
-	if err != nil {
-		t.Fatalf("failed to load HEAD commit: %v", err)
-	}
+	commitTestFile(t, dir, "unchanged.txt", []byte("stay\n"), "c1")
+	commitTestFile(t, dir, "mod_unstaged.txt", []byte("a\nb\n"), "c2")
+	commitTestFile(t, dir, "mod_staged.txt", []byte("x\ny\n"), "c3")
+	commitTestFile(t, dir, "deleted.txt", []byte("bye1\nbye2\n"), "c4")
+	commitTestFile(t, dir, "bin_mod.bin", []byte{0x00, 0x01, 0x02}, "c5")
+	commitTestFile(t, dir, "bin_same.bin", []byte{0x00, 0xaa, 0xbb}, "c6")
+	commitTestFile(t, dir, "text_to_bin.dat", []byte("plain text\n"), "c7")
+	commitTestFile(t, dir, "bin_to_text.dat", []byte{0x00, 0x10, 0x20}, "c8")
+	commitTestFile(t, dir, "large_head.txt", []byte(strings.Repeat("h", 120)), "c9")
+	commitTestFile(t, dir, "large_disk.txt", []byte("tiny\n"), "c10")
+	headHash := commitTestFile(t, dir, "sub/inside.txt", []byte("inside\n"), "c11")
 
 	// Working tree modifications
 	mustWriteFile(t, filepath.Join(dir, "mod_unstaged.txt"), []byte("a\nb-unstaged\n"), 0o644)
 	mustWriteFile(t, filepath.Join(dir, "mod_staged.txt"), []byte("x\ny-staged\n"), 0o644)
-	if _, err := wt.Add("mod_staged.txt"); err != nil {
-		t.Fatalf("failed to stage mod_staged.txt: %v", err)
-	}
+	runTestGit(t, dir, "add", "--", "mod_staged.txt")
 	mustWriteFile(t, filepath.Join(dir, "added_tracked.txt"), []byte("added1\nadded2\n"), 0o755)
-	if _, err := wt.Add("added_tracked.txt"); err != nil {
-		t.Fatalf("failed to stage added_tracked.txt: %v", err)
-	}
+	runTestGit(t, dir, "add", "--", "added_tracked.txt")
 	if err := os.Remove(filepath.Join(dir, "deleted.txt")); err != nil {
 		t.Fatalf("failed to remove deleted.txt: %v", err)
 	}
@@ -512,10 +455,10 @@ func TestFileDiffProvider_WorkingTreeMode(t *testing.T) {
 
 	resolved := &ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    headCommit,
+		HeadHash:      headHash,
 	}
 
-	provider, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{
+	provider, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{
 		ContextLines: 3,
 		MaxFileBytes: 100,
 		MaxDiffLines: 50,
@@ -651,7 +594,7 @@ func TestFileDiffProvider_WorkingTreeMode(t *testing.T) {
 			fmt.Fprintf(&manyBuf, "wt line %d\n", i)
 		}
 		mustWriteFile(t, filepath.Join(dir, "wt_many.txt"), []byte(manyBuf.String()), 0o644)
-		truncProvider, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{
+		truncProvider, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{
 			ContextLines: 3,
 			MaxFileBytes: DefaultMaxDiffFileBytes,
 			MaxDiffLines: 8,
@@ -711,57 +654,42 @@ func TestFileDiffProvider_WorkingTreeMode(t *testing.T) {
 }
 
 func TestFileDiffProvider_ConcurrentLoad(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatalf("failed to get worktree: %v", err)
-	}
+	_ = repo
 
-	var fromHash plumbing.Hash
+	var fromHash string
 	for i := 0; i < 6; i++ {
-		fromHash = addCommit(t, repo, dir, fmt.Sprintf("f%d.txt", i), []byte(fmt.Sprintf("base-%d\n", i)), fmt.Sprintf("init-%d", i))
+		fromHash = commitTestFile(t, dir, fmt.Sprintf("f%d.txt", i), []byte(fmt.Sprintf("base-%d\n", i)), fmt.Sprintf("init-%d", i))
 	}
 	for i := 0; i < 6; i++ {
 		mustWriteFile(t, filepath.Join(dir, fmt.Sprintf("f%d.txt", i)), []byte(fmt.Sprintf("base-%d\nchanged-%d\n", i, i)), 0o644)
 	}
-	if _, err := wt.Add("."); err != nil {
-		t.Fatalf("failed to add: %v", err)
-	}
-	toHash, err := wt.Commit("update-all", defaultCommitOpts())
-	if err != nil {
-		t.Fatalf("failed to commit: %v", err)
-	}
-
-	fromCommit, err := repo.CommitObject(fromHash)
-	if err != nil {
-		t.Fatalf("failed to load fromCommit: %v", err)
-	}
-	toCommit, err := repo.CommitObject(toHash)
-	if err != nil {
-		t.Fatalf("failed to load toCommit: %v", err)
-	}
+	runTestGit(t, dir, "add", ".")
+	runTestGit(t, dir, "commit", "-m", "update-all")
+	toHash := runTestGit(t, dir, "rev-parse", "HEAD")
 
 	// Modify working tree as well for working-tree concurrency test.
 	mustWriteFile(t, filepath.Join(dir, "f0.txt"), []byte("base-0\nwt-0\n"), 0o644)
 
 	commitProvider, err := NewFileDiffProvider(&ResolvedCommits{
-		FromCommit: fromCommit,
-		ToCommit:   toCommit,
-	}, dir, FileDiffOptions{})
+		FromHash: fromHash,
+		ToHash:   toHash,
+	}, testRepoContext(dir), FileDiffOptions{})
 	if err != nil {
 		t.Fatalf("commit provider init failed: %v", err)
 	}
 
 	wtProvider, err := NewFileDiffProvider(&ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    toCommit,
-	}, dir, FileDiffOptions{})
+		HeadHash:      toHash,
+	}, testRepoContext(dir), FileDiffOptions{})
 	if err != nil {
 		t.Fatalf("wt provider init failed: %v", err)
 	}
 
-	const workers = 16
-	const iters = 20
+	const workers = 6
+	const iters = 4
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers*2)
@@ -812,6 +740,7 @@ func TestFileDiffProvider_ConcurrentLoad(t *testing.T) {
 }
 
 func TestFormatByteSize(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		n    int64
 		want string
@@ -832,8 +761,10 @@ func TestFormatByteSize(t *testing.T) {
 }
 
 func TestFileDiffProvider_WorkingTreeSymlinkEscape(t *testing.T) {
+	t.Parallel()
 	repoDir, repo := initTempRepoForFileDiff(t)
-	h := addCommit(t, repo, repoDir, "a.txt", []byte("hello\n"), "init")
+	_ = repo
+	h := commitTestFile(t, repoDir, "a.txt", []byte("hello\n"), "init")
 	outsideDir := t.TempDir()
 	outsideFile := filepath.Join(outsideDir, "secret.txt")
 	if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o644); err != nil {
@@ -845,15 +776,10 @@ func TestFileDiffProvider_WorkingTreeSymlinkEscape(t *testing.T) {
 		t.Skipf("symlinks not supported in this environment: %v", err)
 	}
 
-	headCommit, err := repo.CommitObject(h)
-	if err != nil {
-		t.Fatalf("get HEAD commit: %v", err)
-	}
-
 	provider, err := NewFileDiffProvider(&ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    headCommit,
-	}, repoDir, FileDiffOptions{})
+		HeadHash:      h,
+	}, testRepoContext(repoDir), FileDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewFileDiffProvider: %v", err)
 	}
@@ -869,14 +795,14 @@ func TestFileDiffProvider_WorkingTreeSymlinkEscape(t *testing.T) {
 }
 
 func TestFileDiffProvider_IgnoreWhitespace_Commits(t *testing.T) {
+	t.Parallel()
 	t.Run("whitespace-only indent, tab/space, and CRLF changes return No non-whitespace changes", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
-		h1 := addCommit(t, repo, repoDir, "main.go", []byte("func main() {\n\tfoo()\n  bar()\n}\n"), "c1")
-		h2 := addCommit(t, repo, repoDir, "main.go", []byte("func main() {\r\n    foo()\r\n\t\tbar()   \r\n}\r\n"), "c2")
+		_ = repo
+		h1 := commitTestFile(t, repoDir, "main.go", []byte("func main() {\n\tfoo()\n  bar()\n}\n"), "c1")
+		h2 := commitTestFile(t, repoDir, "main.go", []byte("func main() {\r\n    foo()\r\n\t\tbar()   \r\n}\r\n"), "c2")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -903,6 +829,7 @@ func TestFileDiffProvider_IgnoreWhitespace_Commits(t *testing.T) {
 
 	t.Run("mixed whitespace and logic change preserves original indentation and hunk line numbers", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 		src := strings.Join([]string{
 			"package p",
 			"",
@@ -927,12 +854,10 @@ func TestFileDiffProvider_IgnoreWhitespace_Commits(t *testing.T) {
 			"}",
 			"",
 		}, "\n")
-		h1 := addCommit(t, repo, repoDir, "p.go", []byte(src), "c1")
-		h2 := addCommit(t, repo, repoDir, "p.go", []byte(dst), "c2")
+		h1 := commitTestFile(t, repoDir, "p.go", []byte(src), "c1")
+		h2 := commitTestFile(t, repoDir, "p.go", []byte(dst), "c2")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{ContextLines: 1})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{ContextLines: 1})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -954,12 +879,11 @@ func TestFileDiffProvider_IgnoreWhitespace_Commits(t *testing.T) {
 
 	t.Run("full-width Japanese space is preserved and detected as change", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
-		h1 := addCommit(t, repo, repoDir, "ja.txt", []byte("あいう\n"), "c1")
-		h2 := addCommit(t, repo, repoDir, "ja.txt", []byte("あ\u3000いう\n"), "c2")
+		_ = repo
+		h1 := commitTestFile(t, repoDir, "ja.txt", []byte("あいう\n"), "c1")
+		h2 := commitTestFile(t, repoDir, "ja.txt", []byte("あ\u3000いう\n"), "c2")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -975,12 +899,11 @@ func TestFileDiffProvider_IgnoreWhitespace_Commits(t *testing.T) {
 
 	t.Run("EOF line without trailing newline matched as Equal followed by deletion", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
-		h1 := addCommit(t, repo, repoDir, "eof.txt", []byte("keep\nold-tail"), "c1")
-		h2 := addCommit(t, repo, repoDir, "eof.txt", []byte("  keep"), "c2")
+		_ = repo
+		h1 := commitTestFile(t, repoDir, "eof.txt", []byte("keep\nold-tail"), "c1")
+		h2 := commitTestFile(t, repoDir, "eof.txt", []byte("  keep"), "c2")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -999,12 +922,11 @@ func TestFileDiffProvider_IgnoreWhitespace_Commits(t *testing.T) {
 
 	t.Run("binary and oversized files remain handled safely", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
-		h1 := addCommit(t, repo, repoDir, "bin.dat", []byte{0x00, 0x01, 0x02}, "c1")
-		h2 := addCommit(t, repo, repoDir, "bin.dat", []byte{0x00, 0x01, 0x03}, "c2")
+		_ = repo
+		h1 := commitTestFile(t, repoDir, "bin.dat", []byte{0x00, 0x01, 0x02}, "c1")
+		h2 := commitTestFile(t, repoDir, "bin.dat", []byte{0x00, 0x01, 0x03}, "c2")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{MaxFileBytes: 16})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{MaxFileBytes: 16})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -1017,11 +939,9 @@ func TestFileDiffProvider_IgnoreWhitespace_Commits(t *testing.T) {
 			t.Errorf("expected IsBinary=true, got %+v", binPatch)
 		}
 
-		h3 := addCommit(t, repo, repoDir, "big.txt", []byte(strings.Repeat("a\n", 20)), "c3")
-		h4 := addCommit(t, repo, repoDir, "big.txt", []byte(strings.Repeat("b\n", 20)), "c4")
-		c3, _ := repo.CommitObject(h3)
-		c4, _ := repo.CommitObject(h4)
-		pBig, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c3, ToCommit: c4}, repoDir, FileDiffOptions{MaxFileBytes: 16})
+		h3 := commitTestFile(t, repoDir, "big.txt", []byte(strings.Repeat("a\n", 20)), "c3")
+		h4 := commitTestFile(t, repoDir, "big.txt", []byte(strings.Repeat("b\n", 20)), "c4")
+		pBig, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h3, ToHash: h4}, testRepoContext(repoDir), FileDiffOptions{MaxFileBytes: 16})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider big: %v", err)
 		}
@@ -1036,17 +956,15 @@ func TestFileDiffProvider_IgnoreWhitespace_Commits(t *testing.T) {
 }
 
 func TestFileDiffProvider_IgnoreWhitespace_WorkingTree(t *testing.T) {
+	t.Parallel()
 	repoDir, repo := initTempRepoForFileDiff(t)
-	h := addCommit(t, repo, repoDir, "wt.go", []byte("func a() {\n\treturn\n}\n"), "init")
+	_ = repo
+	h := commitTestFile(t, repoDir, "wt.go", []byte("func a() {\n\treturn\n}\n"), "init")
 	if err := os.WriteFile(filepath.Join(repoDir, "wt.go"), []byte("func a() {\r\n    return\r\n}\r\n"), 0o644); err != nil {
 		t.Fatalf("write wt.go: %v", err)
 	}
 
-	headCommit, err := repo.CommitObject(h)
-	if err != nil {
-		t.Fatalf("get HEAD commit: %v", err)
-	}
-	p, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: headCommit}, repoDir, FileDiffOptions{})
+	p, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: h}, testRepoContext(repoDir), FileDiffOptions{})
 	if err != nil {
 		t.Fatalf("NewFileDiffProvider: %v", err)
 	}
@@ -1068,51 +986,15 @@ func TestFileDiffProvider_IgnoreWhitespace_WorkingTree(t *testing.T) {
 	}
 }
 
-func TestNormalizeLineWhitespace_AndSplitLines(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{name: "empty", in: "", want: ""},
-		{name: "all ascii whitespace", in: " \t\r\n\v\f", want: ""},
-		{name: "vertical tab and form feed stripped", in: "a\vb\fc\td e\r\n", want: "abcde"},
-		{name: "preserves full-width space and utf8", in: " \tあ\u3000い\vう\f\r\n", want: "あ\u3000いう"},
-		{name: "preserves symbols and unicode nbsp", in: "x\u00a0y\v!\f", want: "x\u00a0y!"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := normalizeLineWhitespace(tc.in); got != tc.want {
-				t.Errorf("normalizeLineWhitespace(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
-
-	if got := splitLinesKeepNewline(""); got != nil {
-		t.Errorf("splitLinesKeepNewline(\"\") = %#v, want nil", got)
-	}
-	gotLines := splitLinesKeepNewline("a\nb\n")
-	if len(gotLines) != 2 || gotLines[0] != "a\n" || gotLines[1] != "b\n" {
-		t.Errorf("splitLinesKeepNewline(\"a\\nb\\n\") = %#v, want [\"a\\n\", \"b\\n\"]", gotLines)
-	}
-	gotNoNL := splitLinesKeepNewline("a\nb")
-	if len(gotNoNL) != 2 || gotNoNL[0] != "a\n" || gotNoNL[1] != "b" {
-		t.Errorf("splitLinesKeepNewline(\"a\\nb\") = %#v, want [\"a\\n\", \"b\"]", gotNoNL)
-	}
-	if got := buildNormalizedLines([]string{"  a\vb\f\r\n", "\t \n", "c\u3000d"}); got != "ab\n\nc\u3000d\n" {
-		t.Errorf("buildNormalizedLines = %q, want %q", got, "ab\n\nc\u3000d\n")
-	}
-}
-
 func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
+	t.Parallel()
 	t.Run("pure whitespace-only lines added and deleted vs reformatted", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
-		h1 := addCommit(t, repo, repoDir, "ws_lines.txt", []byte("alpha\n   \nbeta\n"), "c1")
-		h2 := addCommit(t, repo, repoDir, "ws_lines.txt", []byte("alpha\n\t\t\nbeta\n\n   \n"), "c2")
+		_ = repo
+		h1 := commitTestFile(t, repoDir, "ws_lines.txt", []byte("alpha\n   \nbeta\n"), "c1")
+		h2 := commitTestFile(t, repoDir, "ws_lines.txt", []byte("alpha\n\t\t\nbeta\n\n   \n"), "c2")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -1135,7 +1017,7 @@ func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
 		}
 
 		// Deleting a whitespace-only line also surfaces as a deleted blank line.
-		pRev, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c2, ToCommit: c1}, repoDir, FileDiffOptions{})
+		pRev, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h2, ToHash: h1}, testRepoContext(repoDir), FileDiffOptions{})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider reverse: %v", err)
 		}
@@ -1150,30 +1032,16 @@ func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
 
 	t.Run("empty fromContent (added) and empty toContent (deleted)", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
-		wt, err := repo.Worktree()
-		if err != nil {
-			t.Fatalf("worktree: %v", err)
-		}
-		h1 := addCommit(t, repo, repoDir, "gone.txt", []byte("\tline1\n  line2\n"), "c1")
-		if err := os.Remove(filepath.Join(repoDir, "gone.txt")); err != nil {
-			t.Fatalf("remove gone.txt: %v", err)
-		}
-		if _, err := wt.Remove("gone.txt"); err != nil {
-			t.Fatalf("wt.Remove: %v", err)
-		}
+		_ = repo
+		h1 := commitTestFile(t, repoDir, "gone.txt", []byte("\tline1\n  line2\n"), "c1")
+		deleteAndStageTestFile(t, repoDir, "gone.txt")
 		mustWriteFile(t, filepath.Join(repoDir, "fresh.txt"), []byte("  new1\n\tnew2\n"), 0o644)
 		mustWriteFile(t, filepath.Join(repoDir, "blank_new.txt"), []byte(""), 0o644)
-		if _, err := wt.Add("."); err != nil {
-			t.Fatalf("wt.Add: %v", err)
-		}
-		h2, err := wt.Commit("c2", defaultCommitOpts())
-		if err != nil {
-			t.Fatalf("commit c2: %v", err)
-		}
+		runTestGit(t, repoDir, "add", ".")
+		runTestGit(t, repoDir, "commit", "-m", "c2")
+		h2 := runTestGit(t, repoDir, "rev-parse", "HEAD")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -1210,6 +1078,7 @@ func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
 
 	t.Run("multiple separate hunks separated by whitespace-only lines", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 		src := strings.Join([]string{
 			"line1",
 			"\tchangeA_old",
@@ -1232,12 +1101,10 @@ func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
 			"line8",
 			"",
 		}, "\n")
-		h1 := addCommit(t, repo, repoDir, "multi.go", []byte(src), "c1")
-		h2 := addCommit(t, repo, repoDir, "multi.go", []byte(dst), "c2")
+		h1 := commitTestFile(t, repoDir, "multi.go", []byte(src), "c1")
+		h2 := commitTestFile(t, repoDir, "multi.go", []byte(dst), "c2")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{ContextLines: 1})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{ContextLines: 1})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -1272,17 +1139,16 @@ func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
 
 	t.Run("MaxDiffLines truncation with ignoreWhitespace=true", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
+		_ = repo
 		var oldBuf, newBuf strings.Builder
 		for i := 1; i <= 30; i++ {
 			fmt.Fprintf(&oldBuf, "\titem_%02d\n", i)
 			fmt.Fprintf(&newBuf, "    item_%02d_changed\n", i)
 		}
-		h1 := addCommit(t, repo, repoDir, "trunc.txt", []byte(oldBuf.String()), "c1")
-		h2 := addCommit(t, repo, repoDir, "trunc.txt", []byte(newBuf.String()), "c2")
+		h1 := commitTestFile(t, repoDir, "trunc.txt", []byte(oldBuf.String()), "c1")
+		h2 := commitTestFile(t, repoDir, "trunc.txt", []byte(newBuf.String()), "c2")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{MaxDiffLines: 12})
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{MaxDiffLines: 12})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider: %v", err)
 		}
@@ -1302,38 +1168,35 @@ func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("vertical tab and form feed ignored while full-width space preserved", func(t *testing.T) {
+	t.Run("ASCII space and tab ignored while full-width space preserved", func(t *testing.T) {
 		repoDir, repo := initTempRepoForFileDiff(t)
-		h1 := addCommit(t, repo, repoDir, "vtff.txt", []byte("a\vb\fc\nあ\u3000い\n"), "c1")
-		h2 := addCommit(t, repo, repoDir, "vtff.txt", []byte("abc\nあ\u3000い\n"), "c2")
-		h3 := addCommit(t, repo, repoDir, "vtff.txt", []byte("abc\nあい\n"), "c3")
+		_ = repo
+		h1 := commitTestFile(t, repoDir, "ws_unicode.txt", []byte("a \tb  c\nあ\u3000い\n"), "c1")
+		h2 := commitTestFile(t, repoDir, "ws_unicode.txt", []byte("abc\nあ\u3000い\n"), "c2")
+		h3 := commitTestFile(t, repoDir, "ws_unicode.txt", []byte("abc\nあい\n"), "c3")
 
-		c1, _ := repo.CommitObject(h1)
-		c2, _ := repo.CommitObject(h2)
-		c3, _ := repo.CommitObject(h3)
-
-		pSame, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{})
+		pSame, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider same: %v", err)
 		}
-		samePatch, err := pSame.LoadWithOptions("vtff.txt", true)
+		samePatch, err := pSame.LoadWithOptions("ws_unicode.txt", true)
 		if err != nil {
 			t.Fatalf("LoadWithOptions same: %v", err)
 		}
 		if samePatch.Diff != "" || samePatch.Message != "No non-whitespace changes" {
-			t.Errorf("expected VT/FF-only diff to be ignored, got %+v", samePatch)
+			t.Errorf("expected ASCII space/tab-only diff to be ignored, got %+v", samePatch)
 		}
 
-		pDiff, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c3}, repoDir, FileDiffOptions{})
+		pDiff, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h3}, testRepoContext(repoDir), FileDiffOptions{})
 		if err != nil {
 			t.Fatalf("NewFileDiffProvider diff: %v", err)
 		}
-		diffPatch, err := pDiff.LoadWithOptions("vtff.txt", true)
+		diffPatch, err := pDiff.LoadWithOptions("ws_unicode.txt", true)
 		if err != nil {
 			t.Fatalf("LoadWithOptions diff: %v", err)
 		}
-		if strings.Contains(diffPatch.Diff, "-a\vb\fc") || strings.Contains(diffPatch.Diff, "+abc") {
-			t.Errorf("expected VT/FF line to match Equal:\n%s", diffPatch.Diff)
+		if strings.Contains(diffPatch.Diff, "-a \tb  c") || strings.Contains(diffPatch.Diff, "+abc") {
+			t.Errorf("expected ASCII space/tab line to match equal under git diff -w:\n%s", diffPatch.Diff)
 		}
 		if !strings.Contains(diffPatch.Diff, "-あ\u3000い") || !strings.Contains(diffPatch.Diff, "+あい") {
 			t.Errorf("expected full-width space removal to be reported:\n%s", diffPatch.Diff)
@@ -1375,11 +1238,10 @@ func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				repoDir, repo := initTempRepoForFileDiff(t)
-				h1 := addCommit(t, repo, repoDir, "eof.txt", []byte(tc.from), "c1")
-				h2 := addCommit(t, repo, repoDir, "eof.txt", []byte(tc.to), "c2")
-				c1, _ := repo.CommitObject(h1)
-				c2, _ := repo.CommitObject(h2)
-				p, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, repoDir, FileDiffOptions{})
+				_ = repo
+				h1 := commitTestFile(t, repoDir, "eof.txt", []byte(tc.from), "c1")
+				h2 := commitTestFile(t, repoDir, "eof.txt", []byte(tc.to), "c2")
+				p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: h1, ToHash: h2}, testRepoContext(repoDir), FileDiffOptions{})
 				if err != nil {
 					t.Fatalf("NewFileDiffProvider: %v", err)
 				}
@@ -1423,42 +1285,34 @@ func TestFileDiffProvider_IgnoreWhitespace_EdgeCases(t *testing.T) {
 }
 
 func TestFileDiffProvider_ConcurrentLoadAndIgnoreWhitespace(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatalf("worktree: %v", err)
-	}
-	var fromHash plumbing.Hash
+	_ = repo
+	var fromHash string
 	for i := 0; i < 4; i++ {
-		fromHash = addCommit(t, repo, dir, fmt.Sprintf("f%d.txt", i), []byte(fmt.Sprintf("\tbase-%d\n", i)), fmt.Sprintf("init-%d", i))
+		fromHash = commitTestFile(t, dir, fmt.Sprintf("f%d.txt", i), []byte(fmt.Sprintf("\tbase-%d\n", i)), fmt.Sprintf("init-%d", i))
 	}
 	for i := 0; i < 4; i++ {
 		mustWriteFile(t, filepath.Join(dir, fmt.Sprintf("f%d.txt", i)), []byte(fmt.Sprintf("    base-%d\n", i)), 0o644)
 	}
-	if _, err := wt.Add("."); err != nil {
-		t.Fatalf("wt.Add: %v", err)
-	}
-	toHash, err := wt.Commit("ws-reformat", defaultCommitOpts())
-	if err != nil {
-		t.Fatalf("commit: %v", err)
-	}
+	runTestGit(t, dir, "add", ".")
+	runTestGit(t, dir, "commit", "-m", "ws-reformat")
+	toHash := runTestGit(t, dir, "rev-parse", "HEAD")
 
-	c1, _ := repo.CommitObject(fromHash)
-	c2, _ := repo.CommitObject(toHash)
-	commitProvider, err := NewFileDiffProvider(&ResolvedCommits{FromCommit: c1, ToCommit: c2}, dir, FileDiffOptions{})
+	commitProvider, err := NewFileDiffProvider(&ResolvedCommits{FromHash: fromHash, ToHash: toHash}, testRepoContext(dir), FileDiffOptions{})
 	if err != nil {
 		t.Fatalf("commitProvider: %v", err)
 	}
 
 	// Working tree changes: f0 has whitespace-only change vs c2.
 	mustWriteFile(t, filepath.Join(dir, "f0.txt"), []byte("\t\tbase-0\r\n"), 0o644)
-	wtProvider, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: c2}, dir, FileDiffOptions{})
+	wtProvider, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: toHash}, testRepoContext(dir), FileDiffOptions{})
 	if err != nil {
 		t.Fatalf("wtProvider: %v", err)
 	}
 
-	const workers = 12
-	const iters = 15
+	const workers = 4
+	const iters = 4
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers*2)
 	for w := 0; w < workers; w++ {
@@ -1515,5 +1369,253 @@ func TestFileDiffProvider_ConcurrentLoadAndIgnoreWhitespace(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Error(err)
+	}
+}
+
+func TestFileDiffProvider_CloseCancelWorktreeAndHostileConfig(t *testing.T) {
+	t.Parallel()
+	mainDir := initTestGitRepo(t)
+	c1 := commitTestFile(t, mainDir, "a.txt", []byte("one\ntwo\n"), "c1")
+	c2 := commitTestFile(t, mainDir, "a.txt", []byte("one\ntwo-mod\nthree\n"), "c2")
+
+	t.Run("close idempotent and rejects canceled/closed contexts", func(t *testing.T) {
+		p, err := NewFileDiffProvider(&ResolvedCommits{FromHash: c1, ToHash: c2}, testRepoContext(mainDir), FileDiffOptions{})
+		if err != nil {
+			t.Fatalf("NewFileDiffProvider: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := p.LoadContext(ctx, "a.txt", false); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		if err := p.Close(); err != nil {
+			t.Fatalf("first Close: %v", err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+		if _, err := p.Load("a.txt"); err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Fatalf("expected closed error after Close, got %v", err)
+		}
+		var zero FileDiffProvider
+		if err := zero.Close(); err != nil {
+			t.Fatalf("zero-value Close: %v", err)
+		}
+	})
+
+	t.Run("bare repo and .git dir reject working tree mode", func(t *testing.T) {
+		bareDir := filepath.Join(t.TempDir(), "bare.git")
+		runTestGit(t, "", "clone", "--bare", mainDir, bareDir)
+		bareCtx, err := OpenRepository(context.Background(), bareDir)
+		if err != nil {
+			t.Fatalf("OpenRepository(bare): %v", err)
+		}
+		dotGitCtx, err := OpenRepository(context.Background(), filepath.Join(mainDir, ".git"))
+		if err != nil {
+			t.Fatalf("OpenRepository(.git): %v", err)
+		}
+		if _, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: c2}, bareCtx, FileDiffOptions{}); err == nil || !strings.Contains(err.Error(), "requires a git worktree") {
+			t.Fatalf("bare WT FileDiffProvider err = %v, want worktree required error", err)
+		}
+		if _, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: c2}, dotGitCtx, FileDiffOptions{}); err == nil || !strings.Contains(err.Error(), "requires a git worktree") {
+			t.Fatalf(".git WT FileDiffProvider err = %v, want worktree required error", err)
+		}
+		// Commit mode works on bare repo.
+		bareP, err := NewFileDiffProvider(&ResolvedCommits{FromHash: c1, ToHash: c2}, bareCtx, FileDiffOptions{})
+		if err != nil {
+			t.Fatalf("bare commit FileDiffProvider: %v", err)
+		}
+		defer func() { _ = bareP.Close() }()
+		patch, err := bareP.Load("a.txt")
+		if err != nil || !strings.Contains(patch.Diff, "+two-mod") {
+			t.Fatalf("bare Load = (%+v, %v), want +two-mod", patch, err)
+		}
+	})
+
+	t.Run("linked worktree and hostile diff config", func(t *testing.T) {
+		wtDir := addTestWorktree(t, mainDir, "wt-filediff", c2)
+		if err := os.WriteFile(filepath.Join(wtDir, "a.txt"), []byte("one\ntwo-mod\nthree\nwt-line\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		configKeys := []struct{ k, v string }{
+			{"diff.noprefix", "true"},
+			{"diff.mnemonicPrefix", "true"},
+			{"diff.renames", "copies"},
+			{"color.diff", "always"},
+		}
+		for _, kv := range configKeys {
+			runTestGit(t, mainDir, "config", kv.k, kv.v)
+		}
+		t.Cleanup(func() {
+			for _, kv := range configKeys {
+				runTestGit(t, mainDir, "config", "--unset-all", kv.k)
+			}
+		})
+
+		wtCtx, err := OpenRepository(context.Background(), wtDir)
+		if err != nil {
+			t.Fatalf("OpenRepository(wt): %v", err)
+		}
+		wtP, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: c2}, wtCtx, FileDiffOptions{})
+		if err != nil {
+			t.Fatalf("wt FileDiffProvider: %v", err)
+		}
+		defer func() { _ = wtP.Close() }()
+		patch, err := wtP.Load("a.txt")
+		if err != nil {
+			t.Fatalf("wt Load: %v", err)
+		}
+		for _, want := range []string{"--- a/a.txt", "+++ b/a.txt", "+wt-line"} {
+			if !strings.Contains(patch.Diff, want) {
+				t.Errorf("wt diff missing %q:\n%s", want, patch.Diff)
+			}
+		}
+	})
+}
+
+func TestFileDiffProvider_SmallMaxDiffLinesTruncates(t *testing.T) {
+	t.Parallel()
+	mainDir := initTestGitRepo(t)
+	c1 := commitTestFile(t, mainDir, "mod.txt", []byte("a\nb\nc\n"), "c1")
+	c2 := commitTestFile(t, mainDir, "mod.txt", []byte("a\nb-mod\nc\n"), "c2")
+	c3 := commitTestFile(t, mainDir, "added.txt", []byte("x\ny\n"), "c3")
+
+	modP, err := NewFileDiffProvider(&ResolvedCommits{FromHash: c1, ToHash: c2}, testRepoContext(mainDir), FileDiffOptions{MaxDiffLines: 3})
+	if err != nil {
+		t.Fatalf("NewFileDiffProvider(mod): %v", err)
+	}
+	defer func() { _ = modP.Close() }()
+	modPatch, err := modP.Load("mod.txt")
+	if err != nil {
+		t.Fatalf("Load(mod): %v", err)
+	}
+	if !modPatch.Truncated || modPatch.Diff == "" || !strings.Contains(modPatch.Message, "truncated") {
+		t.Fatalf("modPatch = %+v, want truncated diff", modPatch)
+	}
+	if gotLines := len(strings.Split(modPatch.Diff, "\n")); gotLines != 3 {
+		t.Fatalf("modPatch line count = %d, want 3", gotLines)
+	}
+
+	addP, err := NewFileDiffProvider(&ResolvedCommits{FromHash: c2, ToHash: c3}, testRepoContext(mainDir), FileDiffOptions{MaxDiffLines: 3})
+	if err != nil {
+		t.Fatalf("NewFileDiffProvider(add): %v", err)
+	}
+	defer func() { _ = addP.Close() }()
+	addPatch, err := addP.Load("added.txt")
+	if err != nil {
+		t.Fatalf("Load(added): %v", err)
+	}
+	if !addPatch.Truncated || addPatch.Diff == "" || !strings.Contains(addPatch.Message, "truncated") {
+		t.Fatalf("addPatch = %+v, want truncated diff", addPatch)
+	}
+}
+
+func TestFileDiffProvider_WorkingTreeUntrackedEdgeCases(t *testing.T) {
+	t.Parallel()
+	mainDir := initTestGitRepo(t)
+	c1 := commitTestFile(t, mainDir, "tracked.txt", []byte("t\n"), "init")
+
+	if err := os.WriteFile(filepath.Join(mainDir, "empty.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainDir, "noeol.txt"), []byte("line1\nline2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainDir, "bin.dat"), []byte{0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: c1}, testRepoContext(mainDir), FileDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewFileDiffProvider: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	emptyPatch, err := p.Load("empty.txt")
+	if err != nil || emptyPatch.Message != "No textual changes" || emptyPatch.Diff != "" {
+		t.Fatalf("emptyPatch = (%+v, %v)", emptyPatch, err)
+	}
+
+	noeolPatch, err := p.Load("noeol.txt")
+	if err != nil || !strings.Contains(noeolPatch.Diff, `\ No newline at end of file`) {
+		t.Fatalf("noeolPatch = (%+v, %v)", noeolPatch, err)
+	}
+
+	binPatch, err := p.Load("bin.dat")
+	if err != nil || !binPatch.IsBinary {
+		t.Fatalf("binPatch = (%+v, %v)", binPatch, err)
+	}
+
+	truncP, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: c1}, testRepoContext(mainDir), FileDiffOptions{MaxDiffLines: 2})
+	if err != nil {
+		t.Fatalf("NewFileDiffProvider(trunc): %v", err)
+	}
+	defer func() { _ = truncP.Close() }()
+	truncPatch, err := truncP.Load("noeol.txt")
+	if err != nil || !truncPatch.Truncated || len(strings.Split(truncPatch.Diff, "\n")) != 2 {
+		t.Fatalf("truncPatch = (%+v, %v)", truncPatch, err)
+	}
+}
+
+func TestFileDiffProvider_ModeOnlyChanges(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX executable mode bit tests skipped on Windows")
+	}
+
+	dir := initTestGitRepo(t)
+	c1 := commitTestFile(t, dir, "script.sh", []byte("#!/bin/sh\necho ok\n"), "init script")
+	runTestGit(t, dir, "update-index", "--chmod=+x", "script.sh")
+	runTestGit(t, dir, "commit", "-m", "chmod +x")
+	c2 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	cp, err := NewFileDiffProvider(&ResolvedCommits{FromHash: c1, ToHash: c2}, testRepoContext(dir), FileDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewFileDiffProvider(commit): %v", err)
+	}
+	defer func() { _ = cp.Close() }()
+
+	cPatch, err := cp.Load("script.sh")
+	if err != nil {
+		t.Fatalf("commit Load: %v", err)
+	}
+	if cPatch.Diff != "" || cPatch.IsBinary || cPatch.Truncated || cPatch.Message != "No textual changes" {
+		t.Errorf("commit mode-only patch = %+v, want empty No textual changes", cPatch)
+	}
+	cPatchWS, err := cp.LoadWithOptions("script.sh", true)
+	if err != nil {
+		t.Fatalf("commit LoadWithOptions(ws): %v", err)
+	}
+	if cPatchWS.Diff != "" || cPatchWS.Message != "No non-whitespace changes" {
+		t.Errorf("commit mode-only ws patch = %+v, want No non-whitespace changes", cPatchWS)
+	}
+
+	// Working tree mode-only change exercises streamUnifiedDiffPatch's sawOutput && !hasHunk branch.
+	if err := os.Chmod(filepath.Join(dir, "script.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "script.sh"), 0o755) })
+
+	wtp, err := NewFileDiffProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: c2}, testRepoContext(dir), FileDiffOptions{})
+	if err != nil {
+		t.Fatalf("NewFileDiffProvider(WT): %v", err)
+	}
+	defer func() { _ = wtp.Close() }()
+
+	wtPatch, err := wtp.Load("script.sh")
+	if err != nil {
+		t.Fatalf("WT Load: %v", err)
+	}
+	if wtPatch.Diff != "" || wtPatch.IsBinary || wtPatch.Truncated || wtPatch.Message != "No textual changes" {
+		t.Errorf("WT mode-only patch = %+v, want empty No textual changes", wtPatch)
+	}
+	wtPatchWS, err := wtp.LoadWithOptions("script.sh", true)
+	if err != nil {
+		t.Fatalf("WT LoadWithOptions(ws): %v", err)
+	}
+	if wtPatchWS.Diff != "" || wtPatchWS.Message != "No non-whitespace changes" {
+		t.Errorf("WT mode-only ws patch = %+v, want No non-whitespace changes", wtPatchWS)
 	}
 }

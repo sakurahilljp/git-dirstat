@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -75,7 +76,6 @@ func NewRootCommand() *cobra.Command {
 	var statFlag bool
 	var treeFlag bool
 	var interactiveFlag bool
-	var workersFlag int
 
 	rootCmd := &cobra.Command{
 		Use:           "git-dirstat [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
@@ -86,6 +86,10 @@ func NewRootCommand() *cobra.Command {
 		SilenceUsage:  true,
 		Args:          cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			cfg, err := ParseAndValidate(cmd, args)
 			if err != nil {
 				return err
@@ -102,7 +106,7 @@ func NewRootCommand() *cobra.Command {
 			}
 
 			// 1. Open Git Repository
-			repoCtx, err := gitutil.OpenRepository(cwd)
+			repoCtx, err := gitutil.OpenRepository(ctx, cwd)
 			if err != nil {
 				return err
 			}
@@ -113,7 +117,7 @@ func NewRootCommand() *cobra.Command {
 			}
 
 			// 2. Resolve commits
-			resolved, err := gitutil.ResolveCommits(repoCtx.Repo, cfg.CommitOpts)
+			resolved, err := gitutil.ResolveCommits(ctx, repoCtx, cfg.CommitOpts)
 			if err != nil {
 				return err
 			}
@@ -135,9 +139,9 @@ func NewRootCommand() *cobra.Command {
 
 				pathFilter := treeAgg.PathFilter()
 				if resolved.IsWorkingTree {
-					err = gitutil.DiffWorkingTreeStream(repoCtx.Repo, resolved.HeadCommit, repoCtx.RepoRoot, gitutil.DiffOptions{PathFilter: pathFilter, Workers: cfg.Workers}, treeAgg.Consume)
+					err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, gitutil.DiffOptions{PathFilter: pathFilter}, treeAgg.Consume)
 				} else {
-					err = gitutil.DiffCommitsStream(resolved.FromCommit, resolved.ToCommit, gitutil.DiffOptions{PathFilter: pathFilter, Workers: cfg.Workers}, treeAgg.Consume)
+					err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, gitutil.DiffOptions{PathFilter: pathFilter}, treeAgg.Consume)
 				}
 				if err != nil {
 					return err
@@ -145,6 +149,10 @@ func NewRootCommand() *cobra.Command {
 
 				report, err := treeAgg.Result()
 				if err != nil {
+					return err
+				}
+
+				if err := ctx.Err(); err != nil {
 					return err
 				}
 
@@ -170,9 +178,9 @@ func NewRootCommand() *cobra.Command {
 
 			// 5. Stream Diff & Aggregate
 			if resolved.IsWorkingTree {
-				err = gitutil.DiffWorkingTreeStream(repoCtx.Repo, resolved.HeadCommit, repoCtx.RepoRoot, gitutil.DiffOptions{PathFilter: pathFilter, Workers: cfg.Workers}, agg.Consume)
+				err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, gitutil.DiffOptions{PathFilter: pathFilter}, agg.Consume)
 			} else {
-				err = gitutil.DiffCommitsStream(resolved.FromCommit, resolved.ToCommit, gitutil.DiffOptions{PathFilter: pathFilter, Workers: cfg.Workers}, agg.Consume)
+				err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, gitutil.DiffOptions{PathFilter: pathFilter}, agg.Consume)
 			}
 			if err != nil {
 				return err
@@ -180,6 +188,10 @@ func NewRootCommand() *cobra.Command {
 
 			report, err := agg.Result()
 			if err != nil {
+				return err
+			}
+
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 
@@ -217,7 +229,6 @@ func NewRootCommand() *cobra.Command {
 	rootCmd.Flags().BoolVar(&statFlag, "stat", false, "Show both percentage and inline bar graph")
 	rootCmd.Flags().BoolVar(&treeFlag, "tree", false, "Output hierarchical tree view")
 	rootCmd.Flags().BoolVarP(&interactiveFlag, "interactive", "i", false, "Start interactive TUI browser")
-	rootCmd.Flags().IntVarP(&workersFlag, "workers", "W", 1, "Number of concurrent workers for diff calculation (1 = serial, 0 = auto)")
 
 	rootCmd.AddCommand(NewChurnCommand())
 	rootCmd.AddCommand(NewTUICommand())

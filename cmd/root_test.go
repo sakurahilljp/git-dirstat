@@ -2,10 +2,15 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
 func TestResolveVersion(t *testing.T) {
@@ -425,4 +430,48 @@ func TestRootCommand_NonGitDir(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error running in non-git directory")
 	}
+}
+
+func TestRootCommand_CanceledContext(t *testing.T) {
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var outBuf bytes.Buffer
+		root := NewRootCommand()
+		root.SetOut(&outBuf)
+		root.SetArgs([]string{})
+		err := root.ExecuteContext(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err=%v, want context.Canceled", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.Canceled, not ExitCodeError: %v", err)
+		}
+		if outBuf.Len() != 0 {
+			t.Errorf("expected empty stdout, got %q", outBuf.String())
+		}
+	})
+
+	t.Run("deadline exceeded", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+
+		var outBuf bytes.Buffer
+		root := NewRootCommand()
+		root.SetOut(&outBuf)
+		root.SetArgs([]string{})
+		err := root.ExecuteContext(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.DeadlineExceeded, not ExitCodeError: %v", err)
+		}
+		if outBuf.Len() != 0 {
+			t.Errorf("expected empty stdout, got %q", outBuf.String())
+		}
+	})
 }

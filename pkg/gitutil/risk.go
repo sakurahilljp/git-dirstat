@@ -1,18 +1,19 @@
 package gitutil
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"path"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
@@ -23,6 +24,8 @@ const (
 	DefaultRiskWorkingTreeMaxCommits = 200
 	maxRiskAuthorNames               = 5
 	maxAuthorTopDirs                 = 2
+	gitRiskLogFormat                 = "--format=%x1e%H%x1f%an%x1f%ae%x1f%s%x1f"
+	riskStreamBufferSize             = 64 * 1024
 )
 
 // RiskOptions configures history traversal for churn/author risk scoring.
@@ -32,31 +35,29 @@ type RiskOptions struct {
 	Now                   func() time.Time
 }
 
-// RiskProvider analyzes commit history for a set of changed files using go-git
-// without generating line-level patches (object.DiffTree only).
-// It opens an independent git.Repository handle so it can run concurrently with
-// FileDiffProvider, FileBlameProvider, and FileLogProvider safely.
+// RiskProvider analyzes commit history for a set of changed files using the external git CLI
+// (`git -c diff.renames=false ... log --no-merges --root -z --name-only`) in a streaming pass without
+// generating line-level patches or opening a persistent repository handle.
+// It performs no git I/O during construction; repository and object errors are surfaced on Load / LoadContext.
+// Calls execute without a load-path mutex and can be canceled immediately via Context or Close.
 type RiskProvider struct {
-	mu            sync.Mutex
-	repo          *git.Repository
-	repoRoot      string
-	closed        bool
+	providerBase
+	gitDir        string
 	isWorkingTree bool
-	fromHash      plumbing.Hash
-	targetHash    plumbing.Hash
+	fromHash      string
+	targetHash    string
 	opts          RiskOptions
 }
 
 // NewRiskProvider creates a RiskProvider bound to the resolved comparison target:
-// recent HEAD history in working-tree mode, or FromCommit..ToCommit in commit-diff mode.
-// The underlying git.Repository handle is opened lazily on the first non-empty Load call.
-func NewRiskProvider(resolved *ResolvedCommits, repoRoot string, opts RiskOptions) (*RiskProvider, error) {
+// recent HEAD history in working-tree mode, or FromHash..ToHash in commit-diff mode.
+// It performs only in-memory validation without spawning git subprocesses.
+func NewRiskProvider(resolved *ResolvedCommits, repoCtx *RepositoryContext, opts RiskOptions) (*RiskProvider, error) {
 	if resolved == nil {
 		return nil, model.NewRuntimeError("resolved commits must not be nil")
 	}
-	repoRoot = strings.TrimSpace(repoRoot)
-	if repoRoot == "" {
-		return nil, model.NewRuntimeError("repository root is required for risk analysis")
+	if repoCtx == nil || strings.TrimSpace(repoCtx.GitDir) == "" {
+		return nil, model.NewRuntimeError("repository context with git directory is required for risk analysis")
 	}
 
 	if opts.WorkingTreeDays <= 0 {
@@ -69,25 +70,38 @@ func NewRiskProvider(resolved *ResolvedCommits, repoRoot string, opts RiskOption
 		opts.Now = time.Now
 	}
 
-	var fromHash, targetHash plumbing.Hash
+	var fromHash, targetHash string
 	if resolved.IsWorkingTree {
-		if resolved.HeadCommit == nil {
+		headNorm := normalizeObjectHash(resolved.HeadHash)
+		if headNorm == "" {
 			return nil, model.NewRuntimeError("HEAD commit is required for working tree risk analysis")
 		}
-		targetHash = resolved.HeadCommit.Hash
+		if !isValidObjectHash(headNorm) || isZeroObjectHash(headNorm) {
+			return nil, model.NewRuntimeError("invalid HEAD commit hash %q for working tree risk analysis", resolved.HeadHash)
+		}
+		targetHash = headNorm
 	} else {
-		if resolved.FromCommit == nil {
+		fromNorm := normalizeObjectHash(resolved.FromHash)
+		toNorm := normalizeObjectHash(resolved.ToHash)
+		if fromNorm == "" {
 			return nil, model.NewRuntimeError("base commit is required for commit range risk analysis")
 		}
-		if resolved.ToCommit == nil {
+		if !isValidObjectHash(fromNorm) || isZeroObjectHash(fromNorm) {
+			return nil, model.NewRuntimeError("invalid base commit hash %q for commit range risk analysis", resolved.FromHash)
+		}
+		if toNorm == "" {
 			return nil, model.NewRuntimeError("target commit is required for commit range risk analysis")
 		}
-		fromHash = resolved.FromCommit.Hash
-		targetHash = resolved.ToCommit.Hash
+		if !isValidObjectHash(toNorm) || isZeroObjectHash(toNorm) {
+			return nil, model.NewRuntimeError("invalid target commit hash %q for commit range risk analysis", resolved.ToHash)
+		}
+		fromHash = fromNorm
+		targetHash = toNorm
 	}
 
 	return &RiskProvider{
-		repoRoot:      repoRoot,
+		providerBase:  newProviderBase("risk"),
+		gitDir:        filepath.Clean(strings.TrimSpace(repoCtx.GitDir)),
 		isWorkingTree: resolved.IsWorkingTree,
 		fromHash:      fromHash,
 		targetHash:    targetHash,
@@ -95,46 +109,12 @@ func NewRiskProvider(resolved *ResolvedCommits, repoRoot string, opts RiskOption
 	}, nil
 }
 
-func (p *RiskProvider) ensureRepoLocked() error {
-	if p.closed {
-		return model.NewRuntimeError("risk provider is closed")
-	}
-	if p.repo != nil {
-		return nil
-	}
-	repoCtx, err := OpenRepository(p.repoRoot)
-	if err != nil {
-		return err
-	}
-	p.repo = repoCtx.Repo
-	return nil
-}
-
-// Close releases underlying repository resources if the storer implements io.Closer
-// and prevents subsequent Load calls.
-func (p *RiskProvider) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.closed = true
-	if p.repo == nil {
-		return nil
-	}
-	var err error
-	if p.repo.Storer != nil {
-		if closer, ok := p.repo.Storer.(io.Closer); ok {
-			err = closer.Close()
-		}
-	}
-	p.repo = nil
-	return err
-}
-
 type riskAccumulator struct {
-	commits       map[plumbing.Hash]struct{}
+	commits       map[string]struct{}
 	authors       map[string]string // normalized author key -> display name
 	authorCounts  map[string]int    // normalized author key -> unique commit count
-	fixCommits    map[plumbing.Hash]struct{}
-	revertCommits map[plumbing.Hash]struct{}
+	fixCommits    map[string]struct{}
+	revertCommits map[string]struct{}
 	maxScore      int
 	maxLevel      model.RiskLevel
 	highFiles     int
@@ -143,15 +123,15 @@ type riskAccumulator struct {
 
 func newRiskAccumulator() *riskAccumulator {
 	return &riskAccumulator{
-		commits:       make(map[plumbing.Hash]struct{}),
+		commits:       make(map[string]struct{}),
 		authors:       make(map[string]string),
 		authorCounts:  make(map[string]int),
-		fixCommits:    make(map[plumbing.Hash]struct{}),
-		revertCommits: make(map[plumbing.Hash]struct{}),
+		fixCommits:    make(map[string]struct{}),
+		revertCommits: make(map[string]struct{}),
 	}
 }
 
-func (a *riskAccumulator) addCommit(hash plumbing.Hash, authorKey, authorDisplay string, isFix, isRevert bool) {
+func (a *riskAccumulator) addCommit(hash, authorKey, authorDisplay string, isFix, isRevert bool) {
 	if _, exists := a.commits[hash]; exists {
 		return
 	}
@@ -207,9 +187,9 @@ type authorSummaryAccumulator struct {
 	key           string
 	name          string
 	email         string
-	commits       map[plumbing.Hash]struct{}
-	fixCommits    map[plumbing.Hash]struct{}
-	revertCommits map[plumbing.Hash]struct{}
+	commits       map[string]struct{}
+	fixCommits    map[string]struct{}
+	revertCommits map[string]struct{}
 	files         map[string]struct{}
 	dirFiles      map[string]map[string]struct{}
 }
@@ -219,15 +199,15 @@ func newAuthorSummaryAccumulator(key, name, email string) *authorSummaryAccumula
 		key:           key,
 		name:          name,
 		email:         email,
-		commits:       make(map[plumbing.Hash]struct{}),
-		fixCommits:    make(map[plumbing.Hash]struct{}),
-		revertCommits: make(map[plumbing.Hash]struct{}),
+		commits:       make(map[string]struct{}),
+		fixCommits:    make(map[string]struct{}),
+		revertCommits: make(map[string]struct{}),
 		files:         make(map[string]struct{}),
 		dirFiles:      make(map[string]map[string]struct{}),
 	}
 }
 
-func (a *authorSummaryAccumulator) add(hash plumbing.Hash, displayName, email string, isFix, isRevert bool, filePath string) {
+func (a *authorSummaryAccumulator) add(hash, displayName, email string, isFix, isRevert bool, filePath string) {
 	if displayName != "" && strings.EqualFold(a.name, a.key) && !strings.EqualFold(displayName, a.key) {
 		a.name = displayName
 	}
@@ -287,12 +267,19 @@ func (a *authorSummaryAccumulator) topDirs(limit int) []string {
 // Load analyzes commit history for the given map of repository-relative file path -> changed lines.
 // Files with no matching commits still receive a NodeRisk entry evaluated from changedLines alone.
 func (p *RiskProvider) Load(fileChanges map[string]int) (model.RiskReport, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	return p.LoadContext(context.Background(), fileChanges)
+}
 
-	if p.closed {
-		return model.RiskReport{}, model.NewRuntimeError("risk provider is closed")
+// LoadContext analyzes commit history for the given map of repository-relative file path -> changed lines
+// with cancellation support via ctx.
+// If ctx is canceled (or Close is called), the underlying git subprocess is terminated immediately
+// and the context error is returned.
+func (p *RiskProvider) LoadContext(ctx context.Context, fileChanges map[string]int) (model.RiskReport, error) {
+	reqCtx, cancel, err := p.requestContext(ctx)
+	if err != nil {
+		return model.RiskReport{}, err
 	}
+	defer cancel()
 
 	targetFiles := normalizeRiskFileChanges(fileChanges)
 	report := model.RiskReport{
@@ -302,35 +289,6 @@ func (p *RiskProvider) Load(fileChanges map[string]int) (model.RiskReport, error
 	if len(targetFiles) == 0 {
 		return report, nil
 	}
-
-	if err := p.ensureRepoLocked(); err != nil {
-		return model.RiskReport{}, err
-	}
-
-	var (
-		commits   []*object.Commit
-		truncated bool
-		err       error
-	)
-	if p.isWorkingTree {
-		commits, truncated, err = p.collectWorkingTreeCommitsLocked()
-		if err != nil {
-			return model.RiskReport{}, err
-		}
-		report.Truncated = truncated
-		if truncated {
-			report.WindowLabel = fmt.Sprintf("last %dd, %d commits cap", p.opts.WorkingTreeDays, p.opts.WorkingTreeMaxCommits)
-		} else {
-			report.WindowLabel = fmt.Sprintf("last %dd", p.opts.WorkingTreeDays)
-		}
-	} else {
-		commits, err = p.collectRangeCommitsLocked()
-		if err != nil {
-			return model.RiskReport{}, err
-		}
-	}
-
-	report.AnalyzedCommits = len(commits)
 
 	fileAcc := make(map[string]*riskAccumulator, len(targetFiles))
 	for fp := range targetFiles {
@@ -348,38 +306,53 @@ func (p *RiskProvider) Load(fileChanges map[string]int) (model.RiskReport, error
 	}
 	authorAcc := make(map[string]*authorSummaryAccumulator)
 
-	// Single pass over commits: inspect each commit tree diff once and update
-	// file-level, ancestor-directory, and author-summary accumulators with exact unique counts.
-	for _, c := range commits {
-		touched, err := touchedTargetFiles(c, targetFiles)
-		if err != nil {
-			return model.RiskReport{}, model.NewRuntimeError("failed to inspect commit %s for risk analysis: %w", shortCommitHash(c.Hash.String()), err)
-		}
-		if len(touched) == 0 {
-			continue
-		}
+	var (
+		analyzedCommits int
+		truncated       bool
+	)
 
-		authorKey, authorDisplay := normalizeRiskAuthor(c.Author)
-		isFix, isRevert := model.ClassifyCommitSubject(extractCommitSubject(c.Message))
-		aa, ok := authorAcc[authorKey]
-		if !ok {
-			aa = newAuthorSummaryAccumulator(authorKey, authorDisplay, strings.TrimSpace(c.Author.Email))
-			authorAcc[authorKey] = aa
+	if p.isWorkingTree || p.fromHash != p.targetHash {
+		var (
+			maxCommits int
+			since      time.Time
+		)
+		if p.isWorkingTree {
+			maxCommits = p.opts.WorkingTreeMaxCommits
+			since = p.opts.Now().AddDate(0, 0, -p.opts.WorkingTreeDays)
 		}
-
-		seenDirs := make(map[string]struct{})
-		for _, fp := range touched {
-			fileAcc[fp].addCommit(c.Hash, authorKey, authorDisplay, isFix, isRevert)
-			aa.add(c.Hash, authorDisplay, c.Author.Email, isFix, isRevert, fp)
-
-			walkAncestorDirs(fp, func(dirKey string) {
-				if _, already := seenDirs[dirKey]; !already {
-					seenDirs[dirKey] = struct{}{}
-					getDirAcc(dirKey).addCommit(c.Hash, authorKey, authorDisplay, isFix, isRevert)
-				}
-			})
+		args := buildGitRiskLogArgs(p.targetHash, p.fromHash, p.isWorkingTree, since, maxCommits)
+		streamErr := runGitCommandWithGitDirStream(reqCtx, p.gitDir, args, func(r io.Reader) error {
+			var err error
+			analyzedCommits, truncated, err = consumeGitRiskStream(r, targetFiles, maxCommits, fileAcc, getDirAcc, authorAcc)
+			if err != nil {
+				return err
+			}
+			if truncated {
+				return errStreamStop
+			}
+			return nil
+		})
+		if streamErr != nil {
+			if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
+				return model.RiskReport{}, streamErr
+			}
+			var exitErr *model.ExitCodeError
+			if errors.As(streamErr, &exitErr) {
+				return model.RiskReport{}, streamErr
+			}
+			return model.RiskReport{}, model.NewRuntimeError("failed to analyze risk history: %w", streamErr)
 		}
 	}
+
+	if p.isWorkingTree {
+		report.Truncated = truncated
+		if truncated {
+			report.WindowLabel = fmt.Sprintf("last %dd, %d commits cap", p.opts.WorkingTreeDays, p.opts.WorkingTreeMaxCommits)
+		} else {
+			report.WindowLabel = fmt.Sprintf("last %dd", p.opts.WorkingTreeDays)
+		}
+	}
+	report.AnalyzedCommits = analyzedCommits
 
 	// Finalize file risk entries and roll up max score/level and risk-file counts to directories.
 	for fp, changedLines := range targetFiles {
@@ -465,106 +438,150 @@ func (p *RiskProvider) Load(fileChanges map[string]int) (model.RiskReport, error
 	return report, nil
 }
 
-func (p *RiskProvider) collectWorkingTreeCommitsLocked() ([]*object.Commit, bool, error) {
-	since := p.opts.Now().AddDate(0, 0, -p.opts.WorkingTreeDays)
-	iter, err := p.repo.Log(&git.LogOptions{
-		From:  p.targetHash,
-		Order: git.LogOrderCommitterTime,
-	})
-	if err != nil {
-		return nil, false, model.NewRuntimeError("failed to walk HEAD history for risk analysis: %w", err)
+func buildGitRiskLogArgs(targetHash, fromHash string, isWorkingTree bool, since time.Time, maxCommits int) []string {
+	args := []string{
+		"log",
+		"--no-color",
+		"--no-decorate",
+		"--no-use-mailmap",
+		"--no-merges",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--ignore-submodules=none",
+		"--root",
+		"-z",
+		"--name-only",
+		gitRiskLogFormat,
 	}
-	defer iter.Close()
-
-	commits := make([]*object.Commit, 0, min(p.opts.WorkingTreeMaxCommits, 64))
-	truncated := false
-
-	for {
-		c, err := iter.Next()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, false, model.NewRuntimeError("failed to iterate commit history for risk analysis: %w", err)
+	if isWorkingTree {
+		cutoffSec := since.Unix()
+		if since.Nanosecond() > 0 {
+			cutoffSec++
 		}
-
-		// LogOrderCommitterTime walks newest-first by committer timestamp.
-		if c.Committer.When.Before(since) {
-			break
+		if cutoffSec >= 0 {
+			args = append(args, "--since=@"+strconv.FormatInt(cutoffSec, 10))
+		} else {
+			args = append(args, "--since="+strconv.FormatInt(cutoffSec, 10))
 		}
-
-		// Skip merge commits to avoid double-counting merged branch changes.
-		if c.NumParents() > 1 {
-			continue
+		if maxCommits > 0 {
+			args = append(args, "-n", strconv.Itoa(maxCommits+1))
 		}
-
-		if len(commits) >= p.opts.WorkingTreeMaxCommits {
-			truncated = true
-			break
-		}
-		commits = append(commits, c)
+		args = append(args, targetHash, "--")
+	} else {
+		args = append(args, fromHash+".."+targetHash, "--")
 	}
-
-	return commits, truncated, nil
+	return withGitDiffConfigArgs(args...)
 }
 
-func (p *RiskProvider) collectRangeCommitsLocked() ([]*object.Commit, error) {
-	if p.fromHash == p.targetHash {
-		return nil, nil
-	}
+// consumeGitRiskStream streams `git log --name-only -z --format=...` records one commit at a time,
+// discarding non-target filenames immediately so memory stays proportional to targetFiles and authors.
+func consumeGitRiskStream(
+	r io.Reader,
+	targetFiles map[string]int,
+	maxCommits int,
+	fileAcc map[string]*riskAccumulator,
+	getDirAcc func(string) *riskAccumulator,
+	authorAcc map[string]*authorSummaryAccumulator,
+) (analyzedCommits int, truncated bool, err error) {
+	br := bufio.NewReaderSize(r, riskStreamBufferSize)
+	skippedRecords := 0
 
-	iter, err := p.repo.Log(&git.LogOptions{From: p.fromHash})
-	if err != nil {
-		return nil, model.NewRuntimeError("failed to walk base commit %s for risk range: %w", shortCommitHash(p.fromHash.String()), err)
-	}
-	defer iter.Close()
-
-	excluded := make(map[plumbing.Hash]struct{})
 	for {
-		c, err := iter.Next()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, model.NewRuntimeError("failed to iterate base commit %s for risk range: %w", shortCommitHash(p.fromHash.String()), err)
+		rec, readErr := br.ReadBytes(0x1e)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return 0, false, readErr
 		}
-		excluded[c.Hash] = struct{}{}
+		if readErr == nil && len(rec) > 0 && rec[len(rec)-1] == 0x1e {
+			rec = rec[:len(rec)-1]
+		}
+		if len(rec) > 0 {
+			parts := bytes.SplitN(rec, []byte{0x1f}, 5)
+			if len(parts) < 5 {
+				skippedRecords++
+			} else {
+				if maxCommits > 0 && analyzedCommits >= maxCommits {
+					truncated = true
+					return analyzedCommits, truncated, nil
+				}
+				analyzedCommits++
+
+				hash := normalizeObjectHash(string(parts[0]))
+				authorName := string(parts[1])
+				authorEmail := string(parts[2])
+				subject := string(parts[3])
+				filesPart := parts[4]
+
+				touched := extractTouchedTargetFilesZ(filesPart, targetFiles)
+				if len(touched) > 0 {
+					authorKey, authorDisplay := normalizeRiskAuthor(authorName, authorEmail)
+					isFix, isRevert := model.ClassifyCommitSubject(extractCommitSubject(subject))
+					aa, ok := authorAcc[authorKey]
+					if !ok {
+						aa = newAuthorSummaryAccumulator(authorKey, authorDisplay, strings.TrimSpace(authorEmail))
+						authorAcc[authorKey] = aa
+					}
+
+					seenDirs := make(map[string]struct{})
+					for _, fp := range touched {
+						fileAcc[fp].addCommit(hash, authorKey, authorDisplay, isFix, isRevert)
+						aa.add(hash, authorDisplay, authorEmail, isFix, isRevert, fp)
+
+						walkAncestorDirs(fp, func(dirKey string) {
+							if _, already := seenDirs[dirKey]; !already {
+								seenDirs[dirKey] = struct{}{}
+								getDirAcc(dirKey).addCommit(hash, authorKey, authorDisplay, isFix, isRevert)
+							}
+						})
+					}
+				}
+			}
+		}
+
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
 
-	if _, isExcluded := excluded[p.targetHash]; isExcluded {
-		return nil, nil
+	if analyzedCommits == 0 && skippedRecords > 0 {
+		return 0, false, fmt.Errorf("unexpected git log output format")
+	}
+	return analyzedCommits, truncated, nil
+}
+
+func extractTouchedTargetFilesZ(data []byte, targetFiles map[string]int) []string {
+	if len(data) > 0 && data[0] == 0 {
+		data = data[1:]
+	}
+	if len(data) > 0 && data[0] == '\n' {
+		data = data[1:]
+	}
+	if len(data) == 0 {
+		return nil
 	}
 
-	queue := []plumbing.Hash{p.targetHash}
-	visited := map[plumbing.Hash]struct{}{p.targetHash: {}}
-	var commits []*object.Commit
-
-	for len(queue) > 0 {
-		h := queue[0]
-		queue = queue[1:]
-
-		c, err := p.repo.CommitObject(h)
-		if err != nil {
-			return nil, model.NewRuntimeError("failed to load commit %s for risk range: %w", shortCommitHash(h.String()), err)
+	var matched []string
+	var seen map[string]struct{}
+	for _, tok := range bytes.Split(data, []byte{0}) {
+		if len(tok) == 0 {
+			continue
 		}
-
-		if c.NumParents() <= 1 {
-			commits = append(commits, c)
+		p := model.NormalizeRiskFilePath(string(tok))
+		if p == "" {
+			continue
 		}
-
-		for _, parentHash := range c.ParentHashes {
-			if _, isExcluded := excluded[parentHash]; isExcluded {
-				continue
-			}
-			if _, seen := visited[parentHash]; seen {
-				continue
-			}
-			visited[parentHash] = struct{}{}
-			queue = append(queue, parentHash)
+		if _, ok := targetFiles[p]; !ok {
+			continue
 		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 4)
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		matched = append(matched, p)
 	}
-
-	return commits, nil
+	return matched
 }
 
 func walkAncestorDirs(filePath string, fn func(dirKey string)) {
@@ -600,9 +617,9 @@ func normalizeRiskFileChanges(fileChanges map[string]int) map[string]int {
 	return out
 }
 
-func normalizeRiskAuthor(sig object.Signature) (key, display string) {
-	email := strings.TrimSpace(sig.Email)
-	name := strings.TrimSpace(sig.Name)
+func normalizeRiskAuthor(name, email string) (key, display string) {
+	email = strings.TrimSpace(email)
+	name = strings.TrimSpace(name)
 	key = strings.ToLower(email)
 	if key == "" {
 		key = strings.ToLower(name)
@@ -618,63 +635,4 @@ func normalizeRiskAuthor(sig object.Signature) (key, display string) {
 		display = "unknown"
 	}
 	return key, display
-}
-
-func touchedTargetFiles(c *object.Commit, targetFiles map[string]int) ([]string, error) {
-	curTree, err := c.Tree()
-	if err != nil {
-		return nil, err
-	}
-
-	var matched []string
-	seen := make(map[string]struct{})
-	record := func(raw string) {
-		p := model.NormalizeRiskFilePath(raw)
-		if p == "" {
-			return
-		}
-		if _, ok := targetFiles[p]; !ok {
-			return
-		}
-		if _, dup := seen[p]; dup {
-			return
-		}
-		seen[p] = struct{}{}
-		matched = append(matched, p)
-	}
-
-	if c.NumParents() == 0 {
-		fIter := curTree.Files()
-		defer fIter.Close()
-		for {
-			f, err := fIter.Next()
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return nil, err
-			}
-			record(f.Name)
-		}
-		return matched, nil
-	}
-
-	parent, err := c.Parent(0)
-	if err != nil {
-		return nil, err
-	}
-	parentTree, err := parent.Tree()
-	if err != nil {
-		return nil, err
-	}
-
-	changes, err := object.DiffTree(parentTree, curTree)
-	if err != nil {
-		return nil, err
-	}
-	for _, ch := range changes {
-		record(ch.From.Name)
-		record(ch.To.Name)
-	}
-	return matched, nil
 }

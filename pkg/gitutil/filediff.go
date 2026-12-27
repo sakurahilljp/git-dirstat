@@ -1,21 +1,18 @@
 package gitutil
 
 import (
-	"bytes"
+	"bufio"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"sync"
 
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/filemode"
-	fdiff "github.com/go-git/go-git/v5/plumbing/format/diff"
-	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/utils/diff"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
-	"github.com/sergi/go-diff/diffmatchpatch"
 )
 
 const (
@@ -25,6 +22,7 @@ const (
 	DefaultMaxDiffFileBytes = 2 * 1024 * 1024 // 2 MiB
 	// DefaultMaxDiffLines is the default maximum number of unified diff lines returned for display.
 	DefaultMaxDiffLines = 2000
+	diffStreamBufSize   = 64 * 1024
 )
 
 // FileDiffOptions configures on-demand single-file unified diff generation.
@@ -35,26 +33,88 @@ type FileDiffOptions struct {
 	IgnoreWhitespace bool
 }
 
-// FileDiffProvider computes unified diffs for individual files on demand using go-git.
-// It is safe for concurrent use from Bubble Tea command goroutines.
+// FileDiffProvider computes unified diffs for individual files on demand using the external git CLI.
+// It holds no persistent repository handle and no load-path mutex, so concurrent calls
+// execute independently and can be canceled immediately via Context or Close.
 type FileDiffProvider struct {
-	mu            sync.Mutex
+	providerBase
 	isWorkingTree bool
-	repoRoot      string
+	gitDir        string
 	repoRootClean string
 	evalRepoRoot  string
-	headTree      *object.Tree
-	fromTree      *object.Tree
-	toTree        *object.Tree
+	headHash      string
+	fromHash      string
+	toHash        string
 	opts          FileDiffOptions
 }
 
 // NewFileDiffProvider creates a FileDiffProvider bound to the resolved comparison target.
-func NewFileDiffProvider(resolved *ResolvedCommits, repoRoot string, opts FileDiffOptions) (*FileDiffProvider, error) {
+// It performs only in-memory validation without spawning git subprocesses. Callers should pass
+// commit hashes validated by OpenRepository / ResolveCommits, because `cat-file --batch-check`
+// reports nonexistent commit specs as missing blobs rather than commit errors during Load.
+// Repository and object errors from git commands are surfaced on Load / LoadContext calls.
+func NewFileDiffProvider(resolved *ResolvedCommits, repoCtx *RepositoryContext, opts FileDiffOptions) (*FileDiffProvider, error) {
 	if resolved == nil {
 		return nil, model.NewRuntimeError("resolved commits must not be nil")
 	}
+	if repoCtx == nil || strings.TrimSpace(repoCtx.GitDir) == "" {
+		return nil, model.NewRuntimeError("repository context with git directory is required for diff")
+	}
 
+	opts = normalizeFileDiffOptions(opts)
+
+	var (
+		headHash      string
+		fromHash      string
+		toHash        string
+		repoRootClean string
+		evalRepoRoot  string
+	)
+	if resolved.IsWorkingTree {
+		if !repoCtx.HasWorkTree || strings.TrimSpace(repoCtx.RepoRoot) == "" {
+			return nil, model.NewRuntimeError("working tree diff requires a git worktree (bare repository or .git directory is not supported)")
+		}
+		headHash = normalizeObjectHash(resolved.HeadHash)
+		if headHash == "" {
+			return nil, model.NewRuntimeError("HEAD commit is required for working tree diff")
+		}
+		if !isValidObjectHash(headHash) || isZeroObjectHash(headHash) {
+			return nil, model.NewRuntimeError("invalid HEAD commit hash %q for working tree diff", resolved.HeadHash)
+		}
+		repoRootClean = filepath.Clean(strings.TrimSpace(repoCtx.RepoRoot))
+		evalRepoRoot = repoRootClean
+		if resolvedRoot, rootErr := filepath.EvalSymlinks(repoRootClean); rootErr == nil {
+			evalRepoRoot = resolvedRoot
+		}
+	} else {
+		fromHash = normalizeObjectHash(resolved.FromHash)
+		toHash = normalizeObjectHash(resolved.ToHash)
+		if fromHash == "" || toHash == "" {
+			return nil, model.NewRuntimeError("from and to commits are required for commit diff")
+		}
+		if !isValidObjectHash(fromHash) || isZeroObjectHash(fromHash) {
+			return nil, model.NewRuntimeError("invalid base commit hash %q for commit diff", resolved.FromHash)
+		}
+		if !isValidObjectHash(toHash) || isZeroObjectHash(toHash) {
+			return nil, model.NewRuntimeError("invalid target commit hash %q for commit diff", resolved.ToHash)
+		}
+	}
+
+	gitDir := filepath.Clean(strings.TrimSpace(repoCtx.GitDir))
+	return &FileDiffProvider{
+		providerBase:  newProviderBase("file diff"),
+		isWorkingTree: resolved.IsWorkingTree,
+		gitDir:        gitDir,
+		repoRootClean: repoRootClean,
+		evalRepoRoot:  evalRepoRoot,
+		headHash:      headHash,
+		fromHash:      fromHash,
+		toHash:        toHash,
+		opts:          opts,
+	}, nil
+}
+
+func normalizeFileDiffOptions(opts FileDiffOptions) FileDiffOptions {
 	if opts.ContextLines <= 0 {
 		opts.ContextLines = DefaultDiffContextLines
 	}
@@ -64,51 +124,7 @@ func NewFileDiffProvider(resolved *ResolvedCommits, repoRoot string, opts FileDi
 	if opts.MaxDiffLines <= 0 {
 		opts.MaxDiffLines = DefaultMaxDiffLines
 	}
-
-	repoRootClean := ""
-	evalRepoRoot := ""
-	if strings.TrimSpace(repoRoot) != "" {
-		repoRootClean = filepath.Clean(repoRoot)
-		evalRepoRoot = repoRootClean
-		if resolvedRoot, rootErr := filepath.EvalSymlinks(repoRootClean); rootErr == nil {
-			evalRepoRoot = resolvedRoot
-		}
-	}
-
-	p := &FileDiffProvider{
-		isWorkingTree: resolved.IsWorkingTree,
-		repoRoot:      repoRoot,
-		repoRootClean: repoRootClean,
-		evalRepoRoot:  evalRepoRoot,
-		opts:          opts,
-	}
-
-	if resolved.IsWorkingTree {
-		if resolved.HeadCommit == nil {
-			return nil, model.NewRuntimeError("HEAD commit is required for working tree diff")
-		}
-		headTree, err := resolved.HeadCommit.Tree()
-		if err != nil {
-			return nil, model.NewRuntimeError("failed to get HEAD tree: %w", err)
-		}
-		p.headTree = headTree
-	} else {
-		if resolved.FromCommit == nil || resolved.ToCommit == nil {
-			return nil, model.NewRuntimeError("from and to commits are required for commit diff")
-		}
-		fromTree, err := resolved.FromCommit.Tree()
-		if err != nil {
-			return nil, model.NewRuntimeError("failed to get tree for commit %s: %w", resolved.FromCommit.Hash, err)
-		}
-		toTree, err := resolved.ToCommit.Tree()
-		if err != nil {
-			return nil, model.NewRuntimeError("failed to get tree for commit %s: %w", resolved.ToCommit.Hash, err)
-		}
-		p.fromTree = fromTree
-		p.toTree = toTree
-	}
-
-	return p, nil
+	return opts
 }
 
 // Load computes the plain unified diff for a single repository-relative file path.
@@ -119,8 +135,17 @@ func (p *FileDiffProvider) Load(filePath string) (model.FilePatch, error) {
 // LoadWithOptions computes the plain unified diff for a single repository-relative file path
 // with optional ASCII whitespace ignoring (comparable to `git diff -w`).
 func (p *FileDiffProvider) LoadWithOptions(filePath string, ignoreWhitespace bool) (model.FilePatch, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	return p.LoadContext(context.Background(), filePath, ignoreWhitespace)
+}
+
+// LoadContext computes the plain unified diff for a single repository-relative file path
+// with cancellation support via ctx.
+func (p *FileDiffProvider) LoadContext(ctx context.Context, filePath string, ignoreWhitespace bool) (model.FilePatch, error) {
+	reqCtx, cancel, err := p.requestContext(ctx)
+	if err != nil {
+		return model.FilePatch{}, err
+	}
+	defer cancel()
 
 	normPath := normalizeDiffPath(filePath)
 	if normPath == "" {
@@ -134,52 +159,223 @@ func (p *FileDiffProvider) LoadWithOptions(filePath string, ignoreWhitespace boo
 	opts.IgnoreWhitespace = ignoreWhitespace
 
 	if p.isWorkingTree {
-		return p.loadWorkingTreeWithOpts(normPath, opts)
+		return p.loadWorkingTreeWithOpts(reqCtx, normPath, opts)
 	}
-	return diffTreesForFile(p.fromTree, p.toTree, normPath, opts)
+	return loadCommitFilePatchCLI(reqCtx, p.gitDir, p.fromHash, p.toHash, normPath, opts)
 }
 
-func diffTreesForFile(fromTree, toTree *object.Tree, normPath string, opts FileDiffOptions) (model.FilePatch, error) {
-	if opts.ContextLines <= 0 {
-		opts.ContextLines = DefaultDiffContextLines
+func noChangeMessage(ignoreWhitespace bool) string {
+	if ignoreWhitespace {
+		return "No non-whitespace changes"
 	}
-	if opts.MaxFileBytes <= 0 {
-		opts.MaxFileBytes = DefaultMaxDiffFileBytes
+	return "No textual changes"
+}
+
+func lookupGitBlobMetaPair(ctx context.Context, gitDir, specA, specB string) (metaA, metaB gitBlobMeta, err error) {
+	var specs []string
+	idxA, idxB := -1, -1
+	if specA != "" {
+		idxA = len(specs)
+		specs = append(specs, specA)
 	}
-	if opts.MaxDiffLines <= 0 {
-		opts.MaxDiffLines = DefaultMaxDiffLines
+	if specB != "" {
+		idxB = len(specs)
+		specs = append(specs, specB)
+	}
+	if len(specs) == 0 {
+		return gitBlobMeta{}, gitBlobMeta{}, nil
 	}
 
-	fromFile, fromExists, err := lookupTreeFile(fromTree, normPath)
+	input := strings.Join(specs, "\n") + "\n"
+	out, err := runGitCommandWithGitDir(ctx, gitDir, strings.NewReader(input),
+		"cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)",
+	)
 	if err != nil {
-		return model.FilePatch{}, model.NewRuntimeError("failed to read %s from base commit: %w", normPath, err)
-	}
-	toFile, toExists, err := lookupTreeFile(toTree, normPath)
-	if err != nil {
-		return model.FilePatch{}, model.NewRuntimeError("failed to read %s from target commit: %w", normPath, err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return gitBlobMeta{}, gitBlobMeta{}, err
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			return gitBlobMeta{}, gitBlobMeta{}, err
+		}
+		return gitBlobMeta{}, gitBlobMeta{}, model.NewRuntimeError("failed to inspect git objects: %w", err)
 	}
 
-	if !fromExists && !toExists {
+	rawLines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
+	if idxA >= 0 && idxA < len(rawLines) {
+		metaA = parseGitBatchCheckLine(rawLines[idxA])
+	}
+	if idxB >= 0 && idxB < len(rawLines) {
+		metaB = parseGitBatchCheckLine(rawLines[idxB])
+	}
+	return metaA, metaB, nil
+}
+
+func isGitBlobBinary(ctx context.Context, gitDir, spec string) (bool, error) {
+	if spec == "" {
+		return false, nil
+	}
+	isBin := false
+	err := runGitCommandWithGitDirStream(ctx, gitDir, []string{"cat-file", "blob", spec}, func(r io.Reader) error {
+		bin, readErr := isBinaryReader(r)
+		if readErr != nil {
+			return readErr
+		}
+		isBin = bin
+		return errStreamStop
+	})
+	if err != nil {
+		return false, err
+	}
+	return isBin, nil
+}
+
+func streamUnifiedDiffPatch(normPath string, opts FileDiffOptions, runStream func(func(io.Reader) error) error) (model.FilePatch, bool, error) {
+	var (
+		lines     []string
+		isBinary  bool
+		truncated bool
+		hasHunk   bool
+		sawOutput bool
+	)
+
+	err := runStream(func(r io.Reader) error {
+		br := bufio.NewReaderSize(r, diffStreamBufSize)
+		for {
+			line, readErr := br.ReadString('\n')
+			if len(line) > 0 {
+				sawOutput = true
+				trimmed := strings.TrimSuffix(line, "\n")
+				if strings.HasPrefix(trimmed, "Binary files ") || trimmed == "GIT binary patch" {
+					isBinary = true
+					return errStreamStop
+				}
+				if strings.HasPrefix(trimmed, "@@ ") || trimmed == "@@" {
+					hasHunk = true
+				}
+				if opts.MaxDiffLines > 0 && len(lines) >= opts.MaxDiffLines {
+					truncated = true
+					return errStreamStop
+				}
+				lines = append(lines, trimmed)
+			}
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			if readErr != nil {
+				return readErr
+			}
+		}
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return model.FilePatch{}, false, err
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			return model.FilePatch{}, false, err
+		}
+		return model.FilePatch{}, false, model.NewRuntimeError("failed to compute diff for %s: %w", normPath, err)
+	}
+
+	if isBinary {
+		return model.FilePatch{
+			Path:     normPath,
+			IsBinary: true,
+			Message:  "Binary file (diff unavailable)",
+		}, true, nil
+	}
+	if !sawOutput {
+		return model.FilePatch{
+			Path:    normPath,
+			Message: noChangeMessage(opts.IgnoreWhitespace),
+		}, false, nil
+	}
+	if !hasHunk && !truncated {
+		return model.FilePatch{
+			Path:    normPath,
+			Message: noChangeMessage(opts.IgnoreWhitespace),
+		}, true, nil
+	}
+
+	msg := ""
+	if truncated {
+		msg = fmt.Sprintf("... (diff truncated at %d lines)", opts.MaxDiffLines)
+	}
+	return model.FilePatch{
+		Path:      normPath,
+		Diff:      strings.Join(lines, "\n"),
+		Truncated: truncated,
+		Message:   msg,
+	}, true, nil
+}
+
+func loadCommitFilePatchCLI(ctx context.Context, gitDir, fromHash, toHash, normPath string, opts FileDiffOptions) (model.FilePatch, error) {
+	opts = normalizeFileDiffOptions(opts)
+	if strings.ContainsAny(normPath, "\r\n") {
+		return model.FilePatch{}, model.NewRuntimeError("path %q contains unsupported newline character", normPath)
+	}
+	if hasDotDotSegment(normPath) || path.Clean(normPath) == "." {
 		return model.FilePatch{
 			Path:    normPath,
 			Message: "No diff available for this path",
 		}, nil
 	}
 
-	var fromBinary, toBinary bool
-	if fromExists {
-		fromBinary, _ = fromFile.IsBinary()
+	var specA, specB string
+	if fromHash != "" {
+		specA = fromHash + ":" + normPath
 	}
-	if toExists {
-		toBinary, _ = toFile.IsBinary()
+	if toHash != "" {
+		specB = toHash + ":" + normPath
+	}
+
+	fromMeta, toMeta, err := lookupGitBlobMetaPair(ctx, gitDir, specA, specB)
+	if err != nil {
+		return model.FilePatch{}, err
+	}
+
+	if !fromMeta.exists && !toMeta.exists {
+		return model.FilePatch{
+			Path:    normPath,
+			Message: "No diff available for this path",
+		}, nil
+	}
+	if fromMeta.exists && toMeta.exists && fromMeta.oid != "" && fromMeta.oid == toMeta.oid {
+		return model.FilePatch{
+			Path:    normPath,
+			Message: noChangeMessage(opts.IgnoreWhitespace),
+		}, nil
+	}
+
+	var fromBinary, toBinary bool
+	if fromMeta.exists {
+		fromBinary, err = isGitBlobBinary(ctx, gitDir, specA)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return model.FilePatch{}, err
+			}
+			var exitErr *model.ExitCodeError
+			if errors.As(err, &exitErr) {
+				return model.FilePatch{}, err
+			}
+			return model.FilePatch{}, model.NewRuntimeError("failed to inspect base blob for %s: %w", normPath, err)
+		}
+	}
+	if toMeta.exists && !fromBinary {
+		toBinary, err = isGitBlobBinary(ctx, gitDir, specB)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return model.FilePatch{}, err
+			}
+			var exitErr *model.ExitCodeError
+			if errors.As(err, &exitErr) {
+				return model.FilePatch{}, err
+			}
+			return model.FilePatch{}, model.NewRuntimeError("failed to inspect target blob for %s: %w", normPath, err)
+		}
 	}
 	if fromBinary || toBinary {
-		if fromExists && toExists && fromFile.Hash == toFile.Hash {
-			return model.FilePatch{
-				Path:    normPath,
-				Message: "No textual changes",
-			}, nil
-		}
 		return model.FilePatch{
 			Path:     normPath,
 			IsBinary: true,
@@ -187,7 +383,7 @@ func diffTreesForFile(fromTree, toTree *object.Tree, normPath string, opts FileD
 		}, nil
 	}
 
-	if (fromExists && fromFile.Size > opts.MaxFileBytes) || (toExists && toFile.Size > opts.MaxFileBytes) {
+	if (fromMeta.exists && fromMeta.size > opts.MaxFileBytes) || (toMeta.exists && toMeta.size > opts.MaxFileBytes) {
 		return model.FilePatch{
 			Path:      normPath,
 			Truncated: true,
@@ -195,43 +391,67 @@ func diffTreesForFile(fromTree, toTree *object.Tree, normPath string, opts FileD
 		}, nil
 	}
 
-	var fromMeta, toMeta fdiff.File
-	var fromContent, toContent string
-
-	if fromExists {
-		fromContent, err = fromFile.Contents()
-		if err != nil {
-			return model.FilePatch{}, model.NewRuntimeError("failed to read base content for %s: %w", normPath, err)
+	var args []string
+	if fromHash == "" {
+		args = []string{
+			"diff-tree",
+			"--no-commit-id",
+			"-p",
+			"--root",
+			"-U" + strconv.Itoa(opts.ContextLines),
 		}
-		fromMeta = patchFileMeta{hash: fromFile.Hash, mode: fromFile.Mode, path: normPath}
-	}
-	if toExists {
-		toContent, err = toFile.Contents()
-		if err != nil {
-			return model.FilePatch{}, model.NewRuntimeError("failed to read target content for %s: %w", normPath, err)
+		if opts.IgnoreWhitespace {
+			args = append(args, "-w")
 		}
-		toMeta = patchFileMeta{hash: toFile.Hash, mode: toFile.Mode, path: normPath}
+		args = append(args,
+			"--no-color",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--ignore-submodules=none",
+			toHash,
+			"--",
+			":(literal)"+normPath,
+		)
+	} else {
+		args = []string{
+			"diff",
+			"-U" + strconv.Itoa(opts.ContextLines),
+		}
+		if opts.IgnoreWhitespace {
+			args = append(args, "-w")
+		}
+		args = append(args,
+			"--no-color",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--ignore-submodules=none",
+			fromHash,
+			toHash,
+			"--",
+			":(literal)"+normPath,
+		)
 	}
 
-	if fromExists && toExists && fromContent == toContent {
-		return model.FilePatch{
-			Path:    normPath,
-			Message: "No textual changes",
-		}, nil
-	}
-
-	return buildUnifiedFilePatch(normPath, fromMeta, fromContent, toMeta, toContent, opts.ContextLines, opts.MaxDiffLines, opts.IgnoreWhitespace)
+	diffArgs := withGitDiffConfigArgs(args...)
+	patch, _, err := streamUnifiedDiffPatch(normPath, opts, func(fn func(io.Reader) error) error {
+		return runGitCommandWithGitDirStream(ctx, gitDir, diffArgs, fn)
+	})
+	return patch, err
 }
 
-func (p *FileDiffProvider) loadWorkingTreeWithOpts(normPath string, opts FileDiffOptions) (model.FilePatch, error) {
-	fullDiskPath, err := p.resolveSafeDiskPath(normPath)
+func (p *FileDiffProvider) loadWorkingTreeWithOpts(ctx context.Context, normPath string, opts FileDiffOptions) (model.FilePatch, error) {
+	fullDiskPath, err := resolveSafeRepoPath(p.repoRootClean, p.evalRepoRoot, normPath)
 	if err != nil {
 		return model.FilePatch{}, err
 	}
+	if strings.ContainsAny(normPath, "\r\n") {
+		return model.FilePatch{}, model.NewRuntimeError("path %q contains unsupported newline character", normPath)
+	}
 
-	headFile, headExists, err := lookupTreeFile(p.headTree, normPath)
+	headSpec := p.headHash + ":" + normPath
+	headMeta, _, err := lookupGitBlobMetaPair(ctx, p.gitDir, headSpec, "")
 	if err != nil {
-		return model.FilePatch{}, model.NewRuntimeError("failed to read %s from HEAD: %w", normPath, err)
+		return model.FilePatch{}, err
 	}
 
 	diskExists := false
@@ -250,7 +470,7 @@ func (p *FileDiffProvider) loadWorkingTreeWithOpts(normPath string, opts FileDif
 		return model.FilePatch{}, model.NewRuntimeError("failed to stat %s: %w", normPath, statErr)
 	}
 
-	if !headExists && !diskExists {
+	if !headMeta.exists && !diskExists {
 		return model.FilePatch{
 			Path:    normPath,
 			Message: "No diff available for this path",
@@ -258,8 +478,18 @@ func (p *FileDiffProvider) loadWorkingTreeWithOpts(normPath string, opts FileDif
 	}
 
 	var headBinary, diskBinary bool
-	if headExists {
-		headBinary, _ = headFile.IsBinary()
+	if headMeta.exists {
+		headBinary, err = isGitBlobBinary(ctx, p.gitDir, headSpec)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return model.FilePatch{}, err
+			}
+			var exitErr *model.ExitCodeError
+			if errors.As(err, &exitErr) {
+				return model.FilePatch{}, err
+			}
+			return model.FilePatch{}, model.NewRuntimeError("failed to inspect HEAD blob for %s: %w", normPath, err)
+		}
 	}
 	if diskExists {
 		if bin, binErr := isFileBinary(fullDiskPath); binErr == nil {
@@ -267,22 +497,40 @@ func (p *FileDiffProvider) loadWorkingTreeWithOpts(normPath string, opts FileDif
 		}
 	}
 
-	if headExists && diskExists && (headBinary || diskBinary) {
-		identical, cmpErr := compareBinaryFiles(headFile, fullDiskPath, fileInfo)
-		if cmpErr != nil {
-			return model.FilePatch{}, model.NewRuntimeError("failed to compare binary file %s: %w", normPath, cmpErr)
-		}
-		if identical {
+	if headMeta.exists && diskExists && (headBinary || diskBinary) {
+		qArgs := withGitDiffConfigArgs(
+			"diff",
+			"--quiet",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--ignore-submodules=none",
+			p.headHash,
+			"--",
+			":(literal)"+normPath,
+		)
+		_, qErr := runGitCommand(ctx, p.repoRootClean, nil, qArgs...)
+		if qErr == nil {
 			return model.FilePatch{
 				Path:    normPath,
 				Message: "No textual changes",
 			}, nil
 		}
-		return model.FilePatch{
-			Path:     normPath,
-			IsBinary: true,
-			Message:  "Binary file (diff unavailable)",
-		}, nil
+		if errors.Is(qErr, context.Canceled) || errors.Is(qErr, context.DeadlineExceeded) {
+			return model.FilePatch{}, qErr
+		}
+		var cmdErr *gitCommandError
+		if errors.As(qErr, &cmdErr) && cmdErr.exitCode == 1 {
+			return model.FilePatch{
+				Path:     normPath,
+				IsBinary: true,
+				Message:  "Binary file (diff unavailable)",
+			}, nil
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(qErr, &exitErr) {
+			return model.FilePatch{}, qErr
+		}
+		return model.FilePatch{}, model.NewRuntimeError("failed to compare binary file %s: %w", normPath, qErr)
 	}
 	if headBinary || diskBinary {
 		return model.FilePatch{
@@ -292,7 +540,7 @@ func (p *FileDiffProvider) loadWorkingTreeWithOpts(normPath string, opts FileDif
 		}, nil
 	}
 
-	if (headExists && headFile.Size > opts.MaxFileBytes) || (diskExists && fileInfo.Size() > opts.MaxFileBytes) {
+	if (headMeta.exists && headMeta.size > opts.MaxFileBytes) || (diskExists && fileInfo.Size() > opts.MaxFileBytes) {
 		return model.FilePatch{
 			Path:      normPath,
 			Truncated: true,
@@ -300,45 +548,124 @@ func (p *FileDiffProvider) loadWorkingTreeWithOpts(normPath string, opts FileDif
 		}, nil
 	}
 
-	var fromMeta, toMeta fdiff.File
-	var fromContent, toContent string
-
-	if headExists {
-		fromContent, err = headFile.Contents()
-		if err != nil {
-			return model.FilePatch{}, model.NewRuntimeError("failed to read HEAD content for %s: %w", normPath, err)
-		}
-		fromMeta = patchFileMeta{hash: headFile.Hash, mode: headFile.Mode, path: normPath}
+	args := []string{
+		"diff",
+		"-U" + strconv.Itoa(opts.ContextLines),
 	}
-	if diskExists {
-		data, readErr := os.ReadFile(fullDiskPath)
+	if opts.IgnoreWhitespace {
+		args = append(args, "-w")
+	}
+	args = append(args,
+		"--no-color",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--ignore-submodules=none",
+		p.headHash,
+		"--",
+		":(literal)"+normPath,
+	)
+
+	diffArgs := withGitDiffConfigArgs(args...)
+	patch, sawOutput, err := streamUnifiedDiffPatch(normPath, opts, func(fn func(io.Reader) error) error {
+		return runGitCommandWithStream(ctx, p.repoRootClean, diffArgs, fn)
+	})
+	if err != nil {
+		return model.FilePatch{}, err
+	}
+
+	// Untracked regular text file (absent in HEAD and index): generate an added-file unified diff directly.
+	if !headMeta.exists && diskExists && !sawOutput {
+		return buildUntrackedFilePatch(normPath, fullDiskPath, opts)
+	}
+	return patch, nil
+}
+
+func buildUntrackedFilePatch(normPath, fullDiskPath string, opts FileDiffOptions) (model.FilePatch, error) {
+	f, err := os.Open(fullDiskPath)
+	if err != nil {
+		return model.FilePatch{}, model.NewRuntimeError("failed to read disk content for %s: %w", normPath, err)
+	}
+	defer f.Close()
+
+	var fileLines []string
+	noNewlineAtEOF := false
+	var totalRead int64
+	br := bufio.NewReaderSize(io.LimitReader(f, opts.MaxFileBytes+1), diffStreamBufSize)
+	for {
+		line, readErr := br.ReadString('\n')
+		if len(line) > 0 {
+			totalRead += int64(len(line))
+			if totalRead > opts.MaxFileBytes {
+				return model.FilePatch{
+					Path:      normPath,
+					Truncated: true,
+					Message:   fmt.Sprintf("File too large to display diff (limit: %s)", formatByteSize(opts.MaxFileBytes)),
+				}, nil
+			}
+			if strings.HasSuffix(line, "\n") {
+				fileLines = append(fileLines, strings.TrimSuffix(line, "\n"))
+			} else {
+				fileLines = append(fileLines, line)
+				noNewlineAtEOF = true
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 		if readErr != nil {
 			return model.FilePatch{}, model.NewRuntimeError("failed to read disk content for %s: %w", normPath, readErr)
 		}
-		toContent = string(data)
-		mode := filemode.Regular
-		if fileInfo.Mode()&0o111 != 0 {
-			mode = filemode.Executable
-		}
-		toMeta = patchFileMeta{
-			hash: plumbing.ComputeHash(plumbing.BlobObject, data),
-			mode: mode,
-			path: normPath,
-		}
 	}
 
-	if headExists && diskExists && fromContent == toContent {
+	if len(fileLines) == 0 {
 		return model.FilePatch{
 			Path:    normPath,
-			Message: "No textual changes",
+			Message: noChangeMessage(opts.IgnoreWhitespace),
 		}, nil
 	}
 
-	return buildUnifiedFilePatch(normPath, fromMeta, fromContent, toMeta, toContent, opts.ContextLines, opts.MaxDiffLines, opts.IgnoreWhitespace)
-}
+	header := []string{
+		"diff --git a/" + normPath + " b/" + normPath,
+		"--- /dev/null",
+		"+++ b/" + normPath,
+		fmt.Sprintf("@@ -0,0 +1,%d @@", len(fileLines)),
+	}
+	outLines := make([]string, 0, len(header)+len(fileLines)+1)
+	truncated := false
+	for _, h := range header {
+		if opts.MaxDiffLines > 0 && len(outLines) >= opts.MaxDiffLines {
+			truncated = true
+			break
+		}
+		outLines = append(outLines, h)
+	}
+	if !truncated {
+		for i, fl := range fileLines {
+			if opts.MaxDiffLines > 0 && len(outLines) >= opts.MaxDiffLines {
+				truncated = true
+				break
+			}
+			outLines = append(outLines, "+"+fl)
+			if i == len(fileLines)-1 && noNewlineAtEOF {
+				if opts.MaxDiffLines > 0 && len(outLines) >= opts.MaxDiffLines {
+					truncated = true
+					break
+				}
+				outLines = append(outLines, `\ No newline at end of file`)
+			}
+		}
+	}
 
-func (p *FileDiffProvider) resolveSafeDiskPath(normPath string) (string, error) {
-	return resolveSafeRepoPath(p.repoRootClean, p.evalRepoRoot, normPath)
+	msg := ""
+	if truncated {
+		msg = fmt.Sprintf("... (diff truncated at %d lines)", opts.MaxDiffLines)
+	}
+	return model.FilePatch{
+		Path:      normPath,
+		Diff:      strings.Join(outLines, "\n"),
+		Truncated: truncated,
+		Message:   msg,
+	}, nil
 }
 
 func resolveSafeRepoPath(repoRootClean, evalRepoRoot, normPath string) (string, error) {
@@ -349,6 +676,9 @@ func resolveSafeRepoPath(repoRootClean, evalRepoRoot, normPath string) (string, 
 	rel, err := filepath.Rel(repoRootClean, fullPath)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", model.NewInputError("path %q escapes repository root", normPath)
+	}
+	if hasDotDotSegment(normPath) {
+		return "", model.NewInputError("path %q contains unsupported '..' segment", normPath)
 	}
 	// Resolve symlinks when the target exists to guard against symlink escapes.
 	if evalPath, evalErr := filepath.EvalSymlinks(fullPath); evalErr == nil {
@@ -374,195 +704,6 @@ func normalizeDiffPath(p string) string {
 	return slash
 }
 
-func lookupTreeFile(tree *object.Tree, normPath string) (*object.File, bool, error) {
-	if tree == nil {
-		return nil, false, nil
-	}
-	f, err := tree.File(normPath)
-	if err != nil {
-		if errors.Is(err, object.ErrFileNotFound) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	return f, true, nil
-}
-
-func splitLinesKeepNewline(s string) []string {
-	if s == "" {
-		return nil
-	}
-	lines := strings.SplitAfter(s, "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	return lines
-}
-
-// writeNormalizedLine writes line to b with ASCII whitespace bytes stripped
-// while preserving UTF-8 multi-byte characters including full-width spaces.
-func writeNormalizedLine(b *strings.Builder, line string) {
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f' {
-			continue
-		}
-		b.WriteByte(c)
-	}
-}
-
-func normalizeLineWhitespace(line string) string {
-	var b strings.Builder
-	b.Grow(len(line))
-	writeNormalizedLine(&b, line)
-	return b.String()
-}
-
-func buildNormalizedLines(lines []string) string {
-	total := 0
-	for _, line := range lines {
-		total += len(line) + 1
-	}
-	var b strings.Builder
-	b.Grow(total)
-	for _, line := range lines {
-		writeNormalizedLine(&b, line)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func buildUnifiedFilePatch(
-	normPath string,
-	fromMeta fdiff.File,
-	fromContent string,
-	toMeta fdiff.File,
-	toContent string,
-	contextLines int,
-	maxDiffLines int,
-	ignoreWhitespace bool,
-) (model.FilePatch, error) {
-	var chunks []fdiff.Chunk
-	if ignoreWhitespace {
-		fromLines := splitLinesKeepNewline(fromContent)
-		toLines := splitLinesKeepNewline(toContent)
-		normFrom := buildNormalizedLines(fromLines)
-		normTo := buildNormalizedLines(toLines)
-		if normFrom == normTo {
-			return model.FilePatch{
-				Path:    normPath,
-				Message: "No non-whitespace changes",
-			}, nil
-		}
-
-		dmpDiffs := diff.Do(normFrom, normTo)
-		chunks = make([]fdiff.Chunk, 0, len(dmpDiffs))
-		fromIdx, toIdx := 0, 0
-		for di, d := range dmpDiffs {
-			n := strings.Count(d.Text, "\n")
-			if n <= 0 {
-				continue
-			}
-			switch d.Type {
-			case diffmatchpatch.DiffEqual:
-				if rem := len(fromLines) - fromIdx; n > rem {
-					n = rem
-				}
-				if rem := len(toLines) - toIdx; n > rem {
-					n = rem
-				}
-				if n <= 0 {
-					continue
-				}
-				text := strings.Join(toLines[toIdx:toIdx+n], "")
-				fromIdx += n
-				toIdx += n
-				if di < len(dmpDiffs)-1 && !strings.HasSuffix(text, "\n") {
-					text += "\n"
-				}
-				chunks = append(chunks, patchChunk{content: text, op: fdiff.Equal})
-			case diffmatchpatch.DiffDelete:
-				if rem := len(fromLines) - fromIdx; n > rem {
-					n = rem
-				}
-				if n <= 0 {
-					continue
-				}
-				text := strings.Join(fromLines[fromIdx:fromIdx+n], "")
-				fromIdx += n
-				chunks = append(chunks, patchChunk{content: text, op: fdiff.Delete})
-			case diffmatchpatch.DiffInsert:
-				if rem := len(toLines) - toIdx; n > rem {
-					n = rem
-				}
-				if n <= 0 {
-					continue
-				}
-				text := strings.Join(toLines[toIdx:toIdx+n], "")
-				toIdx += n
-				chunks = append(chunks, patchChunk{content: text, op: fdiff.Add})
-			}
-		}
-	} else {
-		dmpDiffs := diff.Do(fromContent, toContent)
-		chunks = make([]fdiff.Chunk, 0, len(dmpDiffs))
-		for _, d := range dmpDiffs {
-			var op fdiff.Operation
-			switch d.Type {
-			case diffmatchpatch.DiffInsert:
-				op = fdiff.Add
-			case diffmatchpatch.DiffDelete:
-				op = fdiff.Delete
-			default:
-				op = fdiff.Equal
-			}
-			chunks = append(chunks, patchChunk{content: d.Text, op: op})
-		}
-	}
-
-	patch := singleFilePatch{
-		filePatch: singleFileDiff{
-			from:   fromMeta,
-			to:     toMeta,
-			chunks: chunks,
-		},
-	}
-
-	var buf bytes.Buffer
-	encoder := fdiff.NewUnifiedEncoder(&buf, contextLines)
-	if err := encoder.Encode(patch); err != nil {
-		return model.FilePatch{}, model.NewRuntimeError("failed to encode unified diff for %s: %w", normPath, err)
-	}
-
-	text := strings.TrimSuffix(buf.String(), "\n")
-	if text == "" {
-		msg := "No textual changes"
-		if ignoreWhitespace {
-			msg = "No non-whitespace changes"
-		}
-		return model.FilePatch{
-			Path:    normPath,
-			Message: msg,
-		}, nil
-	}
-
-	lines := strings.Split(text, "\n")
-	truncated := false
-	msg := ""
-	if maxDiffLines > 0 && len(lines) > maxDiffLines {
-		lines = lines[:maxDiffLines]
-		truncated = true
-		msg = fmt.Sprintf("... (diff truncated at %d lines)", maxDiffLines)
-	}
-
-	return model.FilePatch{
-		Path:      normPath,
-		Diff:      strings.Join(lines, "\n"),
-		Truncated: truncated,
-		Message:   msg,
-	}, nil
-}
-
 func formatByteSize(n int64) string {
 	const (
 		kib = 1024
@@ -577,39 +718,3 @@ func formatByteSize(n int64) string {
 		return fmt.Sprintf("%d B", n)
 	}
 }
-
-// Adapter types implementing plumbing/format/diff interfaces.
-type patchFileMeta struct {
-	hash plumbing.Hash
-	mode filemode.FileMode
-	path string
-}
-
-func (f patchFileMeta) Hash() plumbing.Hash     { return f.hash }
-func (f patchFileMeta) Mode() filemode.FileMode { return f.mode }
-func (f patchFileMeta) Path() string            { return f.path }
-
-type patchChunk struct {
-	content string
-	op      fdiff.Operation
-}
-
-func (c patchChunk) Content() string       { return c.content }
-func (c patchChunk) Type() fdiff.Operation { return c.op }
-
-type singleFileDiff struct {
-	from   fdiff.File
-	to     fdiff.File
-	chunks []fdiff.Chunk
-}
-
-func (d singleFileDiff) IsBinary() bool                  { return false }
-func (d singleFileDiff) Files() (fdiff.File, fdiff.File) { return d.from, d.to }
-func (d singleFileDiff) Chunks() []fdiff.Chunk           { return d.chunks }
-
-type singleFilePatch struct {
-	filePatch fdiff.FilePatch
-}
-
-func (p singleFilePatch) FilePatches() []fdiff.FilePatch { return []fdiff.FilePatch{p.filePatch} }
-func (p singleFilePatch) Message() string                { return "" }

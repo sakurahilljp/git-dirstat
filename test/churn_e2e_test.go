@@ -1,7 +1,6 @@
 package test
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -15,39 +14,23 @@ import (
 )
 
 func runChurnCmdInDir(dir string, args []string) (string, error) {
-	origDir, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-	if err := os.Chdir(dir); err != nil {
-		return "", err
-	}
-	defer os.Chdir(origDir)
-
-	rootCmd := cmd.NewRootCommand()
-	buf := new(bytes.Buffer)
-	rootCmd.SetOut(buf)
-	rootCmd.SetErr(buf)
-	rootCmd.SetArgs(args)
-
-	err = rootCmd.Execute()
-	return buf.String(), err
+	return runCmdInDir(dir, args...)
 }
 
 func TestE2E_Churn(t *testing.T) {
-	dir, repo := setupTestRepo(t)
-	defer os.RemoveAll(dir)
+	t.Parallel()
+	dir := setupTestRepo(t)
 
 	// Commit 1 (root): initial setup
-	_ = commitFile(t, repo, dir, "src/main.go", "package main\n\nfunc main() {}\n", "initial commit")
-	_ = commitFile(t, repo, dir, "docs/readme.md", "# Project\n", "add docs")
+	_ = commitFile(t, dir, "src/main.go", "package main\n\nfunc main() {}\n", "initial commit")
+	_ = commitFile(t, dir, "docs/readme.md", "# Project\n", "add docs")
 
 	// Commit 2: update src/main.go and add src/util.go
-	_ = commitFile(t, repo, dir, "src/main.go", "package main\n\nfunc main() {\n\tprintln(\"run\")\n}\n", "update main")
-	_ = commitFile(t, repo, dir, "src/util.go", "package main\n\nfunc helper() {}\n", "add util")
+	_ = commitFile(t, dir, "src/main.go", "package main\n\nfunc main() {\n\tprintln(\"run\")\n}\n", "update main")
+	_ = commitFile(t, dir, "src/util.go", "package main\n\nfunc helper() {}\n", "add util")
 
 	// Commit 3: update src/main.go again
-	_ = commitFile(t, repo, dir, "src/main.go", "package main\n\nfunc main() {\n\tprintln(\"v2\")\n}\n", "update main again")
+	_ = commitFile(t, dir, "src/main.go", "package main\n\nfunc main() {\n\tprintln(\"v2\")\n}\n", "update main again")
 
 	t.Run("basic churn table output", func(t *testing.T) {
 		out, err := runChurnCmdInDir(dir, []string{"churn"})
@@ -161,15 +144,15 @@ func TestE2E_Churn(t *testing.T) {
 }
 
 func TestE2E_ChurnAutoLoadIgnoreFile(t *testing.T) {
-	dir, repo := setupTestRepo(t)
-	defer os.RemoveAll(dir)
+	t.Parallel()
+	dir := setupTestRepo(t)
 
-	_ = commitFile(t, repo, dir, "src/app/main.go", "package app\nfunc main() {}\n", "add app")
-	_ = commitFile(t, repo, dir, "src/gen/generated.go", "package gen\nvar x = 1\n", "add gen")
-	_ = commitFile(t, repo, dir, "src/sub/keep.go", "package sub\nfunc keep() {}\n", "add sub")
-	_ = commitFile(t, repo, dir, "vendor/lib/lib.go", "package lib\nfunc lib() {}\n", "add vendor")
-	_ = commitFile(t, repo, dir, "docs/guide/page.md", "# Guide\n", "add docs")
-	_ = commitFile(t, repo, dir, "src/app/main.go", "package app\nfunc main() { println(1) }\n", "update app")
+	_ = commitFile(t, dir, "src/app/main.go", "package app\nfunc main() {}\n", "add app")
+	_ = commitFile(t, dir, "src/gen/generated.go", "package gen\nvar x = 1\n", "add gen")
+	_ = commitFile(t, dir, "src/sub/keep.go", "package sub\nfunc keep() {}\n", "add sub")
+	_ = commitFile(t, dir, "vendor/lib/lib.go", "package lib\nfunc lib() {}\n", "add vendor")
+	_ = commitFile(t, dir, "docs/guide/page.md", "# Guide\n", "add docs")
+	_ = commitFile(t, dir, "src/app/main.go", "package app\nfunc main() { println(1) }\n", "update app")
 
 	subDir := filepath.Join(dir, "src", "sub")
 
@@ -349,19 +332,19 @@ func TestE2E_ChurnAutoLoadIgnoreFile(t *testing.T) {
 }
 
 func TestE2E_ChurnGitignoreExcludeSyntax(t *testing.T) {
-	dir, repo := setupTestRepo(t)
-	defer os.RemoveAll(dir)
+	t.Parallel()
+	dir := setupTestRepo(t)
 
-	_ = commitFile(t, repo, dir, "vendor/drop.go", "package vendor\n", "vendor drop")
-	_ = commitFile(t, repo, dir, "vendor/keep.go", "package vendor\n", "vendor keep")
-	_ = commitFile(t, repo, dir, "pkg/vendor/nested.go", "package vendor\n", "nested vendor")
-	_ = commitFile(t, repo, dir, "src/main.go", "package src\n", "src main")
-	_ = commitFile(t, repo, dir, "src/sub/deep.go", "package sub\n", "src sub deep")
-	_ = commitFile(t, repo, dir, "a/b/c/match.go", "package c\n", "b/c match")
-	_ = commitFile(t, repo, dir, "app.js", "console.log(1)\n", "app js")
-	_ = commitFile(t, repo, dir, "app.{js,ts}", "literal\n", "app literal braces")
-	_ = commitFile(t, repo, dir, "#hash.txt", "hash\n", "hash file")
-	_ = commitFile(t, repo, dir, "!bang.txt", "bang\n", "bang file")
+	_ = commitFile(t, dir, "vendor/drop.go", "package vendor\n", "vendor drop")
+	_ = commitFile(t, dir, "vendor/keep.go", "package vendor\n", "vendor keep")
+	_ = commitFile(t, dir, "pkg/vendor/nested.go", "package vendor\n", "nested vendor")
+	_ = commitFile(t, dir, "src/main.go", "package src\n", "src main")
+	_ = commitFile(t, dir, "src/sub/deep.go", "package sub\n", "src sub deep")
+	_ = commitFile(t, dir, "a/b/c/match.go", "package c\n", "b/c match")
+	_ = commitFile(t, dir, "app.js", "console.log(1)\n", "app js")
+	_ = commitFile(t, dir, "app.{js,ts}", "literal\n", "app literal braces")
+	_ = commitFile(t, dir, "#hash.txt", "hash\n", "hash file")
+	_ = commitFile(t, dir, "!bang.txt", "bang\n", "bang file")
 
 	runJSON := func(t *testing.T, extraArgs ...string) model.ChurnReport {
 		t.Helper()
@@ -468,10 +451,9 @@ func TestE2E_ChurnGitignoreExcludeSyntax(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("Windows strips trailing spaces from filenames")
 		}
-		spaceDir, spaceRepo := setupTestRepo(t)
-		defer os.RemoveAll(spaceDir)
+		spaceDir := setupTestRepo(t)
 
-		_ = commitFile(t, spaceRepo, spaceDir, "trailing ", "space\n", "trailing space file")
+		_ = commitFile(t, spaceDir, "trailing ", "space\n", "trailing space file")
 
 		ignorePath := filepath.Join(spaceDir, cmd.DefaultIgnoreFileName)
 		if err := os.WriteFile(ignorePath, []byte(`trailing\   `+"\n"), 0644); err != nil {
@@ -501,4 +483,98 @@ func TestE2E_ChurnGitignoreExcludeSyntax(t *testing.T) {
 			t.Errorf("expected trailing space file re-included, got: %v", rep.Entries)
 		}
 	})
+}
+
+func TestE2E_ChurnTargetPathspecAndMaxCount(t *testing.T) {
+	t.Parallel()
+	dir := setupTestRepo(t)
+
+	_ = commitFile(t, dir, "src/api/keep.go", "v1\n", "init api")
+	_ = commitFile(t, dir, "src/api/drop.go", "v1\n", "drop api")
+	_ = commitFile(t, dir, "src/api/gen/reinclude.go", "v1\n", "gen api")
+	_ = commitFile(t, dir, "src/api2/sibling.go", "v1\n", "sibling")
+
+	// Normal --no-ff merge modifying src/api/keep.go
+	runTestGit(t, dir, "checkout", "-b", "feat-real")
+	_ = commitFile(t, dir, "src/api/keep.go", "v2\n", "feat api")
+	runTestGit(t, dir, "checkout", "-")
+	_ = commitFile(t, dir, "other/m1.go", "m1\n", "main other")
+	runTestGit(t, dir, "merge", "--no-ff", "feat-real", "-m", "real-merge")
+
+	// `-s ours` merge whose side branch modified src/api/keep.go
+	runTestGit(t, dir, "checkout", "-b", "feat-ours")
+	_ = commitFile(t, dir, "src/api/keep.go", "ours-side\n", "feat ours api")
+	runTestGit(t, dir, "checkout", "-")
+	_ = commitFile(t, dir, "other/m2.go", "m2\n", "main other 2")
+	runTestGit(t, dir, "merge", "-s", "ours", "feat-ours", "-m", "ours-merge")
+
+	_ = commitFile(t, dir, "dir[1]/item.go", "b1\n", "bracket")
+	_ = commitFile(t, dir, "other/latest.go", "latest\n", "latest non-api commit")
+
+	if err := os.WriteFile(filepath.Join(dir, cmd.DefaultIgnoreFileName), []byte("drop.go\ngen/\n"), 0o644); err != nil {
+		t.Fatalf("write ignore file: %v", err)
+	}
+
+	runJSON := func(args ...string) model.ChurnReport {
+		t.Helper()
+		full := append([]string{"churn", "-f", "json", "-d", "2"}, args...)
+		out, err := runChurnCmdInDir(dir, full)
+		if err != nil {
+			t.Fatalf("args %v failed: %v\nOutput: %s", full, err, out)
+		}
+		var rep model.ChurnReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("parse churn JSON: %v\nOutput: %s", err, out)
+		}
+		return rep
+	}
+
+	assertChurnEntries := func(want map[string][2]int, entries []model.ChurnEntry, label string) {
+		t.Helper()
+		if len(entries) != len(want) {
+			t.Errorf("%s len(Entries) = %d, want %d (entries=%v)", label, len(entries), len(want), entries)
+		}
+		for _, e := range entries {
+			wantPair, ok := want[e.Path]
+			if !ok {
+				t.Errorf("%s unexpected entry path %q (entries=%v)", label, e.Path, entries)
+				continue
+			}
+			gotPair := [2]int{e.Files, e.Commits}
+			if gotPair != wantPair {
+				t.Errorf("%s entry %q (files, commits) = %v, want %v", label, e.Path, gotPair, wantPair)
+			}
+		}
+	}
+
+	// -t src/api with auto-loaded ignore + CLI negation (no merges): init + feat api + feat ours + gen api = 4 commits
+	repNoMerge := runJSON("-t", "src/api", "-e", "!src/api/gen/reinclude.go")
+	if repNoMerge.Summary.TotalFiles != 2 || repNoMerge.Summary.TotalCommits != 4 {
+		t.Errorf("no-merges -t src/api got files=%d commits=%d, want files=2 commits=4 (entries=%v)",
+			repNoMerge.Summary.TotalFiles, repNoMerge.Summary.TotalCommits, repNoMerge.Entries)
+	}
+	assertChurnEntries(map[string][2]int{"src/api/": {1, 3}, "src/api/gen/": {1, 1}}, repNoMerge.Entries, "no-merges -t src/api")
+
+	// -t src/api with --no-merges=false includes real-merge (+1 commit = 5), excludes ours-merge
+	repWithMerge := runJSON("-t", "src/api", "--no-merges=false", "-e", "!src/api/gen/reinclude.go")
+	if repWithMerge.Summary.TotalFiles != 2 || repWithMerge.Summary.TotalCommits != 5 {
+		t.Errorf("--no-merges=false -t src/api got files=%d commits=%d, want files=2 commits=5 (entries=%v)",
+			repWithMerge.Summary.TotalFiles, repWithMerge.Summary.TotalCommits, repWithMerge.Entries)
+	}
+	assertChurnEntries(map[string][2]int{"src/api/": {1, 4}, "src/api/gen/": {1, 1}}, repWithMerge.Entries, "--no-merges=false -t src/api")
+
+	// -n 1 inspects only the latest repo commit ("latest non-api commit"), so -t src/api returns 0 commits.
+	repMax := runJSON("-n", "1", "-t", "src/api")
+	if repMax.Summary.TotalFiles != 0 || repMax.Summary.TotalCommits != 0 || len(repMax.Entries) != 0 {
+		t.Errorf("-n 1 -t src/api expected 0 files/commits, got files=%d commits=%d entries=%v",
+			repMax.Summary.TotalFiles, repMax.Summary.TotalCommits, repMax.Entries)
+	}
+
+	// Glob metacharacter directory fallback
+	repMeta := runJSON("-t", "dir[1]")
+	if repMeta.Summary.TotalFiles != 1 || repMeta.Summary.TotalCommits != 1 {
+		t.Errorf("-t dir[1] got files=%d commits=%d, want 1/1 (entries=%v)",
+			repMeta.Summary.TotalFiles, repMeta.Summary.TotalCommits, repMeta.Entries)
+	}
+	assertChurnEntries(map[string][2]int{"dir[1]/": {1, 1}}, repMeta.Entries, "-t dir[1]")
 }

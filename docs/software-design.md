@@ -8,10 +8,10 @@
 This document specifies the software architecture, modular decomposition, data models, and internal control flows for `git-dirstat`, a command-line tool that inspects changes in Git repositories and aggregates modifications by directory. It provides technical design specifications based on [`docs/git-dirstat-spec.md`](git-dirstat-spec.md).
 
 ### 1.2 Design Goals & Principles
-- **Pure Go & Zero CGO Dependencies**: Operates as a completely self-contained static binary without requiring the native `git` CLI or external C libraries installed on the host machine.
+- **Git CLI Engine & Zero CGO Dependencies**: All Git operations—repository discovery, revision/merge-base resolution, tag collection, core diff extraction, aggregation, churn, commit drill-down, Blame, Commit Detail, Commit Log, and Risk/Author history views—invoke the external `git` CLI (`>= 1.9.0` required; `>= 2.31.0` recommended for single-pass merge-commit stats in Detailed Log and `churn`) with zero CGO and zero `go-git`/`go-billy`/`sergi/go-diff`/`golang.org/x/sync` dependencies, shipping as a compact static binary (~5.1 MB). All subprocesses use stable machine-readable formats (`--porcelain`, `-z --format=...`, `--raw`, `--numstat`, `--name-only`, `merge-base`, `show-ref --tags -d`) with strict config/environment isolation and `context.Context` cancellation.
 - **Unidirectional Pipeline Architecture**: Adheres to a clean, decoupled data pipeline: `CLI Input Resolution -> Git Diff Extraction -> Path Normalization & Depth Aggregation -> Presentation Formatting`.
 - **Strict Git Semantic Fidelity**: Faithfully mirrors Git's standard range notations (`..`, `...`), merge base computation, and working tree diff mechanics (combining staged and unstaged changes while ignoring untracked files).
-- **Deterministic Error & Exit Code Contracts**: Strictly enforces exit codes (`0` for success, `1` for Git/runtime errors, `2` for user input errors) to ensure seamless integration into shell scripts and CI/CD pipelines.
+- **Deterministic Error & Exit Code Contracts**: Strictly enforces exit codes (`0` for success, `1` for Git/runtime errors, `2` for user input errors, `130` for signal/context cancellation) to ensure seamless integration into shell scripts and CI/CD pipelines.
 
 ---
 
@@ -34,12 +34,13 @@ flowchart TD
         GitRepo["pkg/gitutil/repo.go: Repository discovery & validation"]
         GitResolve["pkg/gitutil/resolver.go: Revision, merge-base & range label resolution"]
         PathFilter["pkg/filter/filter.go: Pre-filtering target & exclude patterns"]
-        GitDiff["pkg/gitutil/diff.go: Concurrent streaming commit & working tree diff extraction"]
+        GitDiff["pkg/gitutil/diff.go: Streaming commit & working tree diff extraction (git CLI)"]
         GitWalk["pkg/gitutil/walker.go: Commit history traversal for churn analysis"]
         GitFileDiff["pkg/gitutil/filediff.go: On-demand single-file unified diff provider"]
-        GitBlame["pkg/gitutil/blame.go: Full-file blame & commit detail provider"]
-        GitLog["pkg/gitutil/log.go: Path commit history provider"]
-        GitRisk["pkg/gitutil/risk.go: Async churn/author risk analyzer"]
+        GitCLI["pkg/gitutil/gitcli.go: Cancelable git CLI helper (porcelain / -z)"]
+        GitBlame["pkg/gitutil/blame.go: Full-file blame & commit detail provider (git CLI)"]
+        GitLog["pkg/gitutil/log.go: Path commit history provider (git CLI)"]
+        GitRisk["pkg/gitutil/risk.go: Async churn/author risk analyzer (git CLI)"]
         GitCommitDiff["pkg/gitutil/commit_diff.go: Single-commit drill-down provider"]
         Aggregator["pkg/aggregator/aggregator.go: StreamAggregator bucket aggregation"]
         TreeAgg["pkg/aggregator/tree.go: TreeAggregator hierarchical tree aggregation"]
@@ -93,6 +94,9 @@ flowchart TD
     TUIFooter -.-> TUIStyles
     GitCommitDiff --> GitFileDiff
     GitCommitDiff --> TreeAgg
+    GitBlame --> GitCLI
+    GitLog --> GitCLI
+    GitRisk --> GitCLI
     Aggregator --> PathFilter
     TreeAgg --> PathFilter
     ChurnAgg --> PathFilter
@@ -112,6 +116,7 @@ flowchart TD
     GitDiff -.-> Model
     GitWalk -.-> Model
     GitFileDiff -.-> Model
+    GitCLI -.-> Model
     GitBlame -.-> Model
     GitLog -.-> Model
     GitRisk -.-> Model
@@ -134,22 +139,22 @@ flowchart TD
 [CLI Arguments & Flags]
        │
        ▼ (cmd.ParseAndValidate)
-[model.Config: TargetPath, Depth, Sort, Reverse, Exclude, Format, Workers, ShowPercent, ShowGraph, Tree, Interactive, NoColor, CommitOpts]
+[model.Config: TargetPath, Depth, Sort, Reverse, Exclude, Format, ShowPercent, ShowGraph, Tree, Interactive, NoColor, CommitOpts]
        │
        ▼ (gitutil.OpenRepository)
-[RepositoryContext: Repo, RepoRoot]
+[RepositoryContext: RepoRoot, GitDir, IsBare, HasWorkTree]
        │
        ▼ (cmd.resolveExcludePatterns: .git-dirstat-ignore fallback)
 [Config.Exclude: file-based patterns + CLI -e patterns]
        │
        ▼ (gitutil.ResolveCommits)
-[ResolvedCommits: baseCommit, toCommit, isWorkingTree]
+[ResolvedCommits: HeadHash, FromHash, ToHash, IsWorkingTree]
        │
        ▼ (aggregator.NewStreamAggregator & PathFilter)
 [filter.PathFilter: TargetPrefix, ExcludePatterns]
        │
-       ▼ (gitutil.DiffCommitsStream / DiffWorkingTreeStream with DiffOptions{PathFilter, Workers})
-[Stream callback: model.FileDiff (individual patch GC)]
+       ▼ (gitutil.DiffCommitsStream / DiffWorkingTreeStream with DiffOptions{PathFilter})
+[Stream callback: model.FileDiff (streaming --raw --numstat -z)]
        │
        ▼ (aggregator.Consume on-the-fly)
 [model.Report: Target, Depth, Summary, []Entry]
@@ -168,21 +173,21 @@ flowchart TD
   - Processing commit specifications and positional arguments.
   - Enforcing mutual exclusivity and syntax correctness.
 - **Key Modules**:
-  - `cmd/root.go`: Initializes the root Cobra command (`NewRootCommand`). Resolves CLI version via `resolveVersion` (link-time `-ldflags` override with `debug.ReadBuildInfo()` module version / VCS revision fallback). Supports `--format tree`, `--tree`, and interactive `-i / --interactive` flags. Dispatches execution to standard aggregation, tree formatter, or interactive TUI.
+  - `cmd/root.go`: Initializes the root Cobra command (`NewRootCommand`). Resolves CLI version via `resolveVersion` (link-time `-ldflags` override with `debug.ReadBuildInfo()` module version / VCS revision fallback). Supports `--format tree`, `--tree`, and interactive `-i / --interactive` flags. Normalizes `cmd.Context()` and propagates `ctx` to all `gitutil` calls (checking `ctx.Err()` before formatting output). Dispatches execution to standard aggregation, tree formatter, or interactive TUI.
   - `cmd/args.go`:
     - Separates commit arguments from `-- <target-path>` using `cmd.ArgsLenAtDash()`.
     - Prohibits simultaneous specification of `-t / --target` and `-- <target-path>` (Exit Code 2).
     - Parses 0-arg, 1-arg (`<commit>`), 2-arg (`<c1> <c2>`), two-dot (`..`), and three-dot (`...`) ranges. Automatically defaults omitted sides (e.g., `..feature`, `main..`) to `HEAD`.
     - Loads external exclude pattern files specified via `--exclude-from` via `filter.LoadPatternsFromFile`, placing file-based patterns before CLI `-e` / `--exclude` patterns in `Config.Exclude`. Non-existent or unreadable files fail immediately with Exit Code 2.
     - Provides `resolveExcludePatterns` (called after `gitutil.OpenRepository` in `cmd/root.go`, `cmd/tui.go`, and `cmd/churn.go`) to automatically load `<repoRoot>/.git-dirstat-ignore` when `--exclude-from` is not explicitly specified (prepending default-file patterns ahead of CLI `-e` patterns). Subdirectory ignore files are not loaded; unreadable files or directories fail with Exit Code 2.
-    - Enforces `--depth >= 1`, `--workers >= 0` (`1` = serial, `0` = auto-scale to CPU cores), valid sort fields (`files`, `added`, `deleted`, `net`, `path`, `percent`), and supported formats (`table`, `json`, `csv`, `tsv`, `markdown`, `tree`).
-  - `cmd/churn.go`: Initializes the `churn` / `hotspot` subcommand. Validates time filters (`--since`, `--until`), walk depth, history count (`-n`), and options (`--fast`, `--no-merges`, `--first-parent`, `--top`). Mirrors `cmd/args.go` file-before-CLI exclude pattern precedence.
-  - `cmd/tui.go`: Initializes the `tui` subcommand. Enforces active terminal detection on `os.Stdin` via `isatty` before initializing the interactive terminal UI, constructs `FileDiffProvider`, `FileBlameProvider`, `FileLogProvider`, `RiskProvider`, and `CommitDiffProvider` (managing lifecycle via `defer Close()` for the four providers that open independent `*git.Repository` handles: `FileBlameProvider`, `FileLogProvider`, `RiskProvider`, and `CommitDiffProvider`), and injects their loaders into `tui.Run`.
+    - Enforces `--depth >= 1`, valid sort fields (`files`, `added`, `deleted`, `net`, `path`, `percent`), and supported formats (`table`, `json`, `csv`, `tsv`, `markdown`, `tree`).
+  - `cmd/churn.go`: Initializes the `churn` / `hotspot` subcommand. Validates time filters (`--since`, `--until`), walk depth, history count (`-n`), and options (`--fast`, `--no-merges`, `--first-parent`, `--top`). Mirrors `cmd/args.go` file-before-CLI exclude pattern precedence and passes `ctx` and `repoCtx` directly to `gitutil.WalkCommitHistoryStream` (checking `ctx.Err()` before formatting output).
+  - `cmd/tui.go`: Initializes the `tui` subcommand. Checks `ctx.Err()` and enforces active terminal detection on `os.Stdin` via `isatty` before initializing the interactive terminal UI, constructs all 5 lock-free CLI providers (`FileDiffProvider`, `FileBlameProvider`, `FileLogProvider`, `RiskProvider`, and `CommitDiffProvider`) directly from `*gitutil.RepositoryContext` with zero eager `git` subprocess calls (canceling any in-flight `git` subprocesses via `defer Close()`), and injects the 7 unified context-aware loaders (`DiffLoader`, `BlameLoader`, `CommitLoader`, `LogLoader`, `RiskLoader`, `CommitFilesLoader`, `CommitPatchLoader`) into `tui.Run(ctx, report, opts)`.
 
 ### 3.2 `pkg/model` Package (Domain Entities)
 - **Responsibilities**: Defines immutable data models, configuration structs, and domain errors shared across packages, with zero external dependencies.
 - **Key Types**:
-  - `Config`: Validated execution configuration (including `Workers`, `ShowPercent`, `ShowGraph`, `Tree`, `Interactive`, `NoColor`).
+  - `Config`: Validated execution configuration (including `ShowPercent`, `ShowGraph`, `Tree`, `Interactive`, `NoColor`).
   - `CommitOptions`: Parsed commit range type (`CommitSpecType`) and ref strings.
   - `FileDiff`: Granular file-level modifications (`Path`, `Added`, `Deleted`, `IsBinary`, `Status` via `FileChangeStatus`: `A`/`M`/`D`).
   - `Entry`: Directory bucket metrics (`Path`, `IsRoot`, `Files`, `Added`, `Deleted`, `Net`, `Percent`).
@@ -205,33 +210,37 @@ flowchart TD
     - `LoadPatternsFromFile(filePath)`: Reads `.gitignore`-compatible patterns from an external file line-by-line, skipping empty lines and column-0 `#` comments and stripping unescaped trailing spaces while preserving escapes (`\#`, `\!`, `\ `).
 
 ### 3.4 `pkg/gitutil` Package (Git Engine)
-- **Responsibilities**: Interacts with Git repositories via `go-git/v5` without spawning external processes.
+- **Responsibilities**: Interacts with Git repositories exclusively via the external `git` CLI (`gitcli.go`, `>= 1.9.0` required; `>= 2.31.0` recommended for single-pass merge-commit stats in Detailed Log and `churn`) using stable machine-readable formats with strict config/environment isolation and `context.Context` cancellation.
 - **Key Modules**:
+  - `pkg/gitutil/gitcli.go`:
+    - Shared subprocess runner (`runGitCommand`, `runGitCommandWithStream`, `runGitCommandWithGitDir`, `runGitCommandWithGitDirStream`, `combineContexts`) using `exec.CommandContext` with no shell invocation, explicit config/env isolation (`buildGitEnv`: `GIT_OPTIONAL_LOCKS=0`, `LC_MESSAGES=C` with `LC_ALL` stripped and `LC_CTYPE` preserved, `GIT_TERMINAL_PROMPT=0`, and stripping inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, and `GIT_ALTERNATE_OBJECT_DIRECTORIES`; `--no-pager`, `-C` or `buildGitDirArgs` pinning `-C <gitDir> --git-dir=. --work-tree=.` for `core.worktree`/submodule safety, `-c core.quotepath=false`, `-c i18n.logOutputEncoding=UTF-8`, `-c log.showSignature=false`), and `withGitDiffConfigArgs` (`-c diff.algorithm=myers`, `-c diff.noprefix=false`, `-c diff.mnemonicPrefix=false`, `-c diff.relative=false`, `-c diff.renames=false`, `-c diff.interHunkContext=0`).
+    - Shared provider lifecycle base `providerBase` (`newProviderBase`, non-blocking idempotent `Close()`, `requestContext(ctx)`) embedded in all 5 providers.
+    - Shared pathspec/parsing/validation helpers: `gitTargetPathspec` (safe literal directory pathspec pushdown for Git `>= 1.9.0`, falling back when empty, leading `/`, `..`, or containing `:*?[]\`), `isValidObjectHash` / `normalizeObjectHash` / `isZeroObjectHash` (SHA-1 & SHA-256), `isBinaryBytes` / `isBinaryReader` / `isFileBinary` (8000-byte NUL sniff), `parseGitRawNumstatZStream` (strict NUL-terminated `--raw --numstat -z` streaming), `extractGitSubcommand`, and `hasDotDotSegment`.
   - `pkg/gitutil/filediff.go`:
-    - `FileDiffProvider`: Thread-safe (`sync.Mutex`) on-demand single-file unified diff generator supporting both commit-to-commit and working-tree comparisons using `go-git` (`utils/diff.Do` + `plumbing/format/diff.UnifiedEncoder`). Provides `Load` and `LoadWithOptions(path, ignoreWhitespace)` (line-oriented ASCII whitespace normalization restoring original text and exact hunk line numbers).
-    - Enforces binary detection, 2 MiB per-side file size limit, 2,000-line output truncation, and safe repository-root path validation for working tree reads.
+    - `FileDiffProvider`: Lock-free external `git` CLI single-file unified diff generator embedding `providerBase` and accepting `*RepositoryContext` (zero eager `git` calls; in-memory validation only; non-WT commands use `--git-dir` pinning). Supports both commit-to-commit (`git cat-file --batch-check`/`blob`, `git diff` / `git diff-tree -p --root`) and working-tree comparisons (`resolveSafeRepoPath`, synthetic patch generation for untracked regular text files with TOCTOU size limit) with `Load`, `LoadWithOptions(path, ignoreWhitespace)` (`git diff -w`), `LoadContext`, and non-blocking idempotent `Close()`.
+    - Enforces binary detection, 2 MiB per-side file size limit, 2,000-line output truncation (`if !hasHunk && !truncated`), internal `..` path rejection, and safe repository-root path validation for working tree reads.
   - `pkg/gitutil/blame.go`:
-    - `FileBlameProvider`: Pure-Go (`git.Blame`) single-file blame, full-file source alignment, and commit message loader opening an independent `*git.Repository` handle with its own `sync.Mutex` (plus `Load`, `LoadCommit`, and `Close`) to avoid `go-git` `ObjectStorage` data races alongside `FileDiffProvider`.
-    - Enforces empty-file shortcut, 1 MiB file size limit, binary detection, streaming 5,000-line limit, and shared safe disk path validation (`resolveSafeRepoPath`).
+    - `FileBlameProvider`: Lock-free external `git` CLI (`git blame --porcelain`, `git cat-file --batch-check`, `git cat-file blob`, `git show -s -z --format=...`) single-file blame, full-file source alignment, and commit message loader embedding `providerBase` and accepting `*RepositoryContext` (zero eager `git` calls; `Load` / `LoadContext`, `LoadCommit` / `LoadCommitContext`, non-blocking idempotent `Close`). Aligns working-tree edits against `HEAD` blame via `git diff -U0 --inter-hunk-context=0` hunk parsing (`alignWorkingTreeBlameFromHunks`).
+    - Enforces empty-file shortcut, 4 MiB file size limit, streaming binary detection and 20,000-line limit (aborting the `git cat-file blob` stream early), forward-compatible porcelain header parsing (ignoring unknown keys), identical-commit blob reuse fast path, internal `..` path rejection, and safe disk path validation (`resolveSafeRepoPath`).
   - `pkg/gitutil/commit_diff.go`:
-    - `CommitDiffProvider`: Lazy-opening, mutex-guarded (`sync.Mutex` + `Close()`) pure-Go single-commit drill-down loader. Computes repository-wide changed files (`LoadCommitFiles`, diffed against 1st parent or an empty tree for root commits, capped at 500 entries, constructing a fully-expanded `model.TreeReport` via `pkg/aggregator`) and single-file unified diffs (`LoadCommitFilePatch` / `LoadCommitFilePatchWithOptions`, reusing `diffTreesForFile` from `filediff.go`).
+    - `CommitDiffProvider`: Lock-free external `git` CLI single-commit drill-down loader embedding `providerBase` and accepting `*RepositoryContext` (zero eager `git` calls; `Close()` + `Context` cancellation). Computes repository-wide changed files via single `git log -n 1 -m --first-parent --root --raw --numstat -z` with NUL-terminated metadata framing (`%x00`, capped at 500 entries, constructing a fully-expanded `model.TreeReport` via `pkg/aggregator`) and single-file unified diffs (`LoadCommitFilePatch` / `LoadCommitFilePatchWithOptions` / `LoadCommitFilePatchWithOptionsContext`, peeling `trimmed+"^{commit}"` to reject non-commit hashes and reusing `loadCommitFilePatchCLI` from `filediff.go`).
   - `pkg/gitutil/log.go`:
-    - `FileLogProvider`: Pure-Go commit history loader for root, directory, and file paths opening an independent `*git.Repository` handle with its own `sync.Mutex` (`Load`, `RangeLabel`, `Close`). Walks `HEAD` (`repo.Log` with `LogOrderCommitterTime` and `PathFilter`) in working-tree mode, and enforces exact DAG range filtering (`reachable(ToCommit) \ reachable(FromCommit)` with lazily cached base exclusions and `object.DiffTree` path checks) in commit-diff mode. Caps results at 100 commits by default (`DefaultMaxLogEntries`), optionally computes commit-wide statistics (`Commit.Stats()`), includes merge commits, and rejects path traversal inputs.
+    - `FileLogProvider`: External `git` CLI (`git log --no-color --no-decorate --no-use-mailmap -z -n <limit> --format=...`, requiring Git >= 1.9.0) commit history loader for root, directory, and file paths embedding `providerBase` and accepting `*RepositoryContext` (zero eager `git` calls; `Load` / `LoadContext`, `RangeLabel`, non-blocking idempotent `Close`). Holds no persistent repository handle and no load-path mutex. Supports `HEAD` in working-tree mode and `FromCommit..ToCommit` in commit-diff mode using Git's native History Simplification, uses `:(literal)` pathspecs, parses `--numstat` (`--diff-merges=first-parent --no-ext-diff --no-textconv --root --full-diff` with Git < 2.31 fallback leaving merge-commit `StatsLoaded=false`) including `-z` rename/binary entries in detail mode, caps results at 100 commits by default (`DefaultMaxLogEntries`), and rejects path traversal inputs.
   - `pkg/gitutil/risk.go`:
-    - `RiskProvider`: Pure-Go asynchronous churn/author risk analyzer that opens an independent `*git.Repository` handle lazily on the first non-empty `Load` call with its own `sync.Mutex` (`Load`, `Close`, guarding calls after `Close`). Inspects only `object.DiffTree` (no patch generation) in a single pass per commit over non-merge commits in `FromCommit..ToCommit` (commit-diff mode) or the last 90 days capped at 200 non-merge commits (working-tree mode), restricting inspection to an immutable file-change snapshot extracted prior to `tui.Run` (`collectTreeFileChanges`). Uses `model.ClassifyCommitSubject`, `model.ComputeFileRiskScore`, and shared `model.NormalizeRiskFilePath`/`NormalizeRiskDirPath` (`pkg/model/risk.go`), prefers real author display names over email-only entries, and computes exact unique commit/author rollups and max risk/file counts for ancestor directories via `walkAncestorDirs`.
+    - `RiskProvider`: External `git` CLI (`withGitDiffConfigArgs` + `log --no-color --no-decorate --no-use-mailmap --no-merges --no-ext-diff --no-textconv --ignore-submodules=none --root -z --name-only --format=...`, requiring Git >= 1.9.0) streaming churn/author risk analyzer embedding `providerBase` and accepting `*RepositoryContext` (zero eager `git` calls; `Load` / `LoadContext`, non-blocking idempotent `Close`). Streams one commit at a time via `runGitCommandWithGitDirStream` and `consumeGitRiskStream`, discarding non-target paths immediately against an immutable file-change snapshot extracted prior to `tui.Run` (`collectTreeFileChanges`), covering `FromCommit..ToCommit` in commit-diff mode or the last 90 days capped at 200 non-merge commits (working-tree mode, using `--since` rounded up to integer seconds and `-n cap+1`). Uses `model.ClassifyCommitSubject`, `model.ComputeFileRiskScore`, and shared `model.NormalizeRiskFilePath`/`NormalizeRiskDirPath` (`pkg/model/risk.go`), prefers real author display names over email-only entries, and computes exact unique commit/author rollups and max risk/file counts for ancestor directories via `walkAncestorDirs`.
   - `repo.go`:
-    - `OpenRepository(startPath)`: Discovers `.git` upward from CWD with `DetectDotGit: true` and `EnableDotGitCommonDir: true` (guaranteeing seamless compatibility with `git worktree` environments by traversing `commondir` references).
-    - Verifies `repo.Head()`. If `.git` is not found or repository has zero commits, terminates with Exit Code 1.
+    - `OpenRepository(ctx, startPath)`: Discovers repository layout via `git rev-parse --git-dir --is-bare-repository --is-inside-work-tree` and conditionally calls `--show-toplevel` only when inside a worktree, returning `RepositoryContext{RepoRoot, GitDir, IsBare, HasWorkTree, HeadHash}`. Supports standard repos, linked worktrees (`git worktree add`, `--relative-paths`), bare hubs, `.git/`, and `.git/worktrees/<name>/` (setting `RepoRoot = GitDir` and `HasWorkTree = false` when outside a worktree).
+    - Verifies `HEAD` resolves to a valid commit and caches the normalized commit SHA in `HeadHash` so downstream `ResolveCommits` avoids redundant `rev-parse` calls. If `git` is unavailable, no repository is found, or the repository has zero commits, terminates with Exit Code 1. Returns raw `context.Canceled`/`context.DeadlineExceeded` on cancellation.
   - `resolver.go`:
-    - Resolves revisions (short/full SHA hashes, tags, branches, `HEAD~n`) via `repo.ResolveRevision()`.
-    - Computes merge bases for three-dot ranges (`...`) using `c1.MergeBase(c2)`. If no common ancestor exists, fails with Exit Code 1.
-    - Provides `FormatComparisonRange(repo, opts, resolved)` to generate human-readable comparison-range header annotations (with branch/tag lookup and shortened SHAs) for the TUI.
+    - `ResolveCommits(ctx, repoCtx, opts)`: Resolves revisions (short/full SHA-1/SHA-256 hashes, tags, branches, `HEAD~n`) via `resolveCommitHash` (`git rev-parse --verify --quiet <ref>^{commit}` with `buildGitDirArgs`) and current branch via `git symbolic-ref --quiet HEAD` (stripping `refs/heads/`). Reuses `repoCtx.HeadHash` when valid and stores `Commit1Hash` on `ResolvedCommits` for three-dot ranges so `FormatComparisonRange` skips redundant `rev-parse` calls. Rejects empty and leading-`-` refs (zero hashes are rejected by `git rev-parse` and explicit `isZeroObjectHash` checks in callers).
+    - Computes merge bases for three-dot ranges (`...`) via `resolveMergeBase`: returns immediately when `c1 == c2`, otherwise executes `git merge-base <c1> <c2>` with `buildGitDirArgs` (Git >= 1.9.0, treating exit code 1 with empty stderr as no common ancestor, and returning a runtime error when `git` is unavailable or output fails). If no common ancestor exists, fails with Exit Code 1.
+    - Provides `FormatComparisonRange(ctx, repoCtx, opts, resolved)` to generate human-readable comparison-range header annotations (with shortened SHAs and branch/tag lookup via streaming `git show-ref --tags -d`, omitting tags gracefully if `git` fails) for the TUI.
   - `diff.go`:
-    - `DiffCommitsStream(fromCommit, toCommit, opts DiffOptions, consumer DiffConsumer)`: Streams tree diffs using `opts.PathFilter` for pre-filtering before calling `change.Patch()`, completely eliminating bulk memory spikes. Executes diff extraction concurrently with `golang.org/x/sync/errgroup` bounded by `opts.Workers` (`<= 0` resolves to `runtime.GOMAXPROCS(0)`), delivering results through a buffered channel to the single consumer goroutine so patches are processed and garbage collected incrementally.
-    - `DiffWorkingTreeStream(repo, headCommit, repoRoot, opts DiffOptions, consumer DiffConsumer)`: Traverses `wt.Status()` using the same `DiffOptions` (`PathFilter`, `Workers`) and `errgroup` worker pool. Employs chunked buffer streaming (`countLinesFromReader`) for new/deleted files, and stream comparison for binary files, preventing large file allocations.
-    - Backward-compatible wrappers `DiffCommits` and `DiffWorkingTree` retain support for legacy buffered consumers.
+    - `DiffCommitsStream(ctx, repoCtx, fromHash, toHash, opts DiffOptions, consumer DiffConsumer)`: Streams `git diff-tree --no-commit-id -r --raw --numstat -z` with `buildGitDirArgs`, `withGitDiffConfigArgs`, `--ignore-submodules=none`, and optional `-- <targetPrefix>` via `gitTargetPathspec(opts.PathFilter)`. Parses records via `parseGitRawNumstatZStream`, checks `ctx.Err()` before/after invoking `consumer`, and always filters with `opts.PathFilter.ShouldProcess(d.Path)` to guarantee 100% exclude compatibility. Returning a consumer error or canceling `ctx` terminates the child `git` process immediately inside `runGitCommandWithStreamExec` (raw `context.Canceled`/`context.DeadlineExceeded` returned unwrapped).
+    - `DiffWorkingTreeStream(ctx, repoCtx, headHash, opts DiffOptions, consumer DiffConsumer)`: Guarded by `repoCtx.HasWorkTree`, streams `git -C <RepoRoot> diff --raw --numstat -z <headHash> -- [<targetPrefix>]` with the same config isolation flags, `gitTargetPathspec`, `parseGitRawNumstatZStream`, `ctx.Err()` checks, `PathFilter.ShouldProcess`, and immediate subprocess cancellation (untracked files excluded automatically).
+    - Wrappers `DiffCommits` and `DiffWorkingTree` retain support for buffered callers.
   - `walker.go`:
-    - `WalkCommitHistoryStream(repo, opts, filter, consumer)`: Traverses commit graph history applying `--since`, `--until`, `--max-count`, `--no-merges`, and `--first-parent` filters for churn analysis.
+    - `WalkCommitHistoryStream(ctx, repoCtx, opts, pathFilter, consumer)`: Streams `git log` (`buildGitDirArgs`, `--root -z --format=%x1e%H%x1f`, `--name-only` when `opts.Fast` or `--numstat` otherwise, conditional `--no-merges`, `--first-parent`, `--since`, `--until`, `-n <MaxCount>`, `withGitDiffConfigArgs`, `--ignore-submodules=none`) with callback `func(commitHash string, diffs []model.FileDiff) error`. When `opts.MaxCount == 0` and `gitTargetPathspec(pathFilter)` succeeds, pushes down `-- <targetPrefix>` together with `--full-history` (even when `NoMerges` is true, preventing History Simplification from dropping side-branch commits merged via `-s ours` or relevant merge commits); when `opts.MaxCount > 0`, scans without pathspec to preserve the "latest N repository commits" contract. Uses `--diff-merges=first-parent` on Git >= 2.31 with an automatic Git `< 2.31` fallback that omits `-m`, requests `%P`, and diffs merge commits explicitly against parent 1 via `git diff-tree <p1> <hash>` (also applying `gitTargetPathspec`). Checks `ctx.Err()` before/after invoking `consumer` and always retains `pathFilter.ShouldProcess`. Validates parent hashes and numstat integer counts strictly.
 
 ### 3.5 `pkg/aggregator` Package (Streaming Aggregation & Filtering)
 - **Responsibilities**: Transforms streaming file diffs into grouped, normalized, and deterministically sorted bucket entries.
@@ -244,7 +253,7 @@ flowchart TD
   - **Code Churn Accumulator (`ChurnAggregator`)**:
     - Aggregates per-commit touches, tracking commit counts, unique files, and cumulative line churn per directory.
   - **Target Normalization & Boundary Check (`NormalizeTarget`)**:
-    - Converts CWD-relative target paths to clean repository-root-relative paths.
+    - Converts CWD-relative target paths to clean repository-root-relative paths with symlink fallback (`evalPathWithMissingTail`) to reconcile symlinked `cwd`/worktree paths against `git rev-parse --show-toplevel` real paths.
     - Discards files outside the target path boundary before aggregation.
   - **Depth Slicing & Root File Handling (`getBucketKey`)**:
     - Splits paths relative to target by `/`.
@@ -274,17 +283,18 @@ flowchart TD
 - **Key Capabilities**:
   - **Terminal Protection**: TTY detection is performed on `os.Stdin` via `isatty.IsTerminal()` / `isatty.IsCygwinTerminal()` in `cmd/tui.go`; fails cleanly with Exit Code 2 in non-interactive pipelines.
   - **Navigation & Exploration**: Supports keyboard controls (`↑`/`↓`/`j`/`k` for selection, `Enter`/`Space`/`→` to toggle expand/collapse on directory branches, `←`/`h` for collapsing/parent jump).
-  - **Comparison Range Header (`Options.RangeLabel`)**: `cmd/tui.go` injects `gitutil.FormatComparisonRange(repo, opts, resolved)` (pure Go via `go-git`) into the top TUI header, displaying working-tree branch/tag info, commit ranges (`..` / `...`), and shortened SHAs with deterministic tag lookup, ANSI sanitization, and style-safe plain-width truncation (`headerRangeStyle` / `--no-color`).
-  - **On-Demand Colored Diff Preview & Hunk Jump**: Automatically fetches plain unified diffs asynchronously via `Options.DiffLoader` (injected from `cmd/tui.go` using `gitutil.FileDiffProvider`), caches results, guards against stale responses with a monotonic sequence counter, wraps lines by display width before applying `lipgloss` styles, and honors `--no-color`. Supports `]`/`[` hunk (`@@`) navigation with wrap-around and top-of-viewport alignment. Falls back to line-count summaries when `DiffLoader` is `nil`.
-  - **Full-File Blame View, Line Sync & Commit Detail Panel**: Toggleable pure-Go full-file blame view (`b` key for `Blame+Date` with `YYYY-MM-DD`, `B` for compact `Blame` without dates) via `Options.BlameLoader` backed by `gitutil.FileBlameProvider`, aligning working-tree files against `HEAD` blame (marking uncommitted lines `(local)` in green) and showing target commits in commit-diff mode (deleted fallback `[deleted]`), highlighting lines sharing the active line's commit ID (or `(local)` group) with `colorSameCommit` (or `*` under `--no-color`), toggleable ON/OFF in right-pane Blame focus via `h` (default ON, session-persistent, `[h] Highlight` / `[h] Highlight:off` footer hint, keeping active cursor and `K`/`J` block jumping intact). Switching between Diff and Blame/Blame+Date synchronizes the cursor to the corresponding source line number (deferring across async loads via `pendingLineSync`, centering viewport context, and yielding to active right-pane search queries). Both Diff and Blame modes share a logical line cursor (bold active line with selection background `colorSelected`, or `>` marker under `--no-color`, initial line 0) and a `Space`-toggled bottom commit detail panel (up to 14 rows, `Options.CommitLoader`) that fetches and auto-follows commit messages on demand.
-  - **Commit Log View (`l` / `L`)**: Toggleable pure-Go commit history view via `Options.LogLoader` backed by `gitutil.FileLogProvider` (`l` for one-line commits with `Space` commit detail panel support; `L` for detailed commits with full message and commit-wide stats). Supports root, directory, and file nodes, persists across tree selection changes, caches by `(path, isDir, includeStats)` while reusing cached detail entries for one-line mode, and guards against stale async responses.
-  - **Dynamic Pane Focus & Scrolling**: Pressing `Tab` switches focus between the Tree pane and the Diff pane backed by `bubbles/viewport` (`j`/`k`, `u`/`d`, `PgUp`/`PgDn`, `g`/`G`, `Esc`). At `80–159` cols, pane ratios dynamically toggle between `60:40` (Tree focused) and `30:70` (Detail focused); at `>=160` cols, pane widths remain fixed (`min(width * 32 / 100, 68)` left, remainder right) so focus switches do not trigger width shifts or viewport reflows.
+  - **Comparison Range Header (`Options.RangeLabel`)**: `cmd/tui.go` injects `gitutil.FormatComparisonRange(ctx, repoCtx, opts, resolved)` into the top TUI header, displaying working-tree branch/tag info, commit ranges (`..` / `...`), and shortened SHAs with deterministic tag lookup, ANSI sanitization, and style-safe plain-width truncation (`headerRangeStyle` / `--no-color`).
+  - **On-Demand Colored Diff Preview & Hunk Jump**: Automatically fetches plain or whitespace-ignored unified diffs asynchronously via unified `Options.DiffLoader(ctx, path, ignoreWhitespace)` (injected from `cmd/tui.go` using `gitutil.FileDiffProvider.LoadContext`), cancels superseded/exited loads via `diffCancel` (leaving `diffCache`/`diffCacheIgnoreWS` unpolluted on `context.Canceled`/`context.DeadlineExceeded`, while still caching completed stale responses), guards against stale responses with a monotonic sequence counter, wraps lines by display width before applying `lipgloss` styles, and honors `--no-color`. Supports `]`/`[` hunk (`@@`) navigation with wrap-around and top-of-viewport alignment. Falls back to line-count summaries (and disables `w`) when `DiffLoader` is `nil`.
+  - **Full-File Blame View, Line Sync & Commit Detail Panel**: Toggleable full-file blame view (`b` key for `Blame+Date` with `YYYY-MM-DD`, `B` for compact `Blame` without dates) via `Options.BlameLoader(ctx, path)` backed by `gitutil.FileBlameProvider.LoadContext` (`git blame --porcelain` with `context.Context` cancellation on supersede/mode-change/quit), aligning working-tree files against `HEAD` blame (marking uncommitted lines `(local)` in green) and showing target commits in commit-diff mode (deleted fallback `[deleted]`), highlighting lines sharing the active line's commit ID (or `(local)` group) with `colorSameCommit` (or `*` under `--no-color`), toggleable ON/OFF in right-pane Blame focus via `h` (default ON, session-persistent, `[h] Highlight` / `[h] Highlight:off` footer hint, keeping active cursor and `K`/`J` block jumping intact). Switching between Diff and Blame/Blame+Date synchronizes the cursor to the corresponding source line number (deferring across async loads via `pendingLineSync`, centering viewport context, and yielding to active right-pane search queries). Both Diff and Blame modes share a logical line cursor (bold active line with selection background `colorSelected`, or `>` marker under `--no-color`, initial line 0) and a `Space`-toggled bottom commit detail panel (up to 14 rows, `Options.CommitLoader(ctx, hash)`) that fetches and auto-follows commit messages on demand.
+  - **Commit Log View (`l` / `L`)**: Toggleable commit history view via `Options.LogLoader(ctx, path, isDir, includeStats)` backed by `gitutil.FileLogProvider.LoadContext` (`git log -z --format=...`, with `context.Context` cancellation; `l` for one-line commits with `Space` commit detail panel support; `L` for detailed commits with full message and commit-wide `--numstat` stats). Supports root, directory, and file nodes, persists across tree selection changes, skips diff loading while active, caches by `(path, isDir, includeStats)` while reusing cached detail entries for one-line mode, discards stale/canceled async responses without polluting caches, and cancels in-flight commands on selection changes, mode toggles, drill-down entry, `q`/`Ctrl+C`, and exit (`defer model.cancelAllLoads()`). Exiting Log mode resumes any uncached main diff load automatically.
+  - **Dynamic Pane Focus & Virtualized Scrolling**: Pressing `Tab` switches focus between the Tree pane and the right-hand detail pane backed by a lightweight virtualized `detailViewport` (`pkg/tui/detail_viewport.go`, supporting `j`/`k`, `u`/`d`, `PgUp`/`PgDn`, `g`/`G`, `Esc`). Detail renderers decouple layout/search indexing from rendering so only currently visible rows are wrapped and styled on demand (`View()`), keeping cursor moves, focus switches, and `h` highlight toggles O(log N + Height) even on 20,000-line Blame files. `rebuildVisibleNodes()` uses a no-filter fast path and single-pass bottom-up DFS filter memoization (`evaluateTreeFilters` / `evaluateQueryFilter`). At `80–159` cols, pane ratios dynamically toggle between `60:40` (Tree focused) and `30:70` (Detail focused); at `>=160` cols, pane widths remain fixed (`min(width * 32 / 100, 68)` left, remainder right) so focus switches do not trigger width shifts or viewport reflows.
   - **Right-Pane Incremental Search**: Pressing `/` in right-pane focus launches case-insensitive plain substring search across `Diff`, `Blame`/`Blame+Date`, `Log Oneline`, and `Log Detail` views (falling back to tree filter on non-searchable `Details / Files`), with wrap-aware rune-span highlighting (`searchMatchActiveStyle` / `searchMatchStyle`, unadorned under `--no-color`), `n`/`N` match jumping with wrap-around, 2-stage `Esc` clear-then-unfocus, and query persistence across mode switches on the same node.
   - **Interactive Sorting**: Pressing `s` dynamically re-sorts tree nodes by metrics without re-computing diffs.
-  - **Churn / Author Risk Indicators (`Options.RiskLoader`)**: Opt-in 3-stage mode (`riskModeOff` → `riskModeBadge` → `riskModeFull`) toggled via `c` in the Tree pane, defaulting to `Off` so startup incurs zero history-walk cost and existing Tree/right-pane layout and 6-field `s` sort cycle remain unchanged. First activation launches `RiskLoader` asynchronously and caches results via `riskLoadedMsg` (silently caching if toggled back `Off` mid-flight, re-sorting automatically when active and `SortField` is `risk` or `commits` while preserving the selected node path). While active, displays `[!]` (HIGH) and `[~]` (MED) badges in the Tree pane (plus `Nc/Na` counts in `Badge+Churn` mode), reserves a 5th right-pane header line (`detailHeaderLineCountForHeight` / `showRiskHeaderLineForHeight`) when `contentHeight > 5`, renders risk/churn summaries and `Top Risk Files` in directory views, and appends `risk` / `commits` to the `s` sort cycle (resetting to `added` when toggled `Off`). The `?` help modal provides a fixed-size connected-tab overlay (`1 Keybindings` ⇄ `2 Risk Scoring`, switched via `Tab`/`Shift+Tab`/`←`/`→`/`h`/`l`/`1`/`2`) summarizing the scoring rules alongside [tui-risk-guide.md](tui-risk-guide.md). Safe plain-tail truncation prevents splitting ANSI escapes, and `--no-color` omits all ANSI styling.
-  - **Single-Commit Drill-Down (`Options.CommitFilesLoader` / `Options.CommitPatchLoader`)**: Pressing `Enter` on any committed line in `focusDetail` (`l`/`L` Log, Blame, or Diff with loaded blame) switches into an isolated `commitDrillState` (`pkg/tui/commit_drill.go`) backed by lazy, mutex-guarded `gitutil.CommitDiffProvider` (`pkg/gitutil/commit_diff.go`, reusing `diffTreesForFile` from `filediff.go`). Shows a repository-wide, fully-expanded `Commit Files` tree with `[A]`/`[M]`/`[D]`/`[B]` badges (propagated via `FileDiff.Status` / `TreeNode.Status`) on the left and commit metadata/message or single-commit unified diff (with hunk navigation and incremental search) on the right, using session caches and sequence counters. Exiting via `Backspace` or left-pane `Esc` discards `m.drill` and restores the main view losslessly.
+  - **Churn / Author Risk Indicators (`Options.RiskLoader(ctx)`)**: Opt-in 3-stage mode (`riskModeOff` → `riskModeBadge` → `riskModeFull`) toggled via `c` in the Tree pane, defaulting to `Off` so startup incurs zero history-walk cost and existing Tree/right-pane layout and 6-field `s` sort cycle remain unchanged. First activation launches `RiskLoader` asynchronously (canceled on `q`/`Ctrl+C`/exit without polluting `riskLoaded`/`riskErr`, kept running across commit drill-down and `c` toggle-off because `cancelViewLoads()` excludes `invalidateRiskLoad()`) and caches results via `riskLoadedMsg`. While active, displays `[!]` (HIGH) and `[~]` (MED) badges in the Tree pane (plus `Nc/Na` counts in `Badge+Churn` mode), reserves a 5th right-pane header line (`detailHeaderLineCountForHeight` / `showRiskHeaderLineForHeight`) when `contentHeight > 5`, renders risk/churn summaries and `Top Risk Files` in directory views, and appends `risk` / `commits` to the `s` sort cycle (resetting to `added` when toggled `Off`). The `?` help modal provides a fixed-size connected-tab overlay (`1 Keybindings` ⇄ `2 Risk Scoring`, switched via `Tab`/`Shift+Tab`/`←`/`→`/`h`/`l`/`1`/`2`) summarizing the scoring rules alongside [tui-risk-guide.md](tui-risk-guide.md). Safe plain-tail truncation prevents splitting ANSI escapes, and `--no-color` omits all ANSI styling.
+  - **Single-Commit Drill-Down (`Options.CommitFilesLoader(ctx, hash)` / `Options.CommitPatchLoader(ctx, hash, path, ignoreWhitespace)`)**: Pressing `Enter` on any committed line in `focusDetail` (`l`/`L` Log, Blame, or Diff with loaded blame) switches into an isolated `commitDrillState` (`pkg/tui/commit_drill.go`) backed by lock-free `gitutil.CommitDiffProvider` (`pkg/gitutil/commit_diff.go`, reusing `loadCommitFilePatchCLI` from `filediff.go`). Tracks independent `filesCancel` and `patchCancel` handles canceled on exit, re-enter of another commit, file switch, `w` toggle, and `q`/`Ctrl+C`/quit without polluting `commitDrillCache`/`commitPatchCache` on cancellation. Shows a repository-wide, fully-expanded `Commit Files` tree with `[A]`/`[M]`/`[D]`/`[B]` badges (propagated via `FileDiff.Status` / `TreeNode.Status`) on the left and commit metadata/message or single-commit unified diff (with hunk navigation and incremental search) on the right, using session caches and sequence counters. Exiting via `Backspace` or left-pane `Esc` discards `m.drill`, resumes any uncached main diff load, and restores the main view losslessly.
   - **Release Summary Dashboard & Author Filter (`S` key)**: Implemented in `pkg/tui/summary_modal.go` and `pkg/model/summary.go`, sharing `renderModalTabBar` with the `?` Help modal. `1 Overview` computes status breakdown, domain balance (`ClassifyFileDomain`), and top 5 directories instantly from `TreeReport`; `2 Authors` reuses `RiskProvider`'s single-pass `RiskReport.Authors` cache (without enabling `riskMode`) and supports `Enter` author filtering combined with `/` path filtering and `t` threshold filtering (`Esc` unwinds path filter → author filter → threshold filter).
-  - **Whitespace-Ignore Toggle (`w`) & Threshold Filter (`t`)**: `Options.DiffLoaderWithOptions` / `Options.CommitPatchLoaderWithOptions` back the `w` toggle with separate session caches (`diffCacheIgnoreWS` / `commitPatchKey.ignoreWhitespace`), stale-response guards, and drill-down inheritance/restoration. `thresholdMode` (`Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L`) filters leaf nodes in `rebuildVisibleNodes()` via `nodeMatchesActiveFiltersWithThreshold` without altering aggregated totals or auto-expanding directories, reporting hidden counts via `countThresholdHiddenFiles`.
+  - **Whitespace-Ignore Toggle (`w`) & Threshold Filter (`t`)**: Unified `Options.DiffLoader` / `Options.CommitPatchLoader` always support `ignoreWhitespace` (backing the `w` toggle with separate session caches `diffCacheIgnoreWS` / `commitPatchKey.ignoreWhitespace`, cancellation, stale-response guards, and drill-down inheritance/restoration). `thresholdMode` (`Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L`) filters leaf nodes in `rebuildVisibleNodes()` via single-pass `evaluateTreeFilters` (matching the standalone reference helpers `nodeMatchesActiveFiltersWithThreshold` / `countThresholdHiddenFiles`) without altering aggregated totals or auto-expanding directories, reporting hidden counts via the single-pass result.
+  - **External Context Lifecycle (`tui.Run(ctx, report, opts)`)**: Accepts `ctx context.Context`, assigns `AppModel.baseCtx = ctx`, and passes `tea.WithContext(ctx)` (plus optional `Stdin`/`Stdout`) to Bubble Tea so external `SIGINT`/`SIGTERM` cleanly terminates the program (returning an error wrapping `context.Canceled`/`context.DeadlineExceeded` for Exit Code `130` in `main.go`) and cancels all in-flight loader contexts.
   - **Two-Row Footer (`pkg/tui/footer.go`)**: Renders a fixed 2-row footer across main, drill-down, and `/` input views (Row 1 status bar using `statusBarStyle`; Row 2 priority-fitted keybinding bar using `keyHintBarStyle` via `formatKeyHintRow` with right-pinned `[?] Help  [q] Quit` / `[Ctrl+C] Quit` and whole-item omission on narrow terminals). `adjustScroll()` computes visible rows from `paneDimensions()` so scroll tracking aligns with the rendered tree height.
 
 ---
@@ -305,14 +315,14 @@ sequenceDiagram
     participant Fmt as pkg/formatter
 
     User->>Main: Execute git-dirstat [OPTIONS] [ARGS]
-    Main->>Cmd: Execute()
+    Main->>Cmd: ExecuteContext(ctx) (signal.NotifyContext)
     Cmd->>Cmd: ParseAndValidate()
     alt Invalid Arguments or Conflicting Flags
         Cmd-->>Main: ExitCodeError (Code: 2)
         Main->>User: Output to stderr & os.Exit(2)
     end
 
-    Cmd->>Git: OpenRepository() (discover .git)
+    Cmd->>Git: OpenRepository(ctx, cwd) (discover .git, cache HeadHash)
     alt Repository Not Found or Empty Repo
         Git-->>Main: ExitCodeError (Code: 1)
         Main->>User: Output to stderr & os.Exit(1)
@@ -324,7 +334,7 @@ sequenceDiagram
         Main->>User: Output to stderr & os.Exit(2)
     end
 
-    Cmd->>Git: ResolveCommits() (resolve refs & merge base)
+    Cmd->>Git: ResolveCommits(ctx, repoCtx, opts) (reuse HeadHash, resolve refs & merge base)
     alt Broken Ref or No Merge Base in 3-dot Range
         Git-->>Main: ExitCodeError (Code: 1)
         Main->>User: Output to stderr & os.Exit(1)
@@ -336,18 +346,18 @@ sequenceDiagram
     Agg-->>Cmd: pathFilter
 
     alt Zero Arguments (Working Tree vs HEAD)
-        Cmd->>Git: DiffWorkingTreeStream(repo, headCommit, repoRoot, DiffOptions{PathFilter, Workers}, agg.Consume)
+        Cmd->>Git: DiffWorkingTreeStream(ctx, repoCtx, headHash, DiffOptions{PathFilter}, agg.Consume)
     else 1-2 Commit Arguments (Commit vs Commit)
-        Cmd->>Git: DiffCommitsStream(fromCommit, toCommit, DiffOptions{PathFilter, Workers}, agg.Consume)
+        Cmd->>Git: DiffCommitsStream(ctx, repoCtx, fromHash, toHash, DiffOptions{PathFilter}, agg.Consume)
     end
 
-    loop For each changed file
-        Git->>Fltr: ShouldProcessChange(from, to)
+    loop For each --raw --numstat -z record (optional -- <targetPrefix>)
+        Git->>Git: parseGitRawNumstatZStream (zero patch generation)
+        Git->>Fltr: ShouldProcess(d.Path)
         alt Out of Target or Excluded
-            Git->>Git: Skip patch computation (0 diff CPU/RAM)
+            Git->>Git: Discard record immediately
         else Relevant File
-            Git->>Git: Compute single file patch / stream count lines
-            Git->>Agg: consumer(model.FileDiff) (immediate patch GC)
+            Git->>Agg: consumer(model.FileDiff)
             Agg->>Agg: Bucket metrics accumulation
         end
     end
@@ -373,7 +383,8 @@ Following POSIX conventions and Section 7 of the specification, errors are stric
 | :---: | :--- | :--- | :--- |
 | `0` | **Success** | Successful execution (including zero diffs found). | `os.Exit(0)` |
 | `1` | **Git / Runtime Error** | - `.git` repository directory not found<br>- Repository has no commits yet<br>- Unresolvable commit hash, broken tag/branch<br>- No common ancestor in three-dot range | `model.NewRuntimeError(format, ...)` |
-| `2` | **User Input Error** | - `--depth < 1` or `--workers < 0`<br>- Invalid `--sort` or `--format` options<br>- Malformed range syntax (e.g., `....`)<br>- Combining range notation with additional commits<br>- Conflicting `-t` and `-- <path>`<br>- Unreadable exclude pattern file (`--exclude-from` or `<repo-root>/.git-dirstat-ignore`)<br>- Running interactive TUI in a non-terminal environment<br>- `churn` input errors (`--top < 0`, `--max-count < 0`, invalid `--since`/`--until`, >1 positional revision arg)<br>- Unrecognized flags (Cobra/pflag errors) | `model.NewInputError(format, ...)` |
+| `2` | **User Input Error** | - `--depth < 1`<br>- Invalid `--sort` or `--format` options<br>- Malformed range syntax (e.g., `....`)<br>- Combining range notation with additional commits<br>- Conflicting `-t` and `-- <path>`<br>- Unreadable exclude pattern file (`--exclude-from` or `<repo-root>/.git-dirstat-ignore`)<br>- Running interactive TUI in a non-terminal environment<br>- `churn` input errors (`--top < 0`, `--max-count < 0`, invalid `--since`/`--until`, >1 positional revision arg)<br>- Unrecognized flags (Cobra/pflag errors) | `model.NewInputError(format, ...)` |
+| `130` | **Interrupted / Canceled** | - `SIGINT` / `SIGTERM` or context cancellation/deadline during execution (empty `stderr`) | `main.go` `run(ctx, ...)` |
 
 - All error messages are written exclusively to `os.Stderr`.
 - Cobra's `SilenceErrors: true` and `SilenceUsage: true` are configured so that `main.go` acts as the single source of truth for error reporting and exit code dispatching.
@@ -384,18 +395,20 @@ Following POSIX conventions and Section 7 of the specification, errors are stric
 
 ### 6.1 Test Levels
 1. **Unit Testing**:
-   - `cmd/`: `args_test.go`, `root_test.go`, `churn_test.go`, `tui_test.go` — validates positional argument permutations, range shorthands, flag validations, version resolution, exclude file loading, TUI wiring, and exit code 2 enforcement.
+   - `main_test.go`: verifies exit code mapping (`0`/`1`/`2`/`130`), `nil` context normalization, and non-masking of unrelated input errors.
+   - `cmd/`: `args_test.go`, `root_test.go`, `churn_test.go`, `tui_test.go` — validates positional argument permutations, range shorthands, flag validations, version resolution, exclude file loading, `context.Context` cancellation, TUI wiring, and exit code 2 enforcement.
    - `pkg/filter/`: `filter_test.go` — verifies `.gitignore`-compatible matching, negation rules, escaping, and pattern file loading.
    - `pkg/model/`: `errors_test.go`, `risk_test.go`, `summary_test.go` — tests exit-code error contracts, commit subject classification, risk scoring, domain classification, and release summary building.
-   - `pkg/gitutil/`: `gitutil_test.go`, `diff_workingtree_test.go`, `binary_test.go`, `binary_compare_test.go`, `streaming_test.go`, `resolver_additional_test.go`, `resolver_range_test.go`, `filediff_test.go`, `blame_test.go`, `log_test.go`, `risk_test.go`, `commit_diff_test.go`, `walker_test.go` — exercises repository opening, empty repos, revision/range resolution, comparison-range formatting, binary/streaming/concurrent diffs, whitespace-ignored diffs, blame alignment, path logs, risk analysis, single-commit drill-down, and history walking.
+   - `pkg/gitutil/`: `testhelper_test.go`, `gitcli_test.go`, `repo_test.go`, `resolver_test.go`, `resolver_range_test.go`, `diff_test.go`, `diff_workingtree_test.go`, `filediff_test.go`, `commit_diff_test.go`, `blame_test.go`, `log_test.go`, `risk_test.go`, `walker_test.go`, `worktree_integration_test.go`, `providers_common_test.go` — uses `TestMain` template repositories, `fastImportTestRepo`, and `t.Parallel()` on env-free tests to exercise repository opening (standard, linked worktree, bare hub, `.git/`, `.git/worktrees/<name>/`, `core.worktree`/submodule subdir safety, bogus `GIT_*` env isolation), startup `git` invocation deduplication, git CLI helpers (`gitTargetPathspec`), revision/range resolution, comparison-range formatting, merge-base and tag lookup, binary/streaming diffs, `-t <target>` pathspec pushdown & fallback, mode-only changes, special/Unicode/tab/quoted paths, whitespace-ignored diffs, blame alignment, path logs, risk analysis, single-commit drill-down, history walking (including Git `< 2.31` fallback and `--full-history` under `-s ours` merges), context cancellation, and concurrent `Load`+`Close` race safety.
    - `pkg/aggregator/`: `aggregator_test.go`, `tree_test.go`, `tree_status_test.go`, `churn_aggregator_test.go` — verifies depth slicing, root file bucketization, tree status propagation, churn accumulation, and deterministic sorting with tie-breaking.
    - `pkg/formatter/`: `formatter_test.go`, `table_additional_test.go`, `markdown_test.go`, `tree_test.go`, `churn_test.go` — asserts output layout across Table, JSON, CSV, TSV, Markdown, Tree, and Churn formats.
-   - `pkg/tui/`: `app_test.go`, `commit_drill_test.go`, `summary_modal_test.go`, `diff_ws_threshold_test.go`, `footer_test.go` — tests interactive tree navigation, diff/blame/log rendering, right-pane search, risk mode, commit drill-down, summary modal, whitespace-ignore/threshold toggles, and responsive two-row footer rendering.
-2. **Integration Testing (`test/e2e_test.go`, `test/churn_e2e_test.go`, `test/tree_e2e_test.go`)**:
-   - Creates isolated Git repositories on disk to test real Git workflows: branch creation, three-dot range merge bases, staged/unstaged changes, untracked exclusion, and CLI exit codes.
-   - `test/churn_e2e_test.go`: Verifies historical commit walks, `--since` / `--until` filters, and hotspot metric correctness.
+   - `pkg/tui/`: `app_test.go`, `cancel_context_test.go`, `commit_drill_test.go`, `detail_viewport_test.go`, `summary_modal_test.go`, `diff_ws_threshold_test.go`, `footer_test.go` — tests interactive tree navigation, diff/blame/log rendering, virtualized viewport rendering, context cancellation across all 7 loaders and `tui.Run(ctx, ...)`, right-pane search, risk mode, commit drill-down, summary modal, whitespace-ignore/threshold toggles, and responsive two-row footer rendering.
+2. **Integration Testing (`test/e2e_test.go`, `test/churn_e2e_test.go`, `test/tree_e2e_test.go`, `test/signal_unix_test.go`)**:
+   - Uses a shared binary (`sharedTestBinPath`) and template repository in `TestMain` with `c.Dir = dir` (`os.Chdir`-free) and parallel execution to test real Git workflows: branch creation, three-dot range merge bases, staged/unstaged changes, untracked exclusion, `-t <target>` pathspec pushdown combined with `.git-dirstat-ignore`/`-e` negation, and CLI exit codes.
+   - `test/churn_e2e_test.go`: Verifies historical commit walks, `--since` / `--until` filters, `-t <target>` pathspec pushdown, `-n` latest-N contract, merge commits, and hotspot metric correctness.
    - `test/tree_e2e_test.go`: Verifies hierarchical ASCII/Unicode branch line generation and recursive depth rendering.
+   - `test/signal_unix_test.go` (`//go:build unix`): Verifies `SIGINT` / `SIGTERM` cancellation produces Exit Code `130` with empty stdout/stderr.
 
 ### 6.2 Resource & Concurrency Safety
-- File descriptors (`io.ReadCloser`) in diff extraction are explicitly closed upon completion to guarantee zero resource leakage even in large repositories.
-- Memory consumption is controlled by streaming diff chunks and avoiding duplicate object tree loads.
+- Subprocess stdout pipes in `runGitCommandWithStreamExec` are always canceled on early stop/error, drained/closed, and reaped via `cmd.Wait()` so no zombie processes or leaked pipes remain.
+- Memory consumption is controlled by streaming machine-readable `git` CLI records (`--raw --numstat -z`, `--name-only`, `-z --format=...`) with bounded line buffers and zero patch/object-tree heap expansion.

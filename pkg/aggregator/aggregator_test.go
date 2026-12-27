@@ -1,7 +1,11 @@
 package aggregator
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
@@ -393,4 +397,97 @@ func TestAggregator_PercentZeroChanges(t *testing.T) {
 	if report.Entries[0].Percent != 0.0 {
 		t.Errorf("expected 0.0%% on zero total changes, got %f", report.Entries[0].Percent)
 	}
+}
+
+func TestNormalizeTarget_SymlinkAndDotPrefix(t *testing.T) {
+	base := t.TempDir()
+	realRepo := filepath.Join(base, "real-repo")
+	subDir := filepath.Join(realRepo, "pkg", "sub")
+	dotDir := filepath.Join(realRepo, "..cache")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{subDir, dotDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	t.Run("dot-prefixed dir inside repo is not treated as escaping", func(t *testing.T) {
+		norm, disp, err := NormalizeTarget(realRepo, realRepo, "..cache")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if norm != "..cache/" || disp != "..cache/" {
+			t.Errorf("got (%q, %q), want (\"..cache/\", \"..cache/\")", norm, disp)
+		}
+	})
+
+	t.Run("target genuinely outside repo fails", func(t *testing.T) {
+		_, _, err := NormalizeTarget(realRepo, realRepo, outsideDir)
+		if err == nil || !strings.Contains(err.Error(), "outside repository root") {
+			t.Fatalf("expected outside repository root error, got %v", err)
+		}
+	})
+
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks may require elevated privileges on Windows")
+	}
+	linkRepo := filepath.Join(base, "link-repo")
+	if err := os.Symlink(realRepo, linkRepo); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	evalRepo, err := filepath.EvalSymlinks(realRepo)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(realRepo): %v", err)
+	}
+
+	t.Run("symlinked cwd root matches resolved repoRoot", func(t *testing.T) {
+		norm, disp, err := NormalizeTarget(evalRepo, linkRepo, ".")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if norm != "." || disp != "." {
+			t.Errorf("got (%q, %q), want (\".\", \".\")", norm, disp)
+		}
+	})
+
+	t.Run("symlinked cwd subdirectory matches resolved repoRoot", func(t *testing.T) {
+		norm, disp, err := NormalizeTarget(evalRepo, filepath.Join(linkRepo, "pkg"), "sub")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if norm != "pkg/sub/" || disp != "pkg/sub/" {
+			t.Errorf("got (%q, %q), want (\"pkg/sub/\", \"pkg/sub/\")", norm, disp)
+		}
+	})
+
+	t.Run("non-existent target under symlinked cwd resolves via longest existing prefix", func(t *testing.T) {
+		norm, disp, err := NormalizeTarget(evalRepo, linkRepo, "deleted/nested/dir")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if norm != "deleted/nested/dir/" || disp != "deleted/nested/dir/" {
+			t.Errorf("got (%q, %q), want (\"deleted/nested/dir/\", \"deleted/nested/dir/\")", norm, disp)
+		}
+	})
+
+	t.Run("outside target under symlinked cwd still fails", func(t *testing.T) {
+		_, _, err := NormalizeTarget(evalRepo, linkRepo, "../outside")
+		if err == nil || !strings.Contains(err.Error(), "outside repository root") {
+			t.Fatalf("expected outside repository root error, got %v", err)
+		}
+	})
+
+	t.Run("symlink inside repo keeps lexical repo-relative target path", func(t *testing.T) {
+		escapeLink := filepath.Join(realRepo, "escape")
+		if err := os.Symlink(outsideDir, escapeLink); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+		norm, disp, err := NormalizeTarget(evalRepo, evalRepo, "escape/sub")
+		if err != nil {
+			t.Fatalf("unexpected error for symlink path inside repo: %v", err)
+		}
+		if norm != "escape/sub/" || disp != "escape/sub/" {
+			t.Errorf("got (%q, %q), want (\"escape/sub/\", \"escape/sub/\")", norm, disp)
+		}
+	})
 }

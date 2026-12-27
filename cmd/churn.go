@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"regexp"
@@ -8,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/aggregator"
 	"github.com/sakurahilljp/git-dirstat/pkg/filter"
 	"github.com/sakurahilljp/git-dirstat/pkg/formatter"
@@ -52,6 +52,10 @@ Examples:
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
 			cfg, err := parseAndValidateChurn(cmd, args)
 			if err != nil {
 				return err
@@ -62,7 +66,7 @@ Examples:
 				return model.NewRuntimeError("failed to get current working directory: %w", err)
 			}
 
-			repoCtx, err := gitutil.OpenRepository(cwd)
+			repoCtx, err := gitutil.OpenRepository(ctx, cwd)
 			if err != nil {
 				return err
 			}
@@ -100,7 +104,7 @@ Examples:
 
 			pathFilter := agg.PathFilter()
 
-			err = gitutil.WalkCommitHistoryStream(repoCtx.Repo, gitutil.ChurnWalkOptions{
+			err = gitutil.WalkCommitHistoryStream(ctx, repoCtx, gitutil.ChurnWalkOptions{
 				CommitRange: cfg.CommitRange,
 				Since:       cfg.Since,
 				Until:       cfg.Until,
@@ -108,8 +112,8 @@ Examples:
 				NoMerges:    cfg.NoMerges,
 				FirstParent: cfg.FirstParent,
 				Fast:        cfg.Fast,
-			}, pathFilter, func(commit *object.Commit, diffs []model.FileDiff) error {
-				return agg.ConsumeCommit(commit.Hash.String(), diffs)
+			}, pathFilter, func(commitHash string, diffs []model.FileDiff) error {
+				return agg.ConsumeCommit(commitHash, diffs)
 			})
 			if err != nil {
 				return err
@@ -117,6 +121,10 @@ Examples:
 
 			report, err := agg.Result()
 			if err != nil {
+				return err
+			}
+
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 

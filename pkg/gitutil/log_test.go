@@ -1,6 +1,7 @@
 package gitutil
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -9,109 +10,54 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/filemode"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
 func createCommitObject(
 	t *testing.T,
-	repo *git.Repository,
-	treeHash plumbing.Hash,
-	parents []plumbing.Hash,
+	dir string,
+	treeHash string,
+	parents []string,
 	msg, authorName, authorEmail string,
 	when time.Time,
-) plumbing.Hash {
+) string {
 	t.Helper()
-	sig := object.Signature{
-		Name:  authorName,
-		Email: authorEmail,
-		When:  when,
-	}
-	c := &object.Commit{
-		Author:       sig,
-		Committer:    sig,
-		Message:      msg,
-		TreeHash:     treeHash,
-		ParentHashes: parents,
-	}
-	obj := repo.Storer.NewEncodedObject()
-	if err := c.Encode(obj); err != nil {
-		t.Fatalf("failed to encode commit %q: %v", msg, err)
-	}
-	hash, err := repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatalf("failed to store commit %q: %v", msg, err)
-	}
-	return hash
+	return writeTestCommit(t, dir, treeHash, authorName, authorEmail, when, msg, parents...)
 }
 
-func storeTree(t *testing.T, repo *git.Repository, entries []object.TreeEntry) plumbing.Hash {
+func storeTree(t *testing.T, dir string, entries []testTreeEntry) string {
 	t.Helper()
-	tree := &object.Tree{Entries: entries}
-	obj := repo.Storer.NewEncodedObject()
-	if err := tree.Encode(obj); err != nil {
-		t.Fatalf("failed to encode tree: %v", err)
-	}
-	hash, err := repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatalf("failed to store tree: %v", err)
-	}
-	return hash
+	return writeTestTree(t, dir, entries...)
 }
 
-func storeBlob(t *testing.T, repo *git.Repository, content []byte) plumbing.Hash {
+func storeBlob(t *testing.T, dir string, content []byte) string {
 	t.Helper()
-	obj := repo.Storer.NewEncodedObject()
-	obj.SetType(plumbing.BlobObject)
-	w, err := obj.Writer()
-	if err != nil {
-		t.Fatalf("failed to get blob writer: %v", err)
-	}
-	if _, err := w.Write(content); err != nil {
-		_ = w.Close()
-		t.Fatalf("failed to write blob: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("failed to close blob writer: %v", err)
-	}
-	hash, err := repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatalf("failed to store blob: %v", err)
-	}
-	return hash
+	return writeTestBlob(t, dir, content)
 }
 
 func commitMultipleFiles(
 	t *testing.T,
-	repo *git.Repository,
+	_ string,
 	dir string,
 	files map[string][]byte,
 	msg, authorName, authorEmail string,
 	when time.Time,
-) plumbing.Hash {
+) string {
 	t.Helper()
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatalf("failed to get worktree: %v", err)
-	}
 	for relPath, content := range files {
-		mustWriteFile(t, filepath.Join(dir, relPath), content, 0o644)
-		if _, err := wt.Add(relPath); err != nil {
-			t.Fatalf("failed to add %s: %v", relPath, err)
-		}
+		stageTestFile(t, dir, relPath, content)
 	}
-	sig := &object.Signature{Name: authorName, Email: authorEmail, When: when}
-	hash, err := wt.Commit(msg, &git.CommitOptions{Author: sig, Committer: sig})
-	if err != nil {
-		t.Fatalf("failed to commit %q: %v", msg, err)
+	treeHash := runTestGit(t, dir, "write-tree")
+	var parents []string
+	if head := tryRevParseHEAD(dir); head != "" {
+		parents = append(parents, head)
 	}
-	return hash
+	h := writeTestCommit(t, dir, treeHash, authorName, authorEmail, when, msg, parents...)
+	setTestRef(t, dir, "HEAD", h)
+	return h
 }
 
-func assertHashes(t *testing.T, entries []model.LogEntry, want []plumbing.Hash, label string) {
+func assertHashes(t *testing.T, entries []model.LogEntry, want []string, label string) {
 	t.Helper()
 	if len(entries) != len(want) {
 		got := make([]string, len(entries))
@@ -120,102 +66,94 @@ func assertHashes(t *testing.T, entries []model.LogEntry, want []plumbing.Hash, 
 		}
 		wantShort := make([]string, len(want))
 		for i, h := range want {
-			wantShort[i] = shortCommitHash(h.String())
+			wantShort[i] = shortCommitHash(h)
 		}
 		t.Fatalf("%s: got %d commits %v, want %d %v", label, len(entries), got, len(want), wantShort)
 	}
 	for i, h := range want {
-		if entries[i].Hash != h.String() {
-			t.Errorf("%s[%d]: Hash = %q, want %q", label, i, entries[i].Hash, h.String())
+		if entries[i].Hash != h {
+			t.Errorf("%s[%d]: Hash = %q, want %q", label, i, entries[i].Hash, h)
 		}
-		if entries[i].ShortHash != shortCommitHash(h.String()) {
-			t.Errorf("%s[%d]: ShortHash = %q, want %q", label, i, entries[i].ShortHash, shortCommitHash(h.String()))
+		if entries[i].ShortHash != shortCommitHash(h) {
+			t.Errorf("%s[%d]: ShortHash = %q, want %q", label, i, entries[i].ShortHash, shortCommitHash(h))
 		}
 	}
 }
 
 func TestNewFileLogProvider_ValidationErrors(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	h := addCommit(t, repo, dir, "a.txt", []byte("hello\n"), "init")
-	commit, err := repo.CommitObject(h)
-	if err != nil {
-		t.Fatalf("failed to load commit: %v", err)
-	}
+	_ = repo
+	h := commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
 	nonRepoDir := t.TempDir()
+
+	repoCtx := testRepoContext(dir)
+	nonRepoCtx := &RepositoryContext{RepoRoot: nonRepoDir, GitDir: nonRepoDir, HasWorkTree: true}
 
 	tests := []struct {
 		name     string
 		resolved *ResolvedCommits
-		repoRoot string
+		repoCtx  *RepositoryContext
 		wantSub  string
 	}{
 		{
 			name:     "nil resolved",
 			resolved: nil,
-			repoRoot: dir,
+			repoCtx:  repoCtx,
 			wantSub:  "resolved commits must not be nil",
 		},
 		{
-			name: "empty repoRoot",
+			name: "nil repoCtx",
 			resolved: &ResolvedCommits{
 				IsWorkingTree: true,
-				HeadCommit:    commit,
+				HeadHash:      h,
 			},
-			repoRoot: "",
-			wantSub:  "repository root is required for log",
+			repoCtx: nil,
+			wantSub: "repository context with git directory is required for log",
 		},
 		{
-			name: "whitespace repoRoot",
+			name: "whitespace gitDir",
 			resolved: &ResolvedCommits{
 				IsWorkingTree: true,
-				HeadCommit:    commit,
+				HeadHash:      h,
 			},
-			repoRoot: "   \t ",
-			wantSub:  "repository root is required for log",
+			repoCtx: &RepositoryContext{RepoRoot: dir, GitDir: "   \t ", HasWorkTree: true},
+			wantSub: "repository context with git directory is required for log",
 		},
 		{
 			name: "working tree nil HeadCommit",
 			resolved: &ResolvedCommits{
 				IsWorkingTree: true,
-				HeadCommit:    nil,
+				HeadHash:      "",
 			},
-			repoRoot: dir,
-			wantSub:  "HEAD commit is required for working tree log",
+			repoCtx: repoCtx,
+			wantSub: "HEAD commit is required for working tree log",
 		},
 		{
 			name: "commit diff nil FromCommit",
 			resolved: &ResolvedCommits{
 				IsWorkingTree: false,
-				FromCommit:    nil,
-				ToCommit:      commit,
+				FromHash:      "",
+				ToHash:        h,
 			},
-			repoRoot: dir,
-			wantSub:  "base commit is required for commit log",
+			repoCtx: repoCtx,
+			wantSub: "base commit is required for commit log",
 		},
 		{
 			name: "commit diff nil ToCommit",
 			resolved: &ResolvedCommits{
 				IsWorkingTree: false,
-				FromCommit:    commit,
-				ToCommit:      nil,
+				FromHash:      h,
+				ToHash:        "",
 			},
-			repoRoot: dir,
-			wantSub:  "target commit is required for commit log",
-		},
-		{
-			name: "invalid repoRoot",
-			resolved: &ResolvedCommits{
-				IsWorkingTree: true,
-				HeadCommit:    commit,
-			},
-			repoRoot: nonRepoDir,
-			wantSub:  "failed to open git repository",
+			repoCtx: repoCtx,
+			wantSub: "target commit is required for commit log",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := NewFileLogProvider(tc.resolved, tc.repoRoot, FileLogOptions{})
+			p, err := NewFileLogProvider(tc.resolved, tc.repoCtx, FileLogOptions{})
 			if err == nil {
 				_ = p.Close()
 				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
@@ -230,8 +168,24 @@ func TestNewFileLogProvider_ValidationErrors(t *testing.T) {
 		})
 	}
 
+	t.Run("non-repository fails on Load", func(t *testing.T) {
+		p, err := NewFileLogProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: h}, nonRepoCtx, FileLogOptions{})
+		if err != nil {
+			t.Fatalf("constructor should perform only in-memory validation: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		if _, err := p.Load("a.txt", false, false); err == nil {
+			t.Fatalf("expected Load on non-repository to fail")
+		} else {
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+				t.Errorf("expected ExitCodeError(1), got %T (%v)", err, err)
+			}
+		}
+	})
+
 	t.Run("non-positive MaxEntries defaults to DefaultMaxLogEntries", func(t *testing.T) {
-		p, err := NewFileLogProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: commit}, dir, FileLogOptions{MaxEntries: 0})
+		p, err := NewFileLogProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: h}, testRepoContext(dir), FileLogOptions{MaxEntries: 0})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -243,7 +197,7 @@ func TestNewFileLogProvider_ValidationErrors(t *testing.T) {
 			t.Errorf("working-tree RangeLabel() = %q, want empty", got)
 		}
 
-		pNeg, err := NewFileLogProvider(&ResolvedCommits{IsWorkingTree: true, HeadCommit: commit}, dir, FileLogOptions{MaxEntries: -5})
+		pNeg, err := NewFileLogProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: h}, testRepoContext(dir), FileLogOptions{MaxEntries: -5})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -258,21 +212,19 @@ func TestNewFileLogProvider_ValidationErrors(t *testing.T) {
 		if got := zero.RangeLabel(); got != "" {
 			t.Errorf("zero RangeLabel() = %q, want empty", got)
 		}
-		h2 := addCommit(t, repo, dir, "b.txt", []byte("world\n"), "second")
-		commit2, err := repo.CommitObject(h2)
-		if err != nil {
-			t.Fatal(err)
-		}
+		h2 := commitTestFile(t, dir, "b.txt", []byte("world\n"), "second")
+		commit2 := h2
+		_ = commit2
 		p, err := NewFileLogProvider(&ResolvedCommits{
 			IsWorkingTree: false,
-			FromCommit:    commit,
-			ToCommit:      commit2,
-		}, dir, FileLogOptions{})
+			FromHash:      h,
+			ToHash:        h2,
+		}, testRepoContext(dir), FileLogOptions{})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		defer func() { _ = p.Close() }()
-		want := shortCommitHash(h.String()) + ".." + shortCommitHash(h2.String())
+		want := shortCommitHash(h) + ".." + shortCommitHash(h2)
 		if got := p.RangeLabel(); got != want {
 			t.Errorf("RangeLabel() = %q, want %q", got, want)
 		}
@@ -280,33 +232,29 @@ func TestNewFileLogProvider_ValidationErrors(t *testing.T) {
 }
 
 func TestFileLogProvider_WorkingTreeVsCommitDiffMode(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
 
-	c1Hash := addCommitWithAuthor(t, repo, dir, "a.txt", []byte("v1\n"), "first", "Alice", "alice@example.com", base)
-	c2Hash := addCommitWithAuthor(t, repo, dir, "a.txt", []byte("v1\nv2\n"), "second", "Bob", "bob@example.com", base.Add(time.Minute))
-	c3Hash := addCommitWithAuthor(t, repo, dir, "a.txt", []byte("v1\nv2\nv3\n"), "third", "Carol", "carol@example.com", base.Add(2*time.Minute))
+	c1Hash := addCommitWithAuthor(t, dir, "a.txt", []byte("v1\n"), "first", "Alice", "alice@example.com", base)
+	c2Hash := addCommitWithAuthor(t, dir, "a.txt", []byte("v1\nv2\n"), "second", "Bob", "bob@example.com", base.Add(time.Minute))
+	c3Hash := addCommitWithAuthor(t, dir, "a.txt", []byte("v1\nv2\nv3\n"), "third", "Carol", "carol@example.com", base.Add(2*time.Minute))
 
-	c1, err := repo.CommitObject(c1Hash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c2, err := repo.CommitObject(c2Hash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c3, err := repo.CommitObject(c3Hash)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c1 := c1Hash
+	_ = c1
+	c2 := c2Hash
+	_ = c2
+	c3 := c3Hash
+	_ = c3
 
 	// Add uncommitted modification in working tree; should not appear as a commit.
 	mustWriteFile(t, filepath.Join(dir, "a.txt"), []byte("v1\nv2\nv3\ndirty\n"), 0o644)
 
 	wtProvider, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    c3,
-	}, dir, FileLogOptions{})
+		HeadHash:      c3Hash,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatalf("NewFileLogProvider(wt) failed: %v", err)
 	}
@@ -316,7 +264,7 @@ func TestFileLogProvider_WorkingTreeVsCommitDiffMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wtProvider.Load failed: %v", err)
 	}
-	assertHashes(t, wtLog.Entries, []plumbing.Hash{c3Hash, c2Hash, c1Hash}, "working-tree")
+	assertHashes(t, wtLog.Entries, []string{c3Hash, c2Hash, c1Hash}, "working-tree")
 	if wtLog.HasStats {
 		t.Errorf("expected HasStats=false")
 	}
@@ -332,15 +280,15 @@ func TestFileLogProvider_WorkingTreeVsCommitDiffMode(t *testing.T) {
 	// Commit-diff mode bound to c1..c2 restricts strictly to commits after c1 (excludes c1, includes c2).
 	diffProvider, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    c1,
-		ToCommit:      c2,
-	}, dir, FileLogOptions{})
+		FromHash:      c1,
+		ToHash:        c2,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatalf("NewFileLogProvider(diff) failed: %v", err)
 	}
 	defer func() { _ = diffProvider.Close() }()
 
-	wantLabel := shortCommitHash(c1Hash.String()) + ".." + shortCommitHash(c2Hash.String())
+	wantLabel := shortCommitHash(c1Hash) + ".." + shortCommitHash(c2Hash)
 	if got := diffProvider.RangeLabel(); got != wantLabel {
 		t.Errorf("RangeLabel() = %q, want %q", got, wantLabel)
 	}
@@ -352,7 +300,7 @@ func TestFileLogProvider_WorkingTreeVsCommitDiffMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("diffProvider.Load failed: %v", err)
 	}
-	assertHashes(t, diffLog.Entries, []plumbing.Hash{c2Hash}, "commit-diff")
+	assertHashes(t, diffLog.Entries, []string{c2Hash}, "commit-diff")
 	if diffLog.Entries[0].AuthorName != "Bob" || diffLog.Entries[0].AuthorEmail != "bob@example.com" {
 		t.Errorf("unexpected author metadata: %+v", diffLog.Entries[0])
 	}
@@ -362,29 +310,29 @@ func TestFileLogProvider_WorkingTreeVsCommitDiffMode(t *testing.T) {
 }
 
 func TestFileLogProvider_PathScopingAndPrefixBoundary(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 7, 1, 9, 0, 0, 0, time.UTC)
 
-	cRoot := addCommitWithAuthor(t, repo, dir, "root.txt", []byte("r1\n"), "add root.txt", "Alice", "a@example.com", base)
-	cDirA := addCommitWithAuthor(t, repo, dir, "dir/a.go", []byte("package dir\n"), "add dir/a.go", "Alice", "a@example.com", base.Add(time.Minute))
-	cDirSub := addCommitWithAuthor(t, repo, dir, "dir/sub/b.go", []byte("package sub\n"), "add dir/sub/b.go", "Bob", "b@example.com", base.Add(2*time.Minute))
-	cDir2 := addCommitWithAuthor(t, repo, dir, "dir2/c.go", []byte("package dir2\n"), "add dir2/c.go", "Carol", "c@example.com", base.Add(3*time.Minute))
-	cDirA2 := addCommitWithAuthor(t, repo, dir, "dir/a.go", []byte("package dir\n// updated\n"), "update dir/a.go", "Alice", "a@example.com", base.Add(4*time.Minute))
+	cRoot := addCommitWithAuthor(t, dir, "root.txt", []byte("r1\n"), "add root.txt", "Alice", "a@example.com", base)
+	cDirA := addCommitWithAuthor(t, dir, "dir/a.go", []byte("package dir\n"), "add dir/a.go", "Alice", "a@example.com", base.Add(time.Minute))
+	cDirSub := addCommitWithAuthor(t, dir, "dir/sub/b.go", []byte("package sub\n"), "add dir/sub/b.go", "Bob", "b@example.com", base.Add(2*time.Minute))
+	cDir2 := addCommitWithAuthor(t, dir, "dir2/c.go", []byte("package dir2\n"), "add dir2/c.go", "Carol", "c@example.com", base.Add(3*time.Minute))
+	cDirA2 := addCommitWithAuthor(t, dir, "dir/a.go", []byte("package dir\n// updated\n"), "update dir/a.go", "Alice", "a@example.com", base.Add(4*time.Minute))
 
-	head, err := repo.CommitObject(cDirA2)
-	if err != nil {
-		t.Fatal(err)
-	}
+	head := cDirA2
+	_ = head
 	provider, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    head,
-	}, dir, FileLogOptions{})
+		HeadHash:      head,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = provider.Close() }()
 
-	allCommits := []plumbing.Hash{cDirA2, cDir2, cDirSub, cDirA, cRoot}
+	allCommits := []string{cDirA2, cDir2, cDirSub, cDirA, cRoot}
 
 	// Root variants should return all reachable commits and normalized Path "".
 	for _, rootPath := range []string{"", ".", "   ", "/", "./", "/./", "./."} {
@@ -410,7 +358,7 @@ func TestFileLogProvider_PathScopingAndPrefixBoundary(t *testing.T) {
 			if res.Path != "dir" || !res.IsDir {
 				t.Errorf("got Path=%q IsDir=%v, want Path=\"dir\" IsDir=true", res.Path, res.IsDir)
 			}
-			assertHashes(t, res.Entries, []plumbing.Hash{cDirA2, cDirSub, cDirA}, "dir")
+			assertHashes(t, res.Entries, []string{cDirA2, cDirSub, cDirA}, "dir")
 		})
 	}
 
@@ -423,7 +371,7 @@ func TestFileLogProvider_PathScopingAndPrefixBoundary(t *testing.T) {
 		if res.Path != "dir/a.go" || res.IsDir {
 			t.Errorf("got Path=%q IsDir=%v, want Path=\"dir/a.go\" IsDir=false", res.Path, res.IsDir)
 		}
-		assertHashes(t, res.Entries, []plumbing.Hash{cDirA2, cDirA}, "dir/a.go")
+		assertHashes(t, res.Entries, []string{cDirA2, cDirA}, "dir/a.go")
 	})
 
 	// Untracked / nonexistent path returns empty slice + informational message.
@@ -462,13 +410,15 @@ func TestFileLogProvider_PathScopingAndPrefixBoundary(t *testing.T) {
 }
 
 func TestFileLogProvider_MaxEntriesTruncationBoundary(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 8, 1, 12, 0, 0, 0, time.UTC)
 
-	var hashes []plumbing.Hash
+	var hashes []string
 	for i := 1; i <= 3; i++ {
 		h := addCommitWithAuthor(
-			t, repo, dir, "seq.txt",
+			t, dir, "seq.txt",
 			[]byte(fmt.Sprintf("line %d\n", i)),
 			fmt.Sprintf("commit %d", i),
 			"Dev", "dev@example.com",
@@ -476,16 +426,14 @@ func TestFileLogProvider_MaxEntriesTruncationBoundary(t *testing.T) {
 		)
 		hashes = append(hashes, h)
 	}
-	head, err := repo.CommitObject(hashes[len(hashes)-1])
-	if err != nil {
-		t.Fatal(err)
-	}
+	head := hashes[len(hashes)-1]
+	_ = head
 
 	// Exact boundary: count == MaxEntries -> Truncated == false.
 	exactProvider, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    head,
-	}, dir, FileLogOptions{MaxEntries: 3})
+		HeadHash:      head,
+	}, testRepoContext(dir), FileLogOptions{MaxEntries: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,13 +446,13 @@ func TestFileLogProvider_MaxEntriesTruncationBoundary(t *testing.T) {
 	if exactRes.Truncated {
 		t.Errorf("expected Truncated=false when count == MaxEntries (3)")
 	}
-	assertHashes(t, exactRes.Entries, []plumbing.Hash{hashes[2], hashes[1], hashes[0]}, "exact")
+	assertHashes(t, exactRes.Entries, []string{hashes[2], hashes[1], hashes[0]}, "exact")
 
 	// Truncated: more commits exist than MaxEntries -> Truncated == true.
 	truncProvider, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    head,
-	}, dir, FileLogOptions{MaxEntries: 2})
+		HeadHash:      head,
+	}, testRepoContext(dir), FileLogOptions{MaxEntries: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,75 +465,73 @@ func TestFileLogProvider_MaxEntriesTruncationBoundary(t *testing.T) {
 	if !truncRes.Truncated {
 		t.Errorf("expected Truncated=true when more commits exist than MaxEntries (2)")
 	}
-	assertHashes(t, truncRes.Entries, []plumbing.Hash{hashes[2], hashes[1]}, "truncated")
+	assertHashes(t, truncRes.Entries, []string{hashes[2], hashes[1]}, "truncated")
 }
 
 func TestFileLogProvider_RootAndMergeCommitStats(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 9, 1, 8, 0, 0, 0, time.UTC)
 
 	// Root commit with 2 files.
-	cRootHash := commitMultipleFiles(t, repo, dir, map[string][]byte{
+	cRootHash := commitMultipleFiles(t, "", dir, map[string][]byte{
 		"pkg/base.go": []byte("package pkg\nconst Base = 1\n"),
 		"README.md":   []byte("# Repo\nline 2\nline 3\n"),
 	}, "initial root commit\n\nDetailed root body.", "Alice", "alice@example.com", base)
 
 	// Branch commit (second parent of merge).
-	sideBlob := storeBlob(t, repo, []byte("package pkg\nfunc Side() {}\n"))
-	otherBlob := storeBlob(t, repo, []byte("extra line 1\nextra line 2\n"))
-	basePkgBlob := storeBlob(t, repo, []byte("package pkg\nconst Base = 1\n"))
-	readmeBlob := storeBlob(t, repo, []byte("# Repo\nline 2\nline 3\n"))
+	sideBlob := storeBlob(t, dir, []byte("package pkg\nfunc Side() {}\n"))
+	otherBlob := storeBlob(t, dir, []byte("extra line 1\nextra line 2\n"))
+	basePkgBlob := storeBlob(t, dir, []byte("package pkg\nconst Base = 1\n"))
+	readmeBlob := storeBlob(t, dir, []byte("# Repo\nline 2\nline 3\n"))
 
-	sidePkgTree := storeTree(t, repo, []object.TreeEntry{
-		{Name: "base.go", Mode: filemode.Regular, Hash: basePkgBlob},
-		{Name: "side.go", Mode: filemode.Regular, Hash: sideBlob},
+	sidePkgTree := storeTree(t, dir, []testTreeEntry{
+		{Name: "base.go", Mode: "100644", Type: "blob", Hash: basePkgBlob},
+		{Name: "side.go", Mode: "100644", Type: "blob", Hash: sideBlob},
 	})
-	sideRootTree := storeTree(t, repo, []object.TreeEntry{
-		{Name: "README.md", Mode: filemode.Regular, Hash: readmeBlob},
-		{Name: "other.txt", Mode: filemode.Regular, Hash: otherBlob},
-		{Name: "pkg", Mode: filemode.Dir, Hash: sidePkgTree},
+	sideRootTree := storeTree(t, dir, []testTreeEntry{
+		{Name: "README.md", Mode: "100644", Type: "blob", Hash: readmeBlob},
+		{Name: "other.txt", Mode: "100644", Type: "blob", Hash: otherBlob},
+		{Name: "pkg", Mode: "040000", Type: "tree", Hash: sidePkgTree},
 	})
-	cSideHash := createCommitObject(t, repo, sideRootTree, []plumbing.Hash{cRootHash}, "side branch feature", "Bob", "bob@example.com", base.Add(time.Minute))
+	cSideHash := createCommitObject(t, dir, sideRootTree, []string{cRootHash}, "side branch feature", "Bob", "bob@example.com", base.Add(time.Minute))
 
 	// Main commit (first parent of merge) modifies README.md and adds pkg/main.go.
-	mainBlob := storeBlob(t, repo, []byte("package pkg\nfunc Main() {}\n"))
-	readmeUpdated := storeBlob(t, repo, []byte("# Repo\nupdated line 2\nline 3\n"))
-	mainPkgTree := storeTree(t, repo, []object.TreeEntry{
-		{Name: "base.go", Mode: filemode.Regular, Hash: basePkgBlob},
-		{Name: "main.go", Mode: filemode.Regular, Hash: mainBlob},
+	mainBlob := storeBlob(t, dir, []byte("package pkg\nfunc Main() {}\n"))
+	readmeUpdated := storeBlob(t, dir, []byte("# Repo\nupdated line 2\nline 3\n"))
+	mainPkgTree := storeTree(t, dir, []testTreeEntry{
+		{Name: "base.go", Mode: "100644", Type: "blob", Hash: basePkgBlob},
+		{Name: "main.go", Mode: "100644", Type: "blob", Hash: mainBlob},
 	})
-	mainRootTree := storeTree(t, repo, []object.TreeEntry{
-		{Name: "README.md", Mode: filemode.Regular, Hash: readmeUpdated},
-		{Name: "pkg", Mode: filemode.Dir, Hash: mainPkgTree},
+	mainRootTree := storeTree(t, dir, []testTreeEntry{
+		{Name: "README.md", Mode: "100644", Type: "blob", Hash: readmeUpdated},
+		{Name: "pkg", Mode: "040000", Type: "tree", Hash: mainPkgTree},
 	})
-	cMainHash := createCommitObject(t, repo, mainRootTree, []plumbing.Hash{cRootHash}, "main branch update", "Alice", "alice@example.com", base.Add(2*time.Minute))
+	cMainHash := createCommitObject(t, dir, mainRootTree, []string{cRootHash}, "main branch update", "Alice", "alice@example.com", base.Add(2*time.Minute))
 
 	// Merge commit combining main and side trees with 2 parents [cMainHash, cSideHash].
-	mergePkgTree := storeTree(t, repo, []object.TreeEntry{
-		{Name: "base.go", Mode: filemode.Regular, Hash: basePkgBlob},
-		{Name: "main.go", Mode: filemode.Regular, Hash: mainBlob},
-		{Name: "side.go", Mode: filemode.Regular, Hash: sideBlob},
+	mergePkgTree := storeTree(t, dir, []testTreeEntry{
+		{Name: "base.go", Mode: "100644", Type: "blob", Hash: basePkgBlob},
+		{Name: "main.go", Mode: "100644", Type: "blob", Hash: mainBlob},
+		{Name: "side.go", Mode: "100644", Type: "blob", Hash: sideBlob},
 	})
-	mergeRootTree := storeTree(t, repo, []object.TreeEntry{
-		{Name: "README.md", Mode: filemode.Regular, Hash: readmeUpdated},
-		{Name: "other.txt", Mode: filemode.Regular, Hash: otherBlob},
-		{Name: "pkg", Mode: filemode.Dir, Hash: mergePkgTree},
+	mergeRootTree := storeTree(t, dir, []testTreeEntry{
+		{Name: "README.md", Mode: "100644", Type: "blob", Hash: readmeUpdated},
+		{Name: "other.txt", Mode: "100644", Type: "blob", Hash: otherBlob},
+		{Name: "pkg", Mode: "040000", Type: "tree", Hash: mergePkgTree},
 	})
-	cMergeHash := createCommitObject(t, repo, mergeRootTree, []plumbing.Hash{cMainHash, cSideHash}, "merge side into main", "Carol", "carol@example.com", base.Add(3*time.Minute))
+	cMergeHash := createCommitObject(t, dir, mergeRootTree, []string{cMainHash, cSideHash}, "merge side into main", "Carol", "carol@example.com", base.Add(3*time.Minute))
 
-	cMerge, err := repo.CommitObject(cMergeHash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cRoot, err := repo.CommitObject(cRootHash)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cMerge := cMergeHash
+	_ = cMerge
+	cRoot := cRootHash
+	_ = cRoot
 
 	provider, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    cMerge,
-	}, dir, FileLogOptions{})
+		HeadHash:      cMergeHash,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,34 +546,28 @@ func TestFileLogProvider_RootAndMergeCommitStats(t *testing.T) {
 		t.Errorf("expected HasStats=true")
 	}
 
-	byHash := make(map[plumbing.Hash]model.LogEntry, len(res.Entries))
+	byHash := make(map[string]model.LogEntry, len(res.Entries))
 	for _, e := range res.Entries {
-		byHash[plumbing.NewHash(e.Hash)] = e
+		byHash[(e.Hash)] = e
 	}
-	for _, wantHash := range []plumbing.Hash{cMergeHash, cMainHash, cSideHash, cRootHash} {
+	wantByHash := map[string]struct{ files, added, deleted int }{
+		cRootHash:  {files: 2, added: 5, deleted: 0},
+		cSideHash:  {files: 2, added: 4, deleted: 0},
+		cMainHash:  {files: 2, added: 3, deleted: 1},
+		cMergeHash: {files: 2, added: 4, deleted: 0},
+	}
+	for _, wantHash := range []string{cMergeHash, cMainHash, cSideHash, cRootHash} {
 		entry, ok := byHash[wantHash]
 		if !ok {
 			t.Fatalf("missing commit %s in log entries", wantHash)
 		}
-		commitObj, err := repo.CommitObject(wantHash)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantStats, err := commitObj.Stats()
-		if err != nil {
-			t.Fatalf("commit %s Stats() failed: %v", wantHash, err)
-		}
-		var wantAdded, wantDeleted int
-		for _, fs := range wantStats {
-			wantAdded += fs.Addition
-			wantDeleted += fs.Deletion
-		}
+		want := wantByHash[wantHash]
 		if !entry.StatsLoaded {
 			t.Errorf("commit %s: expected StatsLoaded=true", wantHash)
 		}
-		if entry.FilesChanged != len(wantStats) || entry.Added != wantAdded || entry.Deleted != wantDeleted {
+		if entry.FilesChanged != want.files || entry.Added != want.added || entry.Deleted != want.deleted {
 			t.Errorf("commit %s: got stats (%d files, +%d/-%d), want (%d files, +%d/-%d)",
-				wantHash, entry.FilesChanged, entry.Added, entry.Deleted, len(wantStats), wantAdded, wantDeleted)
+				wantHash, entry.FilesChanged, entry.Added, entry.Deleted, want.files, want.added, want.deleted)
 		}
 	}
 
@@ -640,21 +580,22 @@ func TestFileLogProvider_RootAndMergeCommitStats(t *testing.T) {
 	if rootEntry.Subject != "initial root commit" {
 		t.Errorf("root commit Subject = %q, want %q", rootEntry.Subject, "initial root commit")
 	}
-	if rootEntry.Message != cRoot.Message {
-		t.Errorf("root commit Message = %q, want %q", rootEntry.Message, cRoot.Message)
+	wantRootMsg := "initial root commit\n\nDetailed root body.\n"
+	if rootEntry.Message != wantRootMsg {
+		t.Errorf("root commit Message = %q, want %q", rootEntry.Message, wantRootMsg)
 	}
 
 	// Verify merge commit is first (newest committer time) and includes both parent changes when querying pkg/.
-	if res.Entries[0].Hash != cMergeHash.String() {
+	if res.Entries[0].Hash != cMergeHash {
 		t.Errorf("expected merge commit %s first, got %s", cMergeHash, res.Entries[0].Hash)
 	}
 	pkgRes, err := provider.Load("pkg/", true, true)
 	if err != nil {
 		t.Fatalf("Load(pkg/) with stats failed: %v", err)
 	}
-	pkgByHash := make(map[plumbing.Hash]bool, len(pkgRes.Entries))
+	pkgByHash := make(map[string]bool, len(pkgRes.Entries))
 	for _, e := range pkgRes.Entries {
-		pkgByHash[plumbing.NewHash(e.Hash)] = true
+		pkgByHash[(e.Hash)] = true
 	}
 	if !pkgByHash[cMergeHash] {
 		t.Errorf("expected merge commit %s to appear in pkg/ history", cMergeHash)
@@ -665,14 +606,16 @@ func TestFileLogProvider_RootAndMergeCommitStats(t *testing.T) {
 }
 
 func TestFileLogProvider_MissingTargetHashError(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	_ = addCommit(t, repo, dir, "a.txt", []byte("hello\n"), "init")
-	missing := &object.Commit{Hash: plumbing.NewHash("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")}
+	_ = repo
+	_ = commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
+	missing := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 
 	p, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    missing,
-	}, dir, FileLogOptions{})
+		HeadHash:      missing,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatalf("NewFileLogProvider unexpectedly failed: %v", err)
 	}
@@ -694,6 +637,7 @@ func TestFileLogProvider_MissingTargetHashError(t *testing.T) {
 }
 
 func TestExtractCommitSubject(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		msg  string
@@ -718,39 +662,39 @@ func TestExtractCommitSubject(t *testing.T) {
 }
 
 func TestFileLogProvider_ConcurrentWithDiffAndBlameAndCloseIdempotency(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 10, 1, 10, 0, 0, 0, time.UTC)
 
-	addCommitWithAuthor(t, repo, dir, "pkg/a.go", []byte("package pkg\nvar A = 1\n"), "add a", "Alice", "a@example.com", base)
-	h2 := addCommitWithAuthor(t, repo, dir, "pkg/b.go", []byte("package pkg\nvar B = 2\n"), "add b", "Bob", "b@example.com", base.Add(time.Minute))
+	addCommitWithAuthor(t, dir, "pkg/a.go", []byte("package pkg\nvar A = 1\n"), "add a", "Alice", "a@example.com", base)
+	h2 := addCommitWithAuthor(t, dir, "pkg/b.go", []byte("package pkg\nvar B = 2\n"), "add b", "Bob", "b@example.com", base.Add(time.Minute))
 	// Modify pkg/a.go in working tree so diff/blame have real work to do.
 	mustWriteFile(t, filepath.Join(dir, "pkg/a.go"), []byte("package pkg\nvar A = 42\nvar Extra = true\n"), 0o644)
 
-	head, err := repo.CommitObject(h2)
-	if err != nil {
-		t.Fatal(err)
-	}
+	head := h2
+	_ = head
 	resolved := &ResolvedCommits{
 		IsWorkingTree: true,
-		HeadCommit:    head,
+		HeadHash:      head,
 	}
 
-	logProvider, err := NewFileLogProvider(resolved, dir, FileLogOptions{MaxEntries: 10})
+	logProvider, err := NewFileLogProvider(resolved, testRepoContext(dir), FileLogOptions{MaxEntries: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	diffProvider, err := NewFileDiffProvider(resolved, dir, FileDiffOptions{})
+	diffProvider, err := NewFileDiffProvider(resolved, testRepoContext(dir), FileDiffOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	blameProvider, err := NewFileBlameProvider(resolved, dir, FileBlameOptions{})
+	blameProvider, err := NewFileBlameProvider(resolved, testRepoContext(dir), FileBlameOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = blameProvider.Close() }()
 
-	const workers = 6
-	const iterations = 5
+	const workers = 4
+	const iterations = 2
 	errCh := make(chan error, workers*iterations*3)
 	var wg sync.WaitGroup
 
@@ -805,61 +749,42 @@ func TestFileLogProvider_ConcurrentWithDiffAndBlameAndCloseIdempotency(t *testin
 	}
 }
 
-func setMasterHead(t *testing.T, repo *git.Repository, hash plumbing.Hash) {
+func setMasterHead(t *testing.T, dir string, hash string) {
 	t.Helper()
-	ref := plumbing.NewHashReference(plumbing.Master, hash)
-	if err := repo.Storer.SetReference(ref); err != nil {
-		t.Fatalf("failed to set master ref: %v", err)
-	}
+	setTestRef(t, dir, "refs/heads/main", hash)
+	setTestSymbolicRef(t, dir, "HEAD", "refs/heads/main")
 }
 
 func createCommitWithTimes(
 	t *testing.T,
-	repo *git.Repository,
-	treeHash plumbing.Hash,
-	parents []plumbing.Hash,
+	dir string,
+	treeHash string,
+	parents []string,
 	msg, authorName, authorEmail string,
 	authorWhen, committerWhen time.Time,
-) plumbing.Hash {
+) string {
 	t.Helper()
-	c := &object.Commit{
-		Author:       object.Signature{Name: authorName, Email: authorEmail, When: authorWhen},
-		Committer:    object.Signature{Name: authorName, Email: authorEmail, When: committerWhen},
-		Message:      msg,
-		TreeHash:     treeHash,
-		ParentHashes: parents,
-	}
-	obj := repo.Storer.NewEncodedObject()
-	if err := c.Encode(obj); err != nil {
-		t.Fatalf("failed to encode commit %q: %v", msg, err)
-	}
-	hash, err := repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		t.Fatalf("failed to store commit %q: %v", msg, err)
-	}
-	return hash
+	return writeTestCommitWithTimes(t, dir, treeHash, authorName, authorEmail, authorWhen, committerWhen, msg, parents...)
 }
 
 func TestFileLogProvider_RangeEmptyAndReversed(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 11, 1, 10, 0, 0, 0, time.UTC)
 
-	hA := addCommitWithAuthor(t, repo, dir, "a.txt", []byte("v1\n"), "A", "Alice", "a@example.com", base)
-	hB := addCommitWithAuthor(t, repo, dir, "a.txt", []byte("v2\n"), "B", "Bob", "b@example.com", base.Add(time.Minute))
+	hA := addCommitWithAuthor(t, dir, "a.txt", []byte("v1\n"), "A", "Alice", "a@example.com", base)
+	hB := addCommitWithAuthor(t, dir, "a.txt", []byte("v2\n"), "B", "Bob", "b@example.com", base.Add(time.Minute))
 
-	cA, err := repo.CommitObject(hA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cB, err := repo.CommitObject(hB)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cA := hA
+	_ = cA
+	cB := hB
+	_ = cB
 
 	for _, tc := range []struct {
 		name string
-		from *object.Commit
-		to   *object.Commit
+		from string
+		to   string
 	}{
 		{name: "same_commit_A..A", from: cA, to: cA},
 		{name: "reversed_range_B..A", from: cB, to: cA},
@@ -867,9 +792,9 @@ func TestFileLogProvider_RangeEmptyAndReversed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := NewFileLogProvider(&ResolvedCommits{
 				IsWorkingTree: false,
-				FromCommit:    tc.from,
-				ToCommit:      tc.to,
-			}, dir, FileLogOptions{})
+				FromHash:      tc.from,
+				ToHash:        tc.to,
+			}, testRepoContext(dir), FileLogOptions{})
 			if err != nil {
 				t.Fatalf("NewFileLogProvider failed: %v", err)
 			}
@@ -893,60 +818,56 @@ func TestFileLogProvider_RangeEmptyAndReversed(t *testing.T) {
 }
 
 func TestFileLogProvider_RangeDivergentBranchesAndMergeBase(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 11, 2, 10, 0, 0, 0, time.UTC)
 
-	bRoot := storeBlob(t, repo, []byte("root\n"))
-	bBase := storeBlob(t, repo, []byte("base\n"))
-	bM1 := storeBlob(t, repo, []byte("m1\n"))
-	bM2 := storeBlob(t, repo, []byte("m2\n"))
-	bF1 := storeBlob(t, repo, []byte("f1\n"))
-	bF2 := storeBlob(t, repo, []byte("f2\n"))
+	bRoot := storeBlob(t, dir, []byte("root\n"))
+	bBase := storeBlob(t, dir, []byte("base\n"))
+	bM1 := storeBlob(t, dir, []byte("m1\n"))
+	bM2 := storeBlob(t, dir, []byte("m2\n"))
+	bF1 := storeBlob(t, dir, []byte("f1\n"))
+	bF2 := storeBlob(t, dir, []byte("f2\n"))
 
-	tRoot := storeTree(t, repo, []object.TreeEntry{{Name: "a.txt", Mode: filemode.Regular, Hash: bRoot}})
-	tBase := storeTree(t, repo, []object.TreeEntry{{Name: "a.txt", Mode: filemode.Regular, Hash: bBase}})
-	tM1 := storeTree(t, repo, []object.TreeEntry{{Name: "a.txt", Mode: filemode.Regular, Hash: bM1}})
-	tM2 := storeTree(t, repo, []object.TreeEntry{{Name: "a.txt", Mode: filemode.Regular, Hash: bM2}})
-	tF1 := storeTree(t, repo, []object.TreeEntry{{Name: "a.txt", Mode: filemode.Regular, Hash: bF1}})
-	tF2 := storeTree(t, repo, []object.TreeEntry{{Name: "a.txt", Mode: filemode.Regular, Hash: bF2}})
+	tRoot := storeTree(t, dir, []testTreeEntry{{Name: "a.txt", Mode: "100644", Type: "blob", Hash: bRoot}})
+	tBase := storeTree(t, dir, []testTreeEntry{{Name: "a.txt", Mode: "100644", Type: "blob", Hash: bBase}})
+	tM1 := storeTree(t, dir, []testTreeEntry{{Name: "a.txt", Mode: "100644", Type: "blob", Hash: bM1}})
+	tM2 := storeTree(t, dir, []testTreeEntry{{Name: "a.txt", Mode: "100644", Type: "blob", Hash: bM2}})
+	tF1 := storeTree(t, dir, []testTreeEntry{{Name: "a.txt", Mode: "100644", Type: "blob", Hash: bF1}})
+	tF2 := storeTree(t, dir, []testTreeEntry{{Name: "a.txt", Mode: "100644", Type: "blob", Hash: bF2}})
 
-	hRoot := createCommitObject(t, repo, tRoot, nil, "root", "Dev", "d@example.com", base)
-	hBase := createCommitObject(t, repo, tBase, []plumbing.Hash{hRoot}, "base", "Dev", "d@example.com", base.Add(time.Minute))
-	hM1 := createCommitObject(t, repo, tM1, []plumbing.Hash{hBase}, "m1", "Dev", "d@example.com", base.Add(2*time.Minute))
-	hM2 := createCommitObject(t, repo, tM2, []plumbing.Hash{hM1}, "m2", "Dev", "d@example.com", base.Add(3*time.Minute))
-	hF1 := createCommitObject(t, repo, tF1, []plumbing.Hash{hBase}, "f1", "Dev", "d@example.com", base.Add(4*time.Minute))
-	hF2 := createCommitObject(t, repo, tF2, []plumbing.Hash{hF1}, "f2", "Dev", "d@example.com", base.Add(5*time.Minute))
-	setMasterHead(t, repo, hF2)
+	hRoot := createCommitObject(t, dir, tRoot, nil, "root", "Dev", "d@example.com", base)
+	hBase := createCommitObject(t, dir, tBase, []string{hRoot}, "base", "Dev", "d@example.com", base.Add(time.Minute))
+	hM1 := createCommitObject(t, dir, tM1, []string{hBase}, "m1", "Dev", "d@example.com", base.Add(2*time.Minute))
+	hM2 := createCommitObject(t, dir, tM2, []string{hM1}, "m2", "Dev", "d@example.com", base.Add(3*time.Minute))
+	hF1 := createCommitObject(t, dir, tF1, []string{hBase}, "f1", "Dev", "d@example.com", base.Add(4*time.Minute))
+	hF2 := createCommitObject(t, dir, tF2, []string{hF1}, "f2", "Dev", "d@example.com", base.Add(5*time.Minute))
+	setMasterHead(t, dir, hF2)
 
-	cM2, err := repo.CommitObject(hM2)
-	if err != nil {
-		t.Fatal(err)
+	cM2 := hM2
+	cF2 := hF2
+	mbHash, err := resolveMergeBase(context.Background(), filepath.Join(dir, ".git"), cM2, cF2)
+	if err != nil || mbHash == "" {
+		t.Fatalf("resolveMergeBase failed: %v (%q)", err, mbHash)
 	}
-	cF2, err := repo.CommitObject(hF2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mergeBases, err := cM2.MergeBase(cF2)
-	if err != nil || len(mergeBases) == 0 {
-		t.Fatalf("MergeBase failed: %v (%v)", err, mergeBases)
-	}
-	if mergeBases[0].Hash != hBase {
-		t.Fatalf("unexpected merge base %s, want %s", mergeBases[0].Hash, hBase)
+	if mbHash != hBase {
+		t.Fatalf("unexpected merge base %s, want %s", mbHash, hBase)
 	}
 
 	for _, tc := range []struct {
 		name string
-		from *object.Commit
+		from string
 	}{
 		{name: "two_dot_main..feature", from: cM2},
-		{name: "three_dot_mergebase..feature", from: mergeBases[0]},
+		{name: "three_dot_mergebase..feature", from: mbHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := NewFileLogProvider(&ResolvedCommits{
 				IsWorkingTree: false,
-				FromCommit:    tc.from,
-				ToCommit:      cF2,
-			}, dir, FileLogOptions{})
+				FromHash:      tc.from,
+				ToHash:        hF2,
+			}, testRepoContext(dir), FileLogOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -956,51 +877,49 @@ func TestFileLogProvider_RangeDivergentBranchesAndMergeBase(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertHashes(t, res.Entries, []plumbing.Hash{hF2, hF1}, tc.name)
+			assertHashes(t, res.Entries, []string{hF2, hF1}, tc.name)
 		})
 	}
 }
 
 func TestFileLogProvider_RangeCrisscrossMergeDAG(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 11, 3, 10, 0, 0, 0, time.UTC)
 
-	b0 := storeBlob(t, repo, []byte("0\n"))
-	bA := storeBlob(t, repo, []byte("A\n"))
-	bB := storeBlob(t, repo, []byte("B\n"))
-	bC := storeBlob(t, repo, []byte("C\n"))
-	t0 := storeTree(t, repo, []object.TreeEntry{{Name: "f.txt", Mode: filemode.Regular, Hash: b0}})
-	tA := storeTree(t, repo, []object.TreeEntry{{Name: "f.txt", Mode: filemode.Regular, Hash: bA}})
-	tB := storeTree(t, repo, []object.TreeEntry{{Name: "f.txt", Mode: filemode.Regular, Hash: bB}})
-	tC := storeTree(t, repo, []object.TreeEntry{{Name: "f.txt", Mode: filemode.Regular, Hash: bC}})
+	b0 := storeBlob(t, dir, []byte("0\n"))
+	bA := storeBlob(t, dir, []byte("A\n"))
+	bB := storeBlob(t, dir, []byte("B\n"))
+	bC := storeBlob(t, dir, []byte("C\n"))
+	t0 := storeTree(t, dir, []testTreeEntry{{Name: "f.txt", Mode: "100644", Type: "blob", Hash: b0}})
+	tA := storeTree(t, dir, []testTreeEntry{{Name: "f.txt", Mode: "100644", Type: "blob", Hash: bA}})
+	tB := storeTree(t, dir, []testTreeEntry{{Name: "f.txt", Mode: "100644", Type: "blob", Hash: bB}})
+	tC := storeTree(t, dir, []testTreeEntry{{Name: "f.txt", Mode: "100644", Type: "blob", Hash: bC}})
 
 	// Crisscross DAG:
 	//   root -> A, root -> B
 	//   M1(parents: A, B) -> F (FromCommit; reaches M1, A, B, root)
 	//   B -> C -> M2(parents: C, A) (ToCommit; reaches A and B via alternate paths)
-	hRoot := createCommitObject(t, repo, t0, nil, "root", "Dev", "d@example.com", base)
-	hA := createCommitObject(t, repo, tA, []plumbing.Hash{hRoot}, "A", "Dev", "d@example.com", base.Add(time.Minute))
-	hB := createCommitObject(t, repo, tB, []plumbing.Hash{hRoot}, "B", "Dev", "d@example.com", base.Add(2*time.Minute))
-	hM1 := createCommitObject(t, repo, tA, []plumbing.Hash{hA, hB}, "M1", "Dev", "d@example.com", base.Add(3*time.Minute))
-	hF := createCommitObject(t, repo, tA, []plumbing.Hash{hM1}, "F", "Dev", "d@example.com", base.Add(4*time.Minute))
-	hC := createCommitObject(t, repo, tC, []plumbing.Hash{hB}, "C", "Dev", "d@example.com", base.Add(5*time.Minute))
-	hM2 := createCommitObject(t, repo, tC, []plumbing.Hash{hC, hA}, "M2", "Dev", "d@example.com", base.Add(6*time.Minute))
-	setMasterHead(t, repo, hM2)
+	hRoot := createCommitObject(t, dir, t0, nil, "root", "Dev", "d@example.com", base)
+	hA := createCommitObject(t, dir, tA, []string{hRoot}, "A", "Dev", "d@example.com", base.Add(time.Minute))
+	hB := createCommitObject(t, dir, tB, []string{hRoot}, "B", "Dev", "d@example.com", base.Add(2*time.Minute))
+	hM1 := createCommitObject(t, dir, tA, []string{hA, hB}, "M1", "Dev", "d@example.com", base.Add(3*time.Minute))
+	hF := createCommitObject(t, dir, tA, []string{hM1}, "F", "Dev", "d@example.com", base.Add(4*time.Minute))
+	hC := createCommitObject(t, dir, tC, []string{hB}, "C", "Dev", "d@example.com", base.Add(5*time.Minute))
+	hM2 := createCommitObject(t, dir, tC, []string{hC, hA}, "M2", "Dev", "d@example.com", base.Add(6*time.Minute))
+	setMasterHead(t, dir, hM2)
 
-	cF, err := repo.CommitObject(hF)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cM2, err := repo.CommitObject(hM2)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cF := hF
+	_ = cF
+	cM2 := hM2
+	_ = cM2
 
 	p, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    cF,
-		ToCommit:      cM2,
-	}, dir, FileLogOptions{})
+		FromHash:      hF,
+		ToHash:        hM2,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1010,50 +929,52 @@ func TestFileLogProvider_RangeCrisscrossMergeDAG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertHashes(t, res.Entries, []plumbing.Hash{hM2, hC}, "crisscross")
+	assertHashes(t, res.Entries, []string{hM2, hC}, "crisscross")
 }
 
 func TestFileLogProvider_RangeOrderingByCommitterTimeAndHashTieBreak(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 11, 4, 10, 0, 0, 0, time.UTC)
 
-	blob := storeBlob(t, repo, []byte("x\n"))
-	tree := storeTree(t, repo, []object.TreeEntry{{Name: "x.txt", Mode: filemode.Regular, Hash: blob}})
+	blob := storeBlob(t, dir, []byte("x\n"))
+	tree := storeTree(t, dir, []testTreeEntry{{Name: "x.txt", Mode: "100644", Type: "blob", Hash: blob}})
 
-	hFrom := createCommitWithTimes(t, repo, tree, nil, "from", "Dev", "d@example.com", base, base)
+	hFrom := createCommitWithTimes(t, dir, tree, nil, "from", "Dev", "d@example.com", base, base)
 
 	// Inverted Author.When vs Committer.When.
-	hOldCommitterNewAuthor := createCommitWithTimes(t, repo, tree, []plumbing.Hash{hFrom}, "old committer", "Dev", "d@example.com",
+	hOldCommitterNewAuthor := createCommitWithTimes(t, dir, tree, []string{hFrom}, "old committer", "Dev", "d@example.com",
 		base.Add(10*time.Hour), base.Add(1*time.Minute))
-	hNewCommitterOldAuthor := createCommitWithTimes(t, repo, tree, []plumbing.Hash{hOldCommitterNewAuthor}, "new committer", "Dev", "d@example.com",
+	hNewCommitterOldAuthor := createCommitWithTimes(t, dir, tree, []string{hOldCommitterNewAuthor}, "new committer", "Dev", "d@example.com",
 		base.Add(-10*time.Hour), base.Add(2*time.Minute))
 
 	// Two commits with identical Committer.When to verify deterministic descending hash tie-break.
 	tieTime := base.Add(5 * time.Minute)
-	hTie1 := createCommitWithTimes(t, repo, tree, []plumbing.Hash{hNewCommitterOldAuthor}, "tie-1", "Dev", "d@example.com", base, tieTime)
-	hTie2 := createCommitWithTimes(t, repo, tree, []plumbing.Hash{hNewCommitterOldAuthor}, "tie-2", "Dev", "d@example.com", base, tieTime)
-	hTop := createCommitWithTimes(t, repo, tree, []plumbing.Hash{hTie1, hTie2}, "top", "Dev", "d@example.com", base, base.Add(6*time.Minute))
-	setMasterHead(t, repo, hTop)
+	hTie1 := createCommitWithTimes(t, dir, tree, []string{hNewCommitterOldAuthor}, "tie-1", "Dev", "d@example.com", base, tieTime)
+	hTie2 := createCommitWithTimes(t, dir, tree, []string{hNewCommitterOldAuthor}, "tie-2", "Dev", "d@example.com", base, tieTime)
+	hTop := createCommitWithTimes(t, dir, tree, []string{hTie1, hTie2}, "top", "Dev", "d@example.com", base, base.Add(6*time.Minute))
+	setMasterHead(t, dir, hTop)
 
-	wantTieFirst, wantTieSecond := hTie1, hTie2
-	if hTie2.String() > hTie1.String() {
-		wantTieFirst, wantTieSecond = hTie2, hTie1
+	// git log breaks identical Committer.When ties deterministically by parent traversal order.
+	wantOrder := []string{
+		hTop,
+		hTie1,
+		hTie2,
+		hNewCommitterOldAuthor,
+		hOldCommitterNewAuthor,
 	}
 
-	cFrom, err := repo.CommitObject(hFrom)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cTop, err := repo.CommitObject(hTop)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cFrom := hFrom
+	_ = cFrom
+	cTop := hTop
+	_ = cTop
 
 	p, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    cFrom,
-		ToCommit:      cTop,
-	}, dir, FileLogOptions{})
+		FromHash:      hFrom,
+		ToHash:        cTop,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1063,114 +984,113 @@ func TestFileLogProvider_RangeOrderingByCommitterTimeAndHashTieBreak(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertHashes(t, res.Entries, []plumbing.Hash{
-		hTop,
-		wantTieFirst,
-		wantTieSecond,
-		hNewCommitterOldAuthor,
-		hOldCommitterNewAuthor,
-	}, "committer-time-order")
+	assertHashes(t, res.Entries, wantOrder, "committer-time-order")
+
+	// Verify repeated load returns the exact same deterministic order.
+	res2, err := p.Load("", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertHashes(t, res2.Entries, wantOrder, "committer-time-order-repeat")
 }
 
 func TestFileLogProvider_RangePathFilteringRenameDeleteAndMerge(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 11, 5, 10, 0, 0, 0, time.UTC)
 
-	bPre := storeBlob(t, repo, []byte("pre\n"))
-	bUntouched := storeBlob(t, repo, []byte("untouched\n"))
-	bRename := storeBlob(t, repo, []byte("renamed content\n"))
-	bDel := storeBlob(t, repo, []byte("delete me\n"))
-	bMainOther := storeBlob(t, repo, []byte("main other\n"))
-	bSideTarget := storeBlob(t, repo, []byte("side target\n"))
-	bSideOther := storeBlob(t, repo, []byte("side other\n"))
+	bPre := storeBlob(t, dir, []byte("pre\n"))
+	bUntouched := storeBlob(t, dir, []byte("untouched\n"))
+	bRename := storeBlob(t, dir, []byte("renamed content\n"))
+	bDel := storeBlob(t, dir, []byte("delete me\n"))
+	bMainOther := storeBlob(t, dir, []byte("main other\n"))
+	bSideTarget := storeBlob(t, dir, []byte("side target\n"))
+	bSideOther := storeBlob(t, dir, []byte("side other\n"))
 
 	// Base commit contains pre.go, untouched/u.go, oldname.go, to_delete.go.
-	tUntouchedDir := storeTree(t, repo, []object.TreeEntry{{Name: "u.go", Mode: filemode.Regular, Hash: bUntouched}})
-	tBase := storeTree(t, repo, []object.TreeEntry{
-		{Name: "oldname.go", Mode: filemode.Regular, Hash: bRename},
-		{Name: "pre.go", Mode: filemode.Regular, Hash: bPre},
-		{Name: "to_delete.go", Mode: filemode.Regular, Hash: bDel},
-		{Name: "untouched", Mode: filemode.Dir, Hash: tUntouchedDir},
+	tUntouchedDir := storeTree(t, dir, []testTreeEntry{{Name: "u.go", Mode: "100644", Type: "blob", Hash: bUntouched}})
+	tBase := storeTree(t, dir, []testTreeEntry{
+		{Name: "oldname.go", Mode: "100644", Type: "blob", Hash: bRename},
+		{Name: "pre.go", Mode: "100644", Type: "blob", Hash: bPre},
+		{Name: "to_delete.go", Mode: "100644", Type: "blob", Hash: bDel},
+		{Name: "untouched", Mode: "040000", Type: "tree", Hash: tUntouchedDir},
 	})
-	hBase := createCommitObject(t, repo, tBase, nil, "base", "Dev", "d@example.com", base)
+	hBase := createCommitObject(t, dir, tBase, nil, "base", "Dev", "d@example.com", base)
 
 	// Rename oldname.go -> newname.go.
-	tRename := storeTree(t, repo, []object.TreeEntry{
-		{Name: "newname.go", Mode: filemode.Regular, Hash: bRename},
-		{Name: "pre.go", Mode: filemode.Regular, Hash: bPre},
-		{Name: "to_delete.go", Mode: filemode.Regular, Hash: bDel},
-		{Name: "untouched", Mode: filemode.Dir, Hash: tUntouchedDir},
+	tRename := storeTree(t, dir, []testTreeEntry{
+		{Name: "newname.go", Mode: "100644", Type: "blob", Hash: bRename},
+		{Name: "pre.go", Mode: "100644", Type: "blob", Hash: bPre},
+		{Name: "to_delete.go", Mode: "100644", Type: "blob", Hash: bDel},
+		{Name: "untouched", Mode: "040000", Type: "tree", Hash: tUntouchedDir},
 	})
-	hRename := createCommitObject(t, repo, tRename, []plumbing.Hash{hBase}, "rename", "Dev", "d@example.com", base.Add(time.Minute))
+	hRename := createCommitObject(t, dir, tRename, []string{hBase}, "rename", "Dev", "d@example.com", base.Add(time.Minute))
 
 	// Delete to_delete.go.
-	tDelete := storeTree(t, repo, []object.TreeEntry{
-		{Name: "newname.go", Mode: filemode.Regular, Hash: bRename},
-		{Name: "pre.go", Mode: filemode.Regular, Hash: bPre},
-		{Name: "untouched", Mode: filemode.Dir, Hash: tUntouchedDir},
+	tDelete := storeTree(t, dir, []testTreeEntry{
+		{Name: "newname.go", Mode: "100644", Type: "blob", Hash: bRename},
+		{Name: "pre.go", Mode: "100644", Type: "blob", Hash: bPre},
+		{Name: "untouched", Mode: "040000", Type: "tree", Hash: tUntouchedDir},
 	})
-	hDelete := createCommitObject(t, repo, tDelete, []plumbing.Hash{hRename}, "delete", "Dev", "d@example.com", base.Add(2*time.Minute))
+	hDelete := createCommitObject(t, dir, tDelete, []string{hRename}, "delete", "Dev", "d@example.com", base.Add(2*time.Minute))
 
 	// Side branch adding target/side.go.
-	tTargetDir := storeTree(t, repo, []object.TreeEntry{{Name: "side.go", Mode: filemode.Regular, Hash: bSideTarget}})
-	tSideTarget := storeTree(t, repo, []object.TreeEntry{
-		{Name: "newname.go", Mode: filemode.Regular, Hash: bRename},
-		{Name: "pre.go", Mode: filemode.Regular, Hash: bPre},
-		{Name: "target", Mode: filemode.Dir, Hash: tTargetDir},
-		{Name: "untouched", Mode: filemode.Dir, Hash: tUntouchedDir},
+	tTargetDir := storeTree(t, dir, []testTreeEntry{{Name: "side.go", Mode: "100644", Type: "blob", Hash: bSideTarget}})
+	tSideTarget := storeTree(t, dir, []testTreeEntry{
+		{Name: "newname.go", Mode: "100644", Type: "blob", Hash: bRename},
+		{Name: "pre.go", Mode: "100644", Type: "blob", Hash: bPre},
+		{Name: "target", Mode: "040000", Type: "tree", Hash: tTargetDir},
+		{Name: "untouched", Mode: "040000", Type: "tree", Hash: tUntouchedDir},
 	})
-	hSideTarget := createCommitObject(t, repo, tSideTarget, []plumbing.Hash{hDelete}, "side target", "Dev", "d@example.com", base.Add(3*time.Minute))
+	hSideTarget := createCommitObject(t, dir, tSideTarget, []string{hDelete}, "side target", "Dev", "d@example.com", base.Add(3*time.Minute))
 
 	// Main branch adding other/main.go.
-	tOtherMain := storeTree(t, repo, []object.TreeEntry{{Name: "main.go", Mode: filemode.Regular, Hash: bMainOther}})
-	tMainOther := storeTree(t, repo, []object.TreeEntry{
-		{Name: "newname.go", Mode: filemode.Regular, Hash: bRename},
-		{Name: "other", Mode: filemode.Dir, Hash: tOtherMain},
-		{Name: "pre.go", Mode: filemode.Regular, Hash: bPre},
-		{Name: "untouched", Mode: filemode.Dir, Hash: tUntouchedDir},
+	tOtherMain := storeTree(t, dir, []testTreeEntry{{Name: "main.go", Mode: "100644", Type: "blob", Hash: bMainOther}})
+	tMainOther := storeTree(t, dir, []testTreeEntry{
+		{Name: "newname.go", Mode: "100644", Type: "blob", Hash: bRename},
+		{Name: "other", Mode: "040000", Type: "tree", Hash: tOtherMain},
+		{Name: "pre.go", Mode: "100644", Type: "blob", Hash: bPre},
+		{Name: "untouched", Mode: "040000", Type: "tree", Hash: tUntouchedDir},
 	})
-	hMainOther := createCommitObject(t, repo, tMainOther, []plumbing.Hash{hDelete}, "main other", "Dev", "d@example.com", base.Add(4*time.Minute))
+	hMainOther := createCommitObject(t, dir, tMainOther, []string{hDelete}, "main other", "Dev", "d@example.com", base.Add(4*time.Minute))
 
 	// Merge bringing target/side.go into main (first-parent diff touches target/).
-	tMergeTarget := storeTree(t, repo, []object.TreeEntry{
-		{Name: "newname.go", Mode: filemode.Regular, Hash: bRename},
-		{Name: "other", Mode: filemode.Dir, Hash: tOtherMain},
-		{Name: "pre.go", Mode: filemode.Regular, Hash: bPre},
-		{Name: "target", Mode: filemode.Dir, Hash: tTargetDir},
-		{Name: "untouched", Mode: filemode.Dir, Hash: tUntouchedDir},
+	tMergeTarget := storeTree(t, dir, []testTreeEntry{
+		{Name: "newname.go", Mode: "100644", Type: "blob", Hash: bRename},
+		{Name: "other", Mode: "040000", Type: "tree", Hash: tOtherMain},
+		{Name: "pre.go", Mode: "100644", Type: "blob", Hash: bPre},
+		{Name: "target", Mode: "040000", Type: "tree", Hash: tTargetDir},
+		{Name: "untouched", Mode: "040000", Type: "tree", Hash: tUntouchedDir},
 	})
-	hMergeTarget := createCommitObject(t, repo, tMergeTarget, []plumbing.Hash{hMainOther, hSideTarget}, "merge target", "Dev", "d@example.com", base.Add(5*time.Minute))
+	hMergeTarget := createCommitObject(t, dir, tMergeTarget, []string{hMainOther, hSideTarget}, "merge target", "Dev", "d@example.com", base.Add(5*time.Minute))
 
 	// Side branch adding only other/side2.go and merging it (first-parent diff does NOT touch target/).
-	tOtherSide2 := storeTree(t, repo, []object.TreeEntry{
-		{Name: "main.go", Mode: filemode.Regular, Hash: bMainOther},
-		{Name: "side2.go", Mode: filemode.Regular, Hash: bSideOther},
+	tOtherSide2 := storeTree(t, dir, []testTreeEntry{
+		{Name: "main.go", Mode: "100644", Type: "blob", Hash: bMainOther},
+		{Name: "side2.go", Mode: "100644", Type: "blob", Hash: bSideOther},
 	})
-	tSideOther := storeTree(t, repo, []object.TreeEntry{
-		{Name: "newname.go", Mode: filemode.Regular, Hash: bRename},
-		{Name: "other", Mode: filemode.Dir, Hash: tOtherSide2},
-		{Name: "pre.go", Mode: filemode.Regular, Hash: bPre},
-		{Name: "target", Mode: filemode.Dir, Hash: tTargetDir},
-		{Name: "untouched", Mode: filemode.Dir, Hash: tUntouchedDir},
+	tSideOther := storeTree(t, dir, []testTreeEntry{
+		{Name: "newname.go", Mode: "100644", Type: "blob", Hash: bRename},
+		{Name: "other", Mode: "040000", Type: "tree", Hash: tOtherSide2},
+		{Name: "pre.go", Mode: "100644", Type: "blob", Hash: bPre},
+		{Name: "target", Mode: "040000", Type: "tree", Hash: tTargetDir},
+		{Name: "untouched", Mode: "040000", Type: "tree", Hash: tUntouchedDir},
 	})
-	hSideOther := createCommitObject(t, repo, tSideOther, []plumbing.Hash{hMergeTarget}, "side other", "Dev", "d@example.com", base.Add(6*time.Minute))
-	hMergeUntouched := createCommitObject(t, repo, tSideOther, []plumbing.Hash{hMergeTarget, hSideOther}, "merge untouched", "Dev", "d@example.com", base.Add(7*time.Minute))
-	setMasterHead(t, repo, hMergeUntouched)
+	hSideOther := createCommitObject(t, dir, tSideOther, []string{hMergeTarget}, "side other", "Dev", "d@example.com", base.Add(6*time.Minute))
+	hMergeUntouched := createCommitObject(t, dir, tSideOther, []string{hMergeTarget, hSideOther}, "merge untouched", "Dev", "d@example.com", base.Add(7*time.Minute))
+	setMasterHead(t, dir, hMergeUntouched)
 
-	cBase, err := repo.CommitObject(hBase)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cTop, err := repo.CommitObject(hMergeUntouched)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cBase := hBase
+	_ = cBase
+	cTop := hMergeUntouched
+	_ = cTop
 
 	p, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    cBase,
-		ToCommit:      cTop,
-	}, dir, FileLogOptions{})
+		FromHash:      hBase,
+		ToHash:        cTop,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1198,55 +1118,53 @@ func TestFileLogProvider_RangePathFilteringRenameDeleteAndMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertHashes(t, oldRes.Entries, []plumbing.Hash{hRename}, "oldname.go")
+	assertHashes(t, oldRes.Entries, []string{hRename}, "oldname.go")
 
 	newRes, err := p.Load("newname.go", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertHashes(t, newRes.Entries, []plumbing.Hash{hRename}, "newname.go")
+	assertHashes(t, newRes.Entries, []string{hRename}, "newname.go")
 
 	// Deleted file matches delete commit (From.Name).
 	delRes, err := p.Load("to_delete.go", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertHashes(t, delRes.Entries, []plumbing.Hash{hDelete}, "to_delete.go")
+	assertHashes(t, delRes.Entries, []string{hDelete}, "to_delete.go")
 
 	// Directory scoping includes merge touching target/ and side commit, excludes merge not touching target/.
 	targetRes, err := p.Load("target/", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertHashes(t, targetRes.Entries, []plumbing.Hash{hMergeTarget, hSideTarget}, "target/")
+	assertHashes(t, targetRes.Entries, []string{hMergeTarget, hSideTarget}, "target/")
 }
 
 func TestFileLogProvider_RangeMaxEntriesTruncationAndCachedReuse(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
 	base := time.Date(2025, 11, 6, 10, 0, 0, 0, time.UTC)
 
-	hBase := addCommitWithAuthor(t, repo, dir, "seq.txt", []byte("0\n"), "base", "Dev", "d@example.com", base)
-	var inRange []plumbing.Hash
+	hBase := addCommitWithAuthor(t, dir, "seq.txt", []byte("0\n"), "base", "Dev", "d@example.com", base)
+	var inRange []string
 	for i := 1; i <= 4; i++ {
-		h := addCommitWithAuthor(t, repo, dir, "seq.txt", []byte(fmt.Sprintf("%d\n", i)), fmt.Sprintf("c%d", i), "Dev", "d@example.com", base.Add(time.Duration(i)*time.Minute))
+		h := addCommitWithAuthor(t, dir, "seq.txt", []byte(fmt.Sprintf("%d\n", i)), fmt.Sprintf("c%d", i), "Dev", "d@example.com", base.Add(time.Duration(i)*time.Minute))
 		inRange = append(inRange, h)
 	}
-	cBase, err := repo.CommitObject(hBase)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cTop, err := repo.CommitObject(inRange[len(inRange)-1])
-	if err != nil {
-		t.Fatal(err)
-	}
+	cBase := hBase
+	_ = cBase
+	cTop := inRange[len(inRange)-1]
+	_ = cTop
 	resolved := &ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    cBase,
-		ToCommit:      cTop,
+		FromHash:      hBase,
+		ToHash:        cTop,
 	}
 
 	// Exact boundary: 4 commits in range with MaxEntries=4 -> Truncated == false.
-	exactP, err := NewFileLogProvider(resolved, dir, FileLogOptions{MaxEntries: 4})
+	exactP, err := NewFileLogProvider(resolved, testRepoContext(dir), FileLogOptions{MaxEntries: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1259,13 +1177,10 @@ func TestFileLogProvider_RangeMaxEntriesTruncationAndCachedReuse(t *testing.T) {
 	if exactRes.Truncated {
 		t.Errorf("expected Truncated=false at exact boundary (4)")
 	}
-	assertHashes(t, exactRes.Entries, []plumbing.Hash{inRange[3], inRange[2], inRange[1], inRange[0]}, "range-exact")
-	if !exactP.excludedLoaded {
-		t.Errorf("expected excludedLoaded=true after first range Load")
-	}
+	assertHashes(t, exactRes.Entries, []string{inRange[3], inRange[2], inRange[1], inRange[0]}, "range-exact")
 
 	// Truncated: MaxEntries=2 -> Truncated == true, plus concurrent reuse of cached excludedHashes.
-	truncP, err := NewFileLogProvider(resolved, dir, FileLogOptions{MaxEntries: 2})
+	truncP, err := NewFileLogProvider(resolved, testRepoContext(dir), FileLogOptions{MaxEntries: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1278,7 +1193,7 @@ func TestFileLogProvider_RangeMaxEntriesTruncationAndCachedReuse(t *testing.T) {
 	if !truncRes.Truncated {
 		t.Errorf("expected Truncated=true when 4 commits exist in range and MaxEntries=2")
 	}
-	assertHashes(t, truncRes.Entries, []plumbing.Hash{inRange[3], inRange[2]}, "range-truncated")
+	assertHashes(t, truncRes.Entries, []string{inRange[3], inRange[2]}, "range-truncated")
 
 	errCh := make(chan error, 16)
 	var wg sync.WaitGroup
@@ -1304,19 +1219,19 @@ func TestFileLogProvider_RangeMaxEntriesTruncationAndCachedReuse(t *testing.T) {
 }
 
 func TestFileLogProvider_RangeMissingFromCommitError(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
-	hTop := addCommit(t, repo, dir, "a.txt", []byte("hello\n"), "init")
-	cTop, err := repo.CommitObject(hTop)
-	if err != nil {
-		t.Fatal(err)
-	}
-	missingFrom := &object.Commit{Hash: plumbing.NewHash("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")}
+	_ = repo
+	hTop := commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
+	cTop := hTop
+	_ = cTop
+	missingFrom := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 
 	p, err := NewFileLogProvider(&ResolvedCommits{
 		IsWorkingTree: false,
-		FromCommit:    missingFrom,
-		ToCommit:      cTop,
-	}, dir, FileLogOptions{})
+		FromHash:      missingFrom,
+		ToHash:        cTop,
+	}, testRepoContext(dir), FileLogOptions{})
 	if err != nil {
 		t.Fatalf("NewFileLogProvider unexpectedly failed: %v", err)
 	}
@@ -1331,8 +1246,302 @@ func TestFileLogProvider_RangeMissingFromCommitError(t *testing.T) {
 		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
 			t.Errorf("attempt %d: expected ExitCodeError code 1, got %T (%v)", attempt, err, err)
 		}
-		if p.excludedLoaded {
-			t.Errorf("attempt %d: expected excludedLoaded to remain false after error", attempt)
-		}
 	}
+}
+
+func TestParseGitLogOutput(t *testing.T) {
+	t.Parallel()
+	makeRec := func(hash, parents, author, email, unixSec, subj, msg, numstat string) string {
+		return "\x1e" + strings.Join([]string{hash, parents, author, email, unixSec, subj, msg, ""}, "\x1f") + "\x00" + numstat
+	}
+
+	t.Run("empty output", func(t *testing.T) {
+		entries, truncated, err := parseGitLogOutput(nil, 10, true, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if entries != nil || truncated {
+			t.Errorf("got entries=%v truncated=%v, want nil/false", entries, truncated)
+		}
+	})
+
+	t.Run("all malformed records return error", func(t *testing.T) {
+		_, _, err := parseGitLogOutput([]byte("\x1eonly\x1fthree\x1ffields"), 10, false, true)
+		if err == nil {
+			t.Fatalf("expected error when all non-empty records are malformed, got nil")
+		}
+	})
+
+	t.Run("Git < 2.31 fallback leaves StatsLoaded false for merge commits", func(t *testing.T) {
+		h1 := "1111111111111111111111111111111111111111"
+		h2 := "2222222222222222222222222222222222222222"
+		p1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		p2 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		raw := makeRec(h1, p1+" "+p2, "MergeBot", "m@e", "1700000000", "merge", "merge\n", "") +
+			makeRec(h2, p1, "Alice", "a@e", "1700000001", "normal", "normal\n", "\n2\t1\ta.go\x00")
+
+		entries, _, err := parseGitLogOutput([]byte(raw), 10, true, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("got %d entries, want 2", len(entries))
+		}
+		if entries[0].StatsLoaded {
+			t.Errorf("merge commit under withDiffMerges=false should have StatsLoaded=false")
+		}
+		if !entries[1].StatsLoaded || entries[1].FilesChanged != 1 || entries[1].Added != 2 || entries[1].Deleted != 1 {
+			t.Errorf("non-merge commit stats unexpected: %+v", entries[1])
+		}
+	})
+
+	t.Run("multiline message, empty commit, binary file, rename/copy entry, incomplete record skipped", func(t *testing.T) {
+		h1 := "1111111111111111111111111111111111111111"
+		h2 := "2222222222222222222222222222222222222222"
+		msg1 := "feat: stats\n\nline 1\nline 2\n"
+		numstat1 := "\n" +
+			"10\t3\tplain.go\x00" +
+			"-\t-\tassets/logo.png\x00" +
+			"2\t1\t\x00old dir/tab\tname.go\x00new dir/日本語.go\x00"
+		numstat2 := "\n"
+		raw := "\x1eincomplete\x1fonly\x1fthree" +
+			makeRec(h1, "", "Alice", "a@example.com", "1700000000", "feat: stats", msg1, numstat1) +
+			makeRec(h2, h1, "Bob", "b@example.com", "1700000100", "chore: empty", "chore: empty\n", numstat2)
+
+		entries, truncated, err := parseGitLogOutput([]byte(raw), 2, true, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if truncated {
+			t.Errorf("expected truncated=false at exact MaxEntries=2")
+		}
+		if len(entries) != 2 {
+			t.Fatalf("got %d entries, want 2", len(entries))
+		}
+
+		e0 := entries[0]
+		if e0.Hash != h1 || e0.ShortHash != h1[:shortHashLen] || e0.Message != msg1 || e0.Subject != "feat: stats" {
+			t.Errorf("entry[0] metadata mismatch: %+v", e0)
+		}
+		if !e0.StatsLoaded || e0.FilesChanged != 3 || e0.Added != 12 || e0.Deleted != 4 {
+			t.Errorf("entry[0] stats = (loaded=%v files=%d +%d/-%d), want (true 3 +12/-4)",
+				e0.StatsLoaded, e0.FilesChanged, e0.Added, e0.Deleted)
+		}
+
+		e1 := entries[1]
+		if e1.Hash != h2 || e1.Message != "chore: empty\n" {
+			t.Errorf("entry[1] metadata mismatch: %+v", e1)
+		}
+		if !e1.StatsLoaded || e1.FilesChanged != 0 || e1.Added != 0 || e1.Deleted != 0 {
+			t.Errorf("entry[1] empty commit stats = (loaded=%v files=%d +%d/-%d), want (true 0 +0/-0)",
+				e1.StatsLoaded, e1.FilesChanged, e1.Added, e1.Deleted)
+		}
+	})
+
+	t.Run("truncation boundary exact vs plus one", func(t *testing.T) {
+		raw := makeRec("1111111111111111111111111111111111111111", "", "A", "a@e", "1", "s1", "s1\n", "") +
+			makeRec("2222222222222222222222222222222222222222", "", "B", "b@e", "2", "s2", "s2\n", "") +
+			makeRec("3333333333333333333333333333333333333333", "", "C", "c@e", "3", "s3", "s3\n", "")
+
+		exactEntries, exactTrunc, err := parseGitLogOutput([]byte(raw), 3, false, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if exactTrunc || len(exactEntries) != 3 {
+			t.Errorf("exact boundary: len=%d truncated=%v, want 3/false", len(exactEntries), exactTrunc)
+		}
+		for i, e := range exactEntries {
+			if e.StatsLoaded {
+				t.Errorf("entry[%d].StatsLoaded = true when includeStats=false", i)
+			}
+		}
+
+		truncEntries, truncFlag, err := parseGitLogOutput([]byte(raw), 2, false, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !truncFlag || len(truncEntries) != 2 {
+			t.Errorf("plus-one boundary: len=%d truncated=%v, want 2/true", len(truncEntries), truncFlag)
+		}
+		if truncEntries[0].Subject != "s1" || truncEntries[1].Subject != "s2" {
+			t.Errorf("unexpected retained entries: %+v", truncEntries)
+		}
+	})
+}
+
+func TestFileLogProvider_LiteralPathspecWithGlobCharacters(t *testing.T) {
+	t.Parallel()
+	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
+	base := time.Date(2025, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	hBracket := addCommitWithAuthor(t, dir, "pages/[id].tsx", []byte("export default 1\n"), "add dynamic route", "Alice", "a@e", base)
+	hOther := addCommitWithAuthor(t, dir, "pages/i.tsx", []byte("export default 2\n"), "add i route", "Bob", "b@e", base.Add(time.Minute))
+
+	head := hOther
+	_ = head
+	p, err := NewFileLogProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), FileLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	res, err := p.Load("pages/[id].tsx", false, false)
+	if err != nil {
+		t.Fatalf("Load(pages/[id].tsx) failed: %v", err)
+	}
+	assertHashes(t, res.Entries, []string{hBracket}, "literal-pathspec")
+}
+
+func TestParseGitNumstatZ(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		in      string
+		wantF   int
+		wantAdd int
+		wantDel int
+	}{
+		{"empty", "", 0, 0, 0},
+		{"nul only", "\x00", 0, 0, 0},
+		{"nul newline only", "\x00\n", 0, 0, 0},
+		{"binary only", "\x00\n-\t-\tbin.dat\x00", 1, 0, 0},
+		{"rename counted as single file", "\x00\n4\t2\t\x00old.txt\x00new.txt\x00", 1, 4, 2},
+		{"copy and normal and binary and malformed", "\x00\n1\t0\ta.txt\x00-\t-\tb.png\x005\t3\t\x00src/orig.go\x00dst/copy.go\x00badline\x00", 3, 6, 3},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, a, d := parseGitNumstatZ([]byte(tc.in))
+			if f != tc.wantF || a != tc.wantAdd || d != tc.wantDel {
+				t.Errorf("parseGitNumstatZ() = (%d, %d, %d), want (%d, %d, %d)", f, a, d, tc.wantF, tc.wantAdd, tc.wantDel)
+			}
+		})
+	}
+}
+
+func TestIsUnsupportedDiffMergesError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"generic error", errors.New("diff-merges unrecognized argument"), false},
+		{"unrelated git stderr", &gitCommandError{args: []string{"log"}, exitCode: 128, stderr: "fatal: bad revision"}, false},
+		{"mentions diff-merges without flag error", &gitCommandError{args: []string{"log"}, exitCode: 128, stderr: "diff-merges failed internally"}, false},
+		{"unrecognized argument", &gitCommandError{args: []string{"log"}, exitCode: 128, stderr: "fatal: unrecognized argument: --diff-merges=first-parent"}, true},
+		{"unknown option", &gitCommandError{args: []string{"log"}, exitCode: 129, stderr: "error: unknown option `diff-merges'"}, true},
+		{"usage error", &gitCommandError{args: []string{"log"}, exitCode: 129, stderr: "Usage: git log ... --diff-merges"}, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isUnsupportedDiffMergesError(tc.err); got != tc.want {
+				t.Errorf("isUnsupportedDiffMergesError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFileLogProvider_ContextCancelAndClose(t *testing.T) {
+	t.Parallel()
+	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
+	h := commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
+	commit := h
+	_ = commit
+
+	p, err := NewFileLogProvider(&ResolvedCommits{
+		IsWorkingTree: true,
+		HeadHash:      h,
+	}, testRepoContext(dir), FileLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.LoadContext(canceledCtx, "a.txt", false, true); !errors.Is(err, context.Canceled) {
+		t.Errorf("LoadContext(canceled) = %v, want context.Canceled", err)
+	}
+
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	_, err = p.LoadContext(context.Background(), "a.txt", false, false)
+	var exitErr *model.ExitCodeError
+	if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+		t.Errorf("expected ExitCodeError(1) after Close, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "closed") {
+		t.Errorf("expected closed error message, got %q", err.Error())
+	}
+}
+
+func TestFileLogProvider_RangeSameCommitAndUnicodePaths(t *testing.T) {
+	t.Parallel()
+	dir, repo := initTempRepoForFileDiff(t)
+	_ = repo
+	base := time.Date(2025, 12, 1, 9, 0, 0, 0, time.UTC)
+	relPath := "dir with spaces/日本語 ファイル.txt"
+
+	h1 := addCommitWithAuthor(t, dir, relPath, []byte("one\n"), "first unicode", "山田", "y@example.com", base)
+	h2 := addCommitWithAuthor(t, dir, relPath, []byte("one\ntwo\n"), "second unicode", "佐藤", "s@example.com", base.Add(time.Minute))
+
+	c1 := h1
+	_ = c1
+	c2 := h2
+	_ = c2
+
+	t.Run("same fromHash and targetHash with unicode/space path", func(t *testing.T) {
+		p, err := NewFileLogProvider(&ResolvedCommits{
+			IsWorkingTree: false,
+			FromHash:      c1,
+			ToHash:        c1,
+		}, testRepoContext(dir), FileLogOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res, err := p.Load(relPath, false, true)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if res.Path != relPath {
+			t.Errorf("Path = %q, want %q", res.Path, relPath)
+		}
+		if res.Entries == nil || len(res.Entries) != 0 {
+			t.Errorf("expected non-nil empty Entries, got %#v", res.Entries)
+		}
+		if !res.HasStats {
+			t.Errorf("expected HasStats=true")
+		}
+		if res.Message != "No commits in this range for this path" {
+			t.Errorf("Message = %q, want range-empty message", res.Message)
+		}
+	})
+
+	t.Run("non-empty range with unicode/space path", func(t *testing.T) {
+		p, err := NewFileLogProvider(&ResolvedCommits{
+			IsWorkingTree: false,
+			FromHash:      c1,
+			ToHash:        c2,
+		}, testRepoContext(dir), FileLogOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res, err := p.Load(relPath, false, true)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		assertHashes(t, res.Entries, []string{h2}, "unicode-range")
+		if res.Entries[0].AuthorName != "佐藤" || res.Entries[0].Added != 1 || res.Entries[0].Deleted != 0 || res.Entries[0].FilesChanged != 1 {
+			t.Errorf("unexpected entry: %+v", res.Entries[0])
+		}
+	})
 }

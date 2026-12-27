@@ -1,6 +1,8 @@
 package aggregator
 
 import (
+	"errors"
+	"io/fs"
 	"math"
 	"path"
 	"path/filepath"
@@ -185,23 +187,79 @@ func NormalizeTarget(repoRoot, cwd, target string) (normTarget, displayTarget st
 		absTarget = filepath.Clean(filepath.Join(cwd, target))
 	}
 
-	relToRepo, err := filepath.Rel(repoRoot, absTarget)
-	if err != nil {
-		return "", "", model.NewInputError("failed to resolve target path relative to repository: %w", err)
+	relToRepo, relErr := filepath.Rel(repoRoot, absTarget)
+	cleanRel := ""
+	if relErr == nil {
+		cleanRel = filepath.ToSlash(filepath.Clean(relToRepo))
 	}
 
-	cleanRel := filepath.ToSlash(filepath.Clean(relToRepo))
+	if relErr != nil || isOutsideRelPath(cleanRel) {
+		evalRepo, okRepo := evalPathWithMissingTail(repoRoot)
+		evalTarget, okTarget := evalPathWithMissingTail(absTarget)
+		if okRepo && okTarget {
+			if evalRel, evalErr := filepath.Rel(evalRepo, evalTarget); evalErr == nil {
+				evalClean := filepath.ToSlash(filepath.Clean(evalRel))
+				if !isOutsideRelPath(evalClean) {
+					relErr = nil
+					cleanRel = evalClean
+				}
+			}
+		}
+	}
+
+	if relErr != nil {
+		return "", "", model.NewInputError("failed to resolve target path relative to repository: %w", relErr)
+	}
+
 	if cleanRel == "." || cleanRel == "" {
 		return ".", ".", nil
 	}
 
-	if strings.HasPrefix(cleanRel, "..") {
+	if isOutsideRelPath(cleanRel) {
 		return "", "", model.NewInputError("target path %q is outside repository root %q", target, repoRoot)
 	}
 
 	// Format with trailing slash for directories
 	dirWithSlash := strings.TrimSuffix(cleanRel, "/") + "/"
 	return dirWithSlash, dirWithSlash, nil
+}
+
+func isOutsideRelPath(cleanRel string) bool {
+	return cleanRel == ".." || strings.HasPrefix(cleanRel, "../")
+}
+
+// evalPathWithMissingTail resolves symlinks for the longest existing prefix of p
+// and reattaches any non-existent trailing path segments.
+func evalPathWithMissingTail(p string) (string, bool) {
+	clean := filepath.Clean(p)
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err == nil {
+		return resolved, true
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return "", false
+	}
+
+	var tail []string
+	curr := clean
+	for {
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(curr))
+		curr = parent
+		resolved, err = filepath.EvalSymlinks(curr)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), true
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", false
+		}
+	}
 }
 
 func getBucketKey(targetPrefix, relPath string, depth int) (bucketKey string, isRoot bool) {

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -186,7 +187,7 @@ func TestSummaryModal_OpenCloseTabSwitchAndMutualExclusion(t *testing.T) {
 	report := makeSummaryTreeReport()
 	app := NewAppModel(report, Options{
 		NoColor: true,
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			return makeSampleRiskReport("last 90d", 3), nil
 		},
 	})
@@ -291,7 +292,7 @@ func TestSummaryModal_BlockedInFilterSearchAndDrill(t *testing.T) {
 	t.Run("blocked_in_detail_search", func(t *testing.T) {
 		app := NewAppModel(makeSummaryTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+Some line\n"}, nil
 			},
 		})
@@ -360,27 +361,27 @@ func TestSummaryModal_FixedOuterDimensionsAcrossTabsAndColorModes(t *testing.T) 
 		t.Run(mode, func(t *testing.T) {
 			scenarios := []struct {
 				name       string
-				riskLoader func() (model.RiskReport, error)
+				riskLoader func(context.Context) (model.RiskReport, error)
 				loadErr    error
 				loading    bool
 			}{
 				{
 					name: "loaded_25_authors",
-					riskLoader: func() (model.RiskReport, error) {
+					riskLoader: func(_ context.Context) (model.RiskReport, error) {
 						return makeSampleRiskReport("last 90d, 200 commits cap", 25), nil
 					},
 				},
 				{
 					name:    "loading",
 					loading: true,
-					riskLoader: func() (model.RiskReport, error) {
+					riskLoader: func(_ context.Context) (model.RiskReport, error) {
 						return model.RiskReport{}, nil
 					},
 				},
 				{
 					name:    "error",
 					loadErr: errors.New("boom: failed to walk history with a very long error message that exceeds modal inner width"),
-					riskLoader: func() (model.RiskReport, error) {
+					riskLoader: func(_ context.Context) (model.RiskReport, error) {
 						return model.RiskReport{}, nil
 					},
 				},
@@ -431,7 +432,7 @@ func TestSummaryModal_AsyncRiskLoaderSharingAndErrorStates(t *testing.T) {
 		loadCalls := 0
 		app := NewAppModel(makeSummaryTreeReport(), Options{
 			NoColor: true,
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				loadCalls++
 				return makeSampleRiskReport("last 90d", 2), nil
 			},
@@ -490,7 +491,7 @@ func TestSummaryModal_AsyncRiskLoaderSharingAndErrorStates(t *testing.T) {
 		loadCalls := 0
 		app := NewAppModel(makeSummaryTreeReport(), Options{
 			NoColor: true,
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				loadCalls++
 				return model.RiskReport{}, errors.New("history corrupt")
 			},
@@ -623,7 +624,7 @@ func TestSummaryModal_OverviewContentAndInlineBar(t *testing.T) {
 func TestSummaryModal_AuthorsScrollingAndClamp(t *testing.T) {
 	app := NewAppModel(makeSummaryTreeReport(), Options{
 		NoColor: true,
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			return makeSampleRiskReport("", 25), nil // comparison range (empty WindowLabel)
 		},
 	})
@@ -716,7 +717,7 @@ func TestSummaryModal_AuthorFilteringAndTwoStageEscUnwind(t *testing.T) {
 	setTrueColorProfile(t)
 	app := NewAppModel(makeSummaryTreeReport(), Options{
 		NoColor: true,
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			rep := makeSampleRiskReport("last 90d", 3)
 			// Third author has empty TouchedFiles to test 0-match filter safety.
 			rep.Authors[2] = model.AuthorSummary{
@@ -916,7 +917,7 @@ func TestSummaryModal_ResponsiveSizes(t *testing.T) {
 				app := NewAppModel(makeSummaryTreeReport(), Options{
 					NoColor:    noColor,
 					RangeLabel: "main..feature/very-long-branch-name",
-					RiskLoader: func() (model.RiskReport, error) {
+					RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 						return makeSampleRiskReport("last 90d", 25), nil
 					},
 				})
@@ -1003,7 +1004,7 @@ func TestSummaryModal_ANSISanitizationAndNoColorGuarantee(t *testing.T) {
 	appColor := NewAppModel(makeMalReport(), Options{
 		NoColor:    false,
 		RangeLabel: malRange,
-		RiskLoader: func() (model.RiskReport, error) { return makeMalRisk(), nil },
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) { return makeMalRisk(), nil },
 	})
 	_, _ = appColor.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	execCmd(appColor, keyCmd(appColor, keyRune('S')))
@@ -1034,7 +1035,7 @@ func TestSummaryModal_ANSISanitizationAndNoColorGuarantee(t *testing.T) {
 	appNC := NewAppModel(makeMalReport(), Options{
 		NoColor:    true,
 		RangeLabel: malRange,
-		RiskLoader: func() (model.RiskReport, error) { return makeMalRisk(), nil },
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) { return makeMalRisk(), nil },
 	})
 	_, _ = appNC.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	execCmd(appNC, keyCmd(appNC, keyRune('S')))

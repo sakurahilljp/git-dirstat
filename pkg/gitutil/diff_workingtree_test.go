@@ -2,60 +2,55 @@ package gitutil
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/filter"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
 func TestDiffWorkingTreeStream_AllStatus(t *testing.T) {
-	dir, repo := createTempGitRepo(t)
-	defer os.RemoveAll(dir)
+	t.Parallel()
+	dir := initTestGitRepo(t)
 
-	addCommit(t, repo, dir, "unmodified.txt", []byte("line1\nline2\n"), "c1")
-	addCommit(t, repo, dir, "modified.txt", []byte("line1\nline2\n"), "c2")
-	addCommit(t, repo, dir, "modified_staged.txt", []byte("line1\nline2\n"), "c3")
-	h4 := addCommit(t, repo, dir, "deleted.txt", []byte("line1\nline2\n"), "c4")
-
-	head, err := repo.CommitObject(h4)
-	if err != nil {
-		t.Fatalf("failed to get head: %v", err)
-	}
-
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatalf("failed to get wt: %v", err)
-	}
+	commitTestFile(t, dir, "unmodified.txt", []byte("line1\nline2\n"), "c1")
+	commitTestFile(t, dir, "modified.txt", []byte("line1\nline2\n"), "c2")
+	commitTestFile(t, dir, "modified_staged.txt", []byte("line1\nline2\n"), "c3")
+	headHash := commitTestFile(t, dir, "deleted.txt", []byte("line1\nline2\n"), "c4")
 
 	// modify unstaged
-	os.WriteFile(filepath.Join(dir, "modified.txt"), []byte("line1\nline2\nline3\n"), 0644)
+	if err := os.WriteFile(filepath.Join(dir, "modified.txt"), []byte("line1\nline2\nline3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	// modify staged
-	os.WriteFile(filepath.Join(dir, "modified_staged.txt"), []byte("line1\nline2\nline3\n"), 0644)
-	wt.Add("modified_staged.txt")
+	stageTestFile(t, dir, "modified_staged.txt", []byte("line1\nline2\nline3\n"))
 
 	// delete
-	os.Remove(filepath.Join(dir, "deleted.txt"))
+	if err := os.Remove(filepath.Join(dir, "deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
 
-	// untracked (should be ignored by our logic)
-	os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("line1\n"), 0644)
+	// untracked (should be ignored)
+	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("line1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	// added to index
-	os.WriteFile(filepath.Join(dir, "added.txt"), []byte("line1\nline2\n"), 0644)
-	wt.Add("added.txt")
+	stageTestFile(t, dir, "added.txt", []byte("line1\nline2\n"))
 
 	pf := filter.NewPathFilter("", nil)
 
 	var diffs []model.FileDiff
-	err = DiffWorkingTreeStream(repo, head, dir, DiffOptions{PathFilter: pf}, func(d model.FileDiff) error {
+	err := DiffWorkingTreeStream(context.Background(), testRepoContext(dir), headHash, DiffOptions{PathFilter: pf}, func(d model.FileDiff) error {
 		diffs = append(diffs, d)
 		return nil
 	})
@@ -109,36 +104,25 @@ func TestDiffWorkingTreeStream_AllStatus(t *testing.T) {
 	}
 }
 
-func setupParallelWorkingTreeRepo(t *testing.T) (string, *git.Repository, *object.Commit, map[string]model.FileDiff) {
+func setupParallelWorkingTreeRepo(t *testing.T) (string, string, map[string]model.FileDiff) {
 	t.Helper()
 
-	dir := t.TempDir()
-	repo, err := git.PlainInit(dir, false)
-	if err != nil {
-		t.Fatalf("failed to init git repo: %v", err)
-	}
-	wt, err := repo.Worktree()
-	if err != nil {
-		t.Fatalf("failed to get worktree: %v", err)
-	}
+	dir := initTestGitRepo(t)
 
 	writeFile := func(relPath string, content []byte) {
 		t.Helper()
 		fullPath := filepath.Join(dir, filepath.FromSlash(relPath))
-		if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 			t.Fatalf("failed to mkdir for %s: %v", relPath, err)
 		}
-		if err := os.WriteFile(fullPath, content, 0644); err != nil {
+		if err := os.WriteFile(fullPath, content, 0o644); err != nil {
 			t.Fatalf("failed to write %s: %v", relPath, err)
 		}
 	}
 
 	writeAndStage := func(relPath string, content []byte) {
 		t.Helper()
-		writeFile(relPath, content)
-		if _, err := wt.Add(relPath); err != nil {
-			t.Fatalf("failed to stage %s: %v", relPath, err)
-		}
+		stageTestFile(t, dir, relPath, content)
 	}
 
 	removeFile := func(relPath string) {
@@ -148,8 +132,6 @@ func setupParallelWorkingTreeRepo(t *testing.T) (string, *git.Repository, *objec
 		}
 	}
 
-	// Build initial HEAD tree with deeply nested subdirectories sharing prefixes
-	// to heavily exercise go-git's (*Tree).FindEntry cache.
 	largeBinA := append(bytes.Repeat([]byte{0x00, 0x11, 0x22, 0x33}, 4096), 0xAA)
 	largeBinB := append(bytes.Repeat([]byte{0x00, 0x11, 0x22, 0x33}, 4096), 0xBB)
 
@@ -204,23 +186,11 @@ func setupParallelWorkingTreeRepo(t *testing.T) (string, *git.Repository, *objec
 	}
 
 	for relPath, content := range initialFiles {
-		writeAndStage(relPath, content)
+		writeFile(relPath, content)
 	}
-
-	headHash, err := wt.Commit("initial nested tree", &git.CommitOptions{
-		Author: &object.Signature{
-			Name:  "Test",
-			Email: "test@example.com",
-			When:  time.Now(),
-		},
-	})
-	if err != nil {
-		t.Fatalf("failed to commit initial tree: %v", err)
-	}
-	headCommit, err := repo.CommitObject(headHash)
-	if err != nil {
-		t.Fatalf("failed to get head commit: %v", err)
-	}
+	runTestGit(t, dir, "add", ".")
+	runTestGit(t, dir, "commit", "-m", "initial nested tree")
+	headHash := runTestGit(t, dir, "rev-parse", "HEAD")
 
 	expected := map[string]model.FileDiff{}
 
@@ -308,13 +278,13 @@ func setupParallelWorkingTreeRepo(t *testing.T) (string, *git.Repository, *objec
 	writeFile("assets/conv/bin_to_text.dat", []byte("now plain text\n"))
 	expected["assets/conv/bin_to_text.dat"] = model.FileDiff{Path: "assets/conv/bin_to_text.dat", IsBinary: true, Status: model.FileStatusModified}
 
-	return dir, repo, headCommit, expected
+	return dir, headHash, expected
 }
 
-func collectWorkingTreeDiffsMap(t *testing.T, repo *git.Repository, head *object.Commit, dir string, opts DiffOptions) map[string]model.FileDiff {
+func collectWorkingTreeDiffsMap(t *testing.T, repoCtx *RepositoryContext, headHash string, opts DiffOptions) map[string]model.FileDiff {
 	t.Helper()
 	got := make(map[string]model.FileDiff)
-	err := DiffWorkingTreeStream(repo, head, dir, opts, func(d model.FileDiff) error {
+	err := DiffWorkingTreeStream(context.Background(), repoCtx, headHash, opts, func(d model.FileDiff) error {
 		if prev, exists := got[d.Path]; exists {
 			t.Errorf("duplicate diff emitted for %s: prev=%+v, new=%+v", d.Path, prev, d)
 		}
@@ -322,53 +292,37 @@ func collectWorkingTreeDiffsMap(t *testing.T, repo *git.Repository, head *object
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("DiffWorkingTreeStream(workers=%d) failed: %v", opts.Workers, err)
+		t.Fatalf("DiffWorkingTreeStream failed: %v", err)
 	}
 	return got
 }
 
-func TestDiffWorkingTreeStream_ParallelWorkersConsistency(t *testing.T) {
-	dir, repo, head, expected := setupParallelWorkingTreeRepo(t)
+func TestDiffWorkingTreeStream_Consistency(t *testing.T) {
+	t.Parallel()
+	dir, headHash, expected := setupParallelWorkingTreeRepo(t)
+	repoCtx := testRepoContext(dir)
 
-	workerModes := []struct {
-		name    string
-		workers int
-	}{
-		{name: "serial_1", workers: 1},
-		{name: "auto_0", workers: 0},
-		{name: "parallel_4", workers: 4},
-	}
+	t.Run("stream", func(t *testing.T) {
+		got := collectWorkingTreeDiffsMap(t, repoCtx, headHash, DiffOptions{})
 
-	var baseline map[string]model.FileDiff
-	for _, tc := range workerModes {
-		t.Run(tc.name, func(t *testing.T) {
-			got := collectWorkingTreeDiffsMap(t, repo, head, dir, DiffOptions{Workers: tc.workers})
-
-			if !reflect.DeepEqual(got, expected) {
-				for path, wantDiff := range expected {
-					if gotDiff, ok := got[path]; !ok {
-						t.Errorf("missing diff for %s (want %+v)", path, wantDiff)
-					} else if gotDiff != wantDiff {
-						t.Errorf("diff mismatch for %s: got %+v, want %+v", path, gotDiff, wantDiff)
-					}
-				}
-				for path, gotDiff := range got {
-					if _, ok := expected[path]; !ok {
-						t.Errorf("unexpected diff for %s: %+v", path, gotDiff)
-					}
+		if !reflect.DeepEqual(got, expected) {
+			for path, wantDiff := range expected {
+				if gotDiff, ok := got[path]; !ok {
+					t.Errorf("missing diff for %s (want %+v)", path, wantDiff)
+				} else if gotDiff != wantDiff {
+					t.Errorf("diff mismatch for %s: got %+v, want %+v", path, gotDiff, wantDiff)
 				}
 			}
-
-			if baseline == nil {
-				baseline = got
-			} else if !reflect.DeepEqual(got, baseline) {
-				t.Errorf("workers=%d produced different results from baseline", tc.workers)
+			for path, gotDiff := range got {
+				if _, ok := expected[path]; !ok {
+					t.Errorf("unexpected diff for %s: %+v", path, gotDiff)
+				}
 			}
-		})
-	}
+		}
+	})
 
 	t.Run("DiffWorkingTree_wrapper", func(t *testing.T) {
-		diffs, err := DiffWorkingTree(repo, head, dir)
+		diffs, err := DiffWorkingTree(context.Background(), repoCtx, headHash)
 		if err != nil {
 			t.Fatalf("DiffWorkingTree failed: %v", err)
 		}
@@ -385,8 +339,10 @@ func TestDiffWorkingTreeStream_ParallelWorkersConsistency(t *testing.T) {
 	})
 }
 
-func TestDiffWorkingTreeStream_ParallelWithPathFilter(t *testing.T) {
-	dir, repo, head, allExpected := setupParallelWorkingTreeRepo(t)
+func TestDiffWorkingTreeStream_WithPathFilter(t *testing.T) {
+	t.Parallel()
+	dir, headHash, allExpected := setupParallelWorkingTreeRepo(t)
+	repoCtx := testRepoContext(dir)
 	pf := filter.NewPathFilter("src/", []string{"src/pkg/util/**"})
 
 	expected := make(map[string]model.FileDiff)
@@ -399,49 +355,43 @@ func TestDiffWorkingTreeStream_ParallelWithPathFilter(t *testing.T) {
 		t.Fatal("test setup error: expected filtered diffs to be non-empty")
 	}
 
-	for _, workers := range []int{1, 0, 4} {
-		t.Run(fmt.Sprintf("workers_%d", workers), func(t *testing.T) {
-			got := collectWorkingTreeDiffsMap(t, repo, head, dir, DiffOptions{
-				PathFilter: pf,
-				Workers:    workers,
-			})
-			if !reflect.DeepEqual(got, expected) {
-				t.Errorf("filtered diffs mismatch for workers=%d: got %d entries, want %d entries", workers, len(got), len(expected))
-				for path, wantDiff := range expected {
-					if gotDiff, ok := got[path]; !ok {
-						t.Errorf("missing %s (want %+v)", path, wantDiff)
-					} else if gotDiff != wantDiff {
-						t.Errorf("mismatch %s: got %+v, want %+v", path, gotDiff, wantDiff)
-					}
-				}
-				for path, gotDiff := range got {
-					if _, ok := expected[path]; !ok {
-						t.Errorf("unexpected %s: %+v", path, gotDiff)
-					}
-				}
+	got := collectWorkingTreeDiffsMap(t, repoCtx, headHash, DiffOptions{
+		PathFilter: pf,
+	})
+	if !reflect.DeepEqual(got, expected) {
+		t.Errorf("filtered diffs mismatch: got %d entries, want %d entries", len(got), len(expected))
+		for path, wantDiff := range expected {
+			if gotDiff, ok := got[path]; !ok {
+				t.Errorf("missing %s (want %+v)", path, wantDiff)
+			} else if gotDiff != wantDiff {
+				t.Errorf("mismatch %s: got %+v, want %+v", path, gotDiff, wantDiff)
 			}
-		})
+		}
+		for path, gotDiff := range got {
+			if _, ok := expected[path]; !ok {
+				t.Errorf("unexpected %s: %+v", path, gotDiff)
+			}
+		}
 	}
 }
 
-func TestDiffWorkingTreeStream_ParallelEarlyConsumerError(t *testing.T) {
-	dir, repo, head, expected := setupParallelWorkingTreeRepo(t)
+func TestDiffWorkingTreeStream_EarlyConsumerError(t *testing.T) {
+	t.Parallel()
+	dir, headHash, expected := setupParallelWorkingTreeRepo(t)
 	if len(expected) < 20 {
 		t.Fatalf("test setup error: expected >= 20 changed files to stress cancellation, got %d", len(expected))
 	}
+	repoCtx := testRepoContext(dir)
 
 	sentinelErr := errors.New("stop consuming")
 
 	cases := []struct {
-		name    string
-		workers int
-		stopAt  int
+		name   string
+		stopAt int
 	}{
-		{name: "serial_stop_1", workers: 1, stopAt: 1},
-		{name: "auto_stop_1", workers: 0, stopAt: 1},
-		{name: "auto_stop_5", workers: 0, stopAt: 5},
-		{name: "parallel_4_stop_1", workers: 4, stopAt: 1},
-		{name: "parallel_4_stop_3", workers: 4, stopAt: 3},
+		{name: "stop_1", stopAt: 1},
+		{name: "stop_3", stopAt: 3},
+		{name: "stop_5", stopAt: 5},
 	}
 
 	for _, tc := range cases {
@@ -449,7 +399,7 @@ func TestDiffWorkingTreeStream_ParallelEarlyConsumerError(t *testing.T) {
 			calls := 0
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- DiffWorkingTreeStream(repo, head, dir, DiffOptions{Workers: tc.workers}, func(d model.FileDiff) error {
+				errCh <- DiffWorkingTreeStream(context.Background(), repoCtx, headHash, DiffOptions{}, func(d model.FileDiff) error {
 					calls++
 					if calls == tc.stopAt {
 						return sentinelErr
@@ -464,12 +414,373 @@ func TestDiffWorkingTreeStream_ParallelEarlyConsumerError(t *testing.T) {
 					t.Fatalf("expected sentinel error %v, got %v", sentinelErr, err)
 				}
 			case <-time.After(10 * time.Second):
-				t.Fatalf("DiffWorkingTreeStream deadlocked on consumer error (workers=%d, stopAt=%d)", tc.workers, tc.stopAt)
+				t.Fatalf("DiffWorkingTreeStream deadlocked on consumer error (stopAt=%d)", tc.stopAt)
 			}
 
 			if calls != tc.stopAt {
 				t.Errorf("expected consumer to be called %d times, got %d", tc.stopAt, calls)
 			}
 		})
+	}
+}
+
+func TestDiffWorkingTree_UntrackedAndModified(t *testing.T) {
+	t.Parallel()
+	dir := initTestGitRepo(t)
+
+	c1 := commitTestFile(t, dir, "tracked.txt", []byte("line 1\nline 2\n"), "initial")
+
+	// Modify tracked.txt on disk (unstaged)
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("line 1\nline 2\nline 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add new untracked file (should be excluded)
+	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("should be ignored\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add new staged file
+	stageTestFile(t, dir, "staged.txt", []byte("staged content\n"))
+
+	diffs, err := DiffWorkingTree(context.Background(), testRepoContext(dir), c1)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	foundTracked := false
+	foundStaged := false
+
+	for _, d := range diffs {
+		if d.Path == "untracked.txt" {
+			t.Errorf("untracked.txt must not be present in working tree diff")
+		}
+		if d.Path == "tracked.txt" {
+			foundTracked = true
+			if d.Added != 1 || d.Deleted != 0 {
+				t.Errorf("unexpected tracked.txt diff: %+v", d)
+			}
+		}
+		if d.Path == "staged.txt" {
+			foundStaged = true
+			if d.Added != 1 || d.Deleted != 0 {
+				t.Errorf("unexpected staged.txt diff: %+v", d)
+			}
+		}
+	}
+
+	if !foundTracked || !foundStaged {
+		t.Errorf("expected tracked and staged diffs, got: %+v", diffs)
+	}
+}
+
+func TestDiffWorkingTreeStream_WorktreeAndNonWorktreeGuards(t *testing.T) {
+	t.Parallel()
+	mainDir := initTestGitRepo(t)
+	c1 := commitTestFile(t, mainDir, "tracked.txt", []byte("one\ntwo\n"), "init")
+
+	t.Run("bare repo and .git directory reject working tree diff", func(t *testing.T) {
+		bareDir := filepath.Join(t.TempDir(), "bare.git")
+		runTestGit(t, "", "clone", "--bare", mainDir, bareDir)
+		bareCtx, err := OpenRepository(context.Background(), bareDir)
+		if err != nil {
+			t.Fatalf("OpenRepository(bare): %v", err)
+		}
+		if _, err := DiffWorkingTree(context.Background(), bareCtx, c1); err == nil || !strings.Contains(err.Error(), "requires a git worktree") {
+			t.Fatalf("bare DiffWorkingTree err = %v, want worktree required error", err)
+		}
+
+		dotGitCtx, err := OpenRepository(context.Background(), filepath.Join(mainDir, ".git"))
+		if err != nil {
+			t.Fatalf("OpenRepository(.git): %v", err)
+		}
+		if _, err := DiffWorkingTree(context.Background(), dotGitCtx, c1); err == nil || !strings.Contains(err.Error(), "requires a git worktree") {
+			t.Fatalf(".git DiffWorkingTree err = %v, want worktree required error", err)
+		}
+	})
+
+	t.Run("linked worktree combines staged and unstaged changes and excludes untracked", func(t *testing.T) {
+		wtDir := addTestWorktree(t, mainDir, "wt-changes", c1)
+		wtCtx, err := OpenRepository(context.Background(), wtDir)
+		if err != nil {
+			t.Fatalf("OpenRepository(wt): %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(wtDir, "tracked.txt"), []byte("one\ntwo\nthree\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtDir, "staged.txt"), []byte("staged1\nstaged2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, wtDir, "add", "staged.txt")
+		if err := os.WriteFile(filepath.Join(wtDir, "untracked.txt"), []byte("ignore\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		diffs, err := DiffWorkingTree(context.Background(), wtCtx, c1)
+		if err != nil {
+			t.Fatalf("DiffWorkingTree(wt): %v", err)
+		}
+		got := collectDiffsByPath(diffs)
+		want := map[string]model.FileDiff{
+			"tracked.txt": {Path: "tracked.txt", Added: 1, Deleted: 0, Status: model.FileStatusModified},
+			"staged.txt":  {Path: "staged.txt", Added: 2, Deleted: 0, Status: model.FileStatusAdded},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("mode-only change and clean working tree", func(t *testing.T) {
+		cleanDir := initTestGitRepo(t)
+		head := commitTestFile(t, cleanDir, "run.sh", []byte("#!/bin/sh\necho hi\n"), "init")
+		cleanCtx, err := OpenRepository(context.Background(), cleanDir)
+		if err != nil {
+			t.Fatalf("OpenRepository: %v", err)
+		}
+		diffs, err := DiffWorkingTree(context.Background(), cleanCtx, head)
+		if err != nil || len(diffs) != 0 {
+			t.Fatalf("clean working tree = (%+v, %v), want empty", diffs, err)
+		}
+
+		if runtime.GOOS == "windows" {
+			t.Skip("executable mode bit test skipped on Windows")
+		}
+		if err := os.Chmod(filepath.Join(cleanDir, "run.sh"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		diffs, err = DiffWorkingTree(context.Background(), cleanCtx, head)
+		if err != nil {
+			t.Fatalf("mode-only DiffWorkingTree: %v", err)
+		}
+		if len(diffs) != 1 || diffs[0].Path != "run.sh" || diffs[0].Added != 0 || diffs[0].Deleted != 0 || diffs[0].Status != model.FileStatusModified {
+			t.Fatalf("mode-only got %+v, want single modified 0/0 run.sh", diffs)
+		}
+	})
+
+	t.Run("invalid head hash rejected", func(t *testing.T) {
+		repoCtx, err := OpenRepository(context.Background(), mainDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := DiffWorkingTreeStream(context.Background(), repoCtx, "not-a-hash", DiffOptions{}, func(model.FileDiff) error { return nil }); err == nil {
+			t.Errorf("expected error for invalid head hash")
+		}
+		if err := DiffWorkingTreeStream(context.Background(), repoCtx, strings.Repeat("0", 40), DiffOptions{}, func(model.FileDiff) error { return nil }); err == nil {
+			t.Errorf("expected error for zero head hash")
+		}
+	})
+}
+
+func TestDiffWorkingTreeStream_ModeOnlyChange(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX executable mode bit tests skipped on Windows")
+	}
+
+	dir := initTestGitRepo(t)
+	_ = commitTestFile(t, dir, "script.sh", []byte("#!/bin/sh\necho ok\n"), "init script")
+	runTestGit(t, dir, "update-index", "--chmod=+x", "script.sh")
+	runTestGit(t, dir, "commit", "-m", "chmod +x")
+	c2 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	repoCtx, err := OpenRepository(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("OpenRepository: %v", err)
+	}
+
+	if err := os.Chmod(filepath.Join(dir, "script.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "script.sh"), 0o755) })
+
+	var got []model.FileDiff
+	err = DiffWorkingTreeStream(context.Background(), repoCtx, c2, DiffOptions{}, func(d model.FileDiff) error {
+		got = append(got, d)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DiffWorkingTreeStream: %v", err)
+	}
+	want := []model.FileDiff{{Path: "script.sh", Added: 0, Deleted: 0, IsBinary: false, Status: model.FileStatusModified}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestDiffWorkingTree_ContextCancellation(t *testing.T) {
+	t.Parallel()
+	dir := initTestGitRepo(t)
+	c1 := commitTestFile(t, dir, "a.txt", []byte("1\n"), "c1")
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("1\n2\n"), 0o644); err != nil {
+		t.Fatalf("failed to write a.txt: %v", err)
+	}
+	repoCtx, err := OpenRepository(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("OpenRepository: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	deadlineCtx, deadlineCancel := context.WithDeadline(context.Background(), testBaseTime())
+	defer deadlineCancel()
+
+	t.Run("DiffWorkingTreeStream canceled", func(t *testing.T) {
+		called := false
+		err := DiffWorkingTreeStream(canceledCtx, repoCtx, c1, DiffOptions{}, func(model.FileDiff) error {
+			called = true
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err=%v, want context.Canceled", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.Canceled, not ExitCodeError: %v", err)
+		}
+		if called {
+			t.Errorf("consumer must not be called when ctx is canceled")
+		}
+	})
+
+	t.Run("DiffWorkingTree deadline exceeded", func(t *testing.T) {
+		_, err := DiffWorkingTree(deadlineCtx, repoCtx, c1)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.DeadlineExceeded, not ExitCodeError: %v", err)
+		}
+	})
+
+	t.Run("nil context succeeds", func(t *testing.T) {
+		//nolint:staticcheck // intentionally verifying nil ctx normalization
+		diffs, err := DiffWorkingTree(nil, repoCtx, c1)
+		if err != nil {
+			t.Fatalf("DiffWorkingTree(nil): %v", err)
+		}
+		if len(diffs) != 1 || diffs[0].Path != "a.txt" {
+			t.Errorf("unexpected diffs: %+v", diffs)
+		}
+	})
+
+	t.Run("mid-stream cancellation inside consumer stops immediately", func(t *testing.T) {
+		_ = commitTestFile(t, dir, "b.txt", []byte("1\n"), "c2")
+		if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("1\n2\n"), 0o644); err != nil {
+			t.Fatalf("failed to write b.txt: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var count int
+		err := DiffWorkingTreeStream(ctx, repoCtx, c1, DiffOptions{}, func(model.FileDiff) error {
+			count++
+			cancel()
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err=%v, want context.Canceled", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.Canceled, not ExitCodeError: %v", err)
+		}
+		if count != 1 {
+			t.Errorf("expected consumer to be called once, got %d", count)
+		}
+	})
+}
+
+func TestDiffWorkingTreeStream_TargetPathspecPushdown(t *testing.T) {
+	t.Parallel()
+	dir := initTestGitRepo(t)
+	repoCtx := testRepoContext(dir)
+
+	commitTestFile(t, dir, "src/api/keep.go", []byte("line1\n"), "c1")
+	commitTestFile(t, dir, "src/api/drop.go", []byte("line1\n"), "c2")
+	commitTestFile(t, dir, "src/api/gen/reinclude.go", []byte("line1\n"), "c3")
+	commitTestFile(t, dir, "src/api2/sibling.go", []byte("line1\n"), "c4")
+	headHash := commitTestFile(t, dir, "dir[1]/item.go", []byte("line1\n"), "c5")
+
+	// Mix staged and unstaged changes.
+	for _, rel := range []string{"src/api/keep.go", "src/api/drop.go", "src/api/gen/reinclude.go", "src/api2/sibling.go", "dir[1]/item.go"} {
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte("line1\nline2\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	runTestGit(t, dir, "add", "src/api/keep.go", "src/api2/sibling.go")
+
+	collect := func(pf *filter.PathFilter) []string {
+		t.Helper()
+		var paths []string
+		err := DiffWorkingTreeStream(context.Background(), repoCtx, headHash, DiffOptions{PathFilter: pf}, func(d model.FileDiff) error {
+			paths = append(paths, d.Path)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("DiffWorkingTreeStream failed: %v", err)
+		}
+		return paths
+	}
+
+	t.Run("normal subdir isolates sibling and applies excludes with negation", func(t *testing.T) {
+		pf := filter.NewPathFilter("src/api/", []string{"drop.go", "gen/", "!src/api/gen/reinclude.go"})
+		got := collect(pf)
+		want := []string{"src/api/gen/reinclude.go", "src/api/keep.go"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("nonexistent target returns empty without error", func(t *testing.T) {
+		if got := collect(filter.NewPathFilter("nonexistent/", nil)); len(got) != 0 {
+			t.Errorf("expected empty, got %v", got)
+		}
+	})
+
+	t.Run("glob bracket directory falls back safely", func(t *testing.T) {
+		got := collect(filter.NewPathFilter("dir[1]/", nil))
+		want := []string{"dir[1]/item.go"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+}
+
+// Serial test: mutates PATH via installFakeGitScript.
+func TestDiffWorkingTreeStream_PathspecArgsVerification(t *testing.T) {
+	dir := initTestGitRepo(t)
+	repoCtx := testRepoContext(dir)
+	headHash := commitTestFile(t, dir, "src/api/a.go", []byte("1\n"), "c1")
+
+	logFile := filepath.Join(t.TempDir(), "wt-args.log")
+	quotedLogFile := "'" + strings.ReplaceAll(logFile, "'", "'\\''") + "'"
+	installFakeGitScript(t, fmt.Sprintf("printf '%%s\\n' \"$*\" >> %s\nexec \"$REAL_GIT\" \"$@\"\n", quotedLogFile))
+
+	runAndLastLine := func(pf *filter.PathFilter) string {
+		t.Helper()
+		if err := os.WriteFile(logFile, nil, 0o600); err != nil {
+			t.Fatalf("truncate log: %v", err)
+		}
+		if err := DiffWorkingTreeStream(context.Background(), repoCtx, headHash, DiffOptions{PathFilter: pf}, func(model.FileDiff) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("DiffWorkingTreeStream failed: %v", err)
+		}
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		return lines[len(lines)-1]
+	}
+
+	safeLine := runAndLastLine(filter.NewPathFilter("src/api/", nil))
+	if !strings.HasSuffix(safeLine, " -- src/api/") {
+		t.Errorf("expected pathspec pushed down after '--', got args: %q", safeLine)
+	}
+
+	metaLine := runAndLastLine(filter.NewPathFilter("dir[1]/", nil))
+	if !strings.HasSuffix(metaLine, " --") {
+		t.Errorf("expected metacharacter target to omit pathspec after '--', got args: %q", metaLine)
 	}
 }

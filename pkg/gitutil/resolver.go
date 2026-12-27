@@ -1,88 +1,117 @@
 package gitutil
 
 import (
+	"bufio"
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
-// ResolvedCommits contains the resolved commits to compare.
+// ResolvedCommits contains the resolved commit hashes to compare.
 type ResolvedCommits struct {
 	IsWorkingTree bool
-	HeadCommit    *object.Commit
-	FromCommit    *object.Commit
-	ToCommit      *object.Commit
+	HeadHash      string
+	FromHash      string
+	ToHash        string
+	// Commit1Hash holds the resolved lowercase hash of CommitOptions.Commit1 for
+	// CommitSpecThreeDot, allowing FormatComparisonRange to skip a redundant rev-parse.
+	Commit1Hash string
 }
 
-// ResolveCommits resolves the commit specifications into git commit objects.
-func ResolveCommits(repo *git.Repository, opts model.CommitOptions) (*ResolvedCommits, error) {
-	// Always resolve HEAD first to ensure valid reference
-	headCommit, err := resolveCommit(repo, "HEAD")
-	if err != nil {
+// ResolveCommits resolves the commit specifications into full lowercase commit object hashes.
+func ResolveCommits(ctx context.Context, repoCtx *RepositoryContext, opts model.CommitOptions) (*ResolvedCommits, error) {
+	if repoCtx == nil || strings.TrimSpace(repoCtx.GitDir) == "" {
+		return nil, model.NewRuntimeError("repository context with git directory is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	// Reuse validated HeadHash captured by OpenRepository when available.
+	headHash := normalizeObjectHash(repoCtx.HeadHash)
+	if !isValidObjectHash(headHash) || isZeroObjectHash(headHash) {
+		var err error
+		headHash, err = resolveCommitHash(ctx, repoCtx.GitDir, "HEAD")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	resolveRef := func(ref string) (string, error) {
+		if strings.TrimSpace(ref) == "HEAD" {
+			return headHash, nil
+		}
+		return resolveCommitHash(ctx, repoCtx.GitDir, ref)
 	}
 
 	switch opts.SpecType {
 	case model.CommitSpecWorkingTree:
 		return &ResolvedCommits{
 			IsWorkingTree: true,
-			HeadCommit:    headCommit,
-			FromCommit:    headCommit,
+			HeadHash:      headHash,
+			FromHash:      headHash,
 		}, nil
 
 	case model.CommitSpecCommitToHead:
-		from, err := resolveCommit(repo, opts.FromCommit)
+		from, err := resolveRef(opts.FromCommit)
 		if err != nil {
 			return nil, err
 		}
 		return &ResolvedCommits{
 			IsWorkingTree: false,
-			HeadCommit:    headCommit,
-			FromCommit:    from,
-			ToCommit:      headCommit,
+			HeadHash:      headHash,
+			FromHash:      from,
+			ToHash:        headHash,
 		}, nil
 
 	case model.CommitSpecTwoDot, model.CommitSpecTwoCommits:
-		from, err := resolveCommit(repo, opts.FromCommit)
+		from, err := resolveRef(opts.FromCommit)
 		if err != nil {
 			return nil, err
 		}
-		to, err := resolveCommit(repo, opts.ToCommit)
+		to, err := resolveRef(opts.ToCommit)
 		if err != nil {
 			return nil, err
 		}
 		return &ResolvedCommits{
 			IsWorkingTree: false,
-			HeadCommit:    headCommit,
-			FromCommit:    from,
-			ToCommit:      to,
+			HeadHash:      headHash,
+			FromHash:      from,
+			ToHash:        to,
 		}, nil
 
 	case model.CommitSpecThreeDot:
-		c1, err := resolveCommit(repo, opts.Commit1)
+		c1, err := resolveRef(opts.Commit1)
 		if err != nil {
 			return nil, err
 		}
-		c2, err := resolveCommit(repo, opts.Commit2)
+		c2, err := resolveRef(opts.Commit2)
 		if err != nil {
 			return nil, err
 		}
 
-		bases, err := c1.MergeBase(c2)
-		if err != nil || len(bases) == 0 {
+		base, err := resolveMergeBase(ctx, repoCtx.GitDir, c1, c2)
+		if err != nil {
+			return nil, err
+		}
+		if base == "" {
 			return nil, model.NewRuntimeError("no common ancestor found between %q and %q", opts.Commit1, opts.Commit2)
 		}
 
 		return &ResolvedCommits{
 			IsWorkingTree: false,
-			HeadCommit:    headCommit,
-			FromCommit:    bases[0],
-			ToCommit:      c2,
+			HeadHash:      headHash,
+			FromHash:      base,
+			ToHash:        c2,
+			Commit1Hash:   c1,
 		}, nil
 
 	default:
@@ -90,61 +119,102 @@ func ResolveCommits(repo *git.Repository, opts model.CommitOptions) (*ResolvedCo
 	}
 }
 
-func resolveCommit(repo *git.Repository, refStr string) (*object.Commit, error) {
-	hash, err := repo.ResolveRevision(plumbing.Revision(refStr))
-	if err != nil {
-		return nil, model.NewRuntimeError("failed to resolve revision %q: %w", refStr, err)
+func resolveCommitHash(ctx context.Context, gitDir, refStr string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	commit, err := repo.CommitObject(*hash)
-	if err != nil {
-		return nil, model.NewRuntimeError("failed to find commit %q (%s): %w", refStr, hash.String(), err)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	return commit, nil
+	trimmed := strings.TrimSpace(refStr)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return "", model.NewRuntimeError("failed to resolve revision %q: invalid revision", refStr)
+	}
+	out, err := runGitCommandWithGitDir(ctx, gitDir, nil, "rev-parse", "--verify", "--quiet", trimmed+"^{commit}")
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
+		var cmdErr *gitCommandError
+		if errors.As(err, &cmdErr) && cmdErr.exitCode == 1 && cmdErr.stderr == "" {
+			return "", model.NewRuntimeError("failed to resolve revision %q: revision not found", refStr)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			return "", err
+		}
+		return "", model.NewRuntimeError("failed to resolve revision %q: %w", refStr, err)
+	}
+	hash := strings.TrimSpace(string(out))
+	if !isValidObjectHash(hash) {
+		return "", model.NewRuntimeError("failed to resolve revision %q: unexpected hash %q", refStr, hash)
+	}
+	return normalizeObjectHash(hash), nil
 }
 
 // FormatComparisonRange returns a human-readable comparison range label (including branch/tag
 // annotations when resolved) for display in the TUI header.
-func FormatComparisonRange(repo *git.Repository, opts model.CommitOptions, resolved *ResolvedCommits) string {
+func FormatComparisonRange(ctx context.Context, repoCtx *RepositoryContext, opts model.CommitOptions, resolved *ResolvedCommits) string {
 	if resolved == nil {
 		return ""
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	targetHashes := make(map[plumbing.Hash]struct{}, 4)
-	addTarget := func(c *object.Commit) {
-		if c != nil && !c.Hash.IsZero() {
-			targetHashes[c.Hash] = struct{}{}
+	targetHashes := make(map[string]struct{}, 4)
+	addTarget := func(hash string) {
+		norm := normalizeObjectHash(hash)
+		if !isZeroObjectHash(norm) {
+			targetHashes[norm] = struct{}{}
 		}
 	}
-	addTarget(resolved.HeadCommit)
+	addTarget(resolved.HeadHash)
 	if opts.SpecType != model.CommitSpecThreeDot {
-		addTarget(resolved.FromCommit)
+		addTarget(resolved.FromHash)
 	}
-	addTarget(resolved.ToCommit)
+	addTarget(resolved.ToHash)
 
-	var c1Commit *object.Commit
-	if opts.SpecType == model.CommitSpecThreeDot && repo != nil {
-		if c1Ref := strings.TrimSpace(opts.Commit1); c1Ref != "" {
-			if c, err := resolveCommit(repo, c1Ref); err == nil {
-				c1Commit = c
-				addTarget(c)
+	var c1Hash string
+	gitDir := ""
+	if repoCtx != nil {
+		gitDir = strings.TrimSpace(repoCtx.GitDir)
+	}
+
+	if opts.SpecType == model.CommitSpecThreeDot {
+		normC1 := normalizeObjectHash(resolved.Commit1Hash)
+		if isValidObjectHash(normC1) && !isZeroObjectHash(normC1) {
+			c1Hash = normC1
+			addTarget(normC1)
+		} else if gitDir != "" {
+			if c1Ref := strings.TrimSpace(opts.Commit1); c1Ref != "" {
+				if h, err := resolveCommitHash(ctx, gitDir, c1Ref); err == nil {
+					c1Hash = h
+					addTarget(h)
+				}
 			}
 		}
 	}
 
 	var headBranch string
-	tagMap := make(map[plumbing.Hash][]string)
-	if repo != nil {
-		if headRef, err := repo.Head(); err == nil && headRef != nil && headRef.Name().IsBranch() {
-			headBranch = headRef.Name().Short()
+	tagMap := make(map[string][]string)
+	if gitDir != "" {
+		if out, err := runGitCommandWithGitDir(ctx, gitDir, nil, "symbolic-ref", "--quiet", "HEAD"); err == nil {
+			headRef := strings.TrimSpace(string(out))
+			if strings.HasPrefix(headRef, "refs/heads/") {
+				headBranch = strings.TrimPrefix(headRef, "refs/heads/")
+			}
 		}
 		if len(targetHashes) > 0 {
-			tagMap = collectTagsForCommits(repo, targetHashes)
+			if cliResult, ok := collectTagsViaGitCLI(ctx, gitDir, targetHashes); ok {
+				tagMap = cliResult
+			}
 		}
 	}
 
 	switch opts.SpecType {
 	case model.CommitSpecWorkingTree:
-		if desc := describeHead(headBranch, resolved.HeadCommit, tagMap); desc != "" {
+		if desc := describeHead(headBranch, resolved.HeadHash, tagMap); desc != "" {
 			return "Working Tree (" + desc + ")"
 		}
 		return "Working Tree"
@@ -154,72 +224,149 @@ func FormatComparisonRange(repo *git.Repository, opts model.CommitOptions, resol
 		if toRef == "" {
 			toRef = "HEAD"
 		}
-		return formatRangeEndpoint(opts.FromCommit, resolved.FromCommit, headBranch, tagMap) +
+		return formatRangeEndpoint(opts.FromCommit, resolved.FromHash, headBranch, tagMap) +
 			".." +
-			formatRangeEndpoint(toRef, resolved.ToCommit, headBranch, tagMap)
+			formatRangeEndpoint(toRef, resolved.ToHash, headBranch, tagMap)
 
 	case model.CommitSpecThreeDot:
 		c2Ref := strings.TrimSpace(opts.Commit2)
 		if c2Ref == "" {
 			c2Ref = "HEAD"
 		}
-		return formatRangeEndpoint(opts.Commit1, c1Commit, headBranch, tagMap) +
+		return formatRangeEndpoint(opts.Commit1, c1Hash, headBranch, tagMap) +
 			"..." +
-			formatRangeEndpoint(c2Ref, resolved.ToCommit, headBranch, tagMap)
+			formatRangeEndpoint(c2Ref, resolved.ToHash, headBranch, tagMap)
 
 	default:
 		return ""
 	}
 }
 
-func collectTagsForCommits(repo *git.Repository, targetHashes map[plumbing.Hash]struct{}) map[plumbing.Hash][]string {
-	result := make(map[plumbing.Hash][]string)
-	iter, err := repo.Tags()
+func resolveMergeBase(ctx context.Context, gitDir, c1, c2 string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	c1Norm := normalizeObjectHash(c1)
+	c2Norm := normalizeObjectHash(c2)
+	if c1Norm == "" || c2Norm == "" {
+		return "", nil
+	}
+	if c1Norm == c2Norm {
+		return c1Norm, nil
+	}
+
+	gitDir = strings.TrimSpace(gitDir)
+	if gitDir == "" {
+		return "", model.NewRuntimeError("failed to locate git directory for merge-base")
+	}
+
+	out, err := runGitCommandWithGitDir(ctx, gitDir, nil, "merge-base", c1Norm, c2Norm)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
+		var cmdErr *gitCommandError
+		if errors.As(err, &cmdErr) && cmdErr.exitCode == 1 && cmdErr.stderr == "" {
+			return "", nil
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			return "", err
+		}
+		return "", model.NewRuntimeError("failed to compute merge-base: %w", err)
+	}
+
+	line := strings.TrimSpace(string(out))
+	if first, _, hasNL := strings.Cut(line, "\n"); hasNL {
+		line = strings.TrimSpace(first)
+	}
+	if !isValidObjectHash(line) {
+		return "", model.NewRuntimeError("unexpected git merge-base output: %q", line)
+	}
+
+	return normalizeObjectHash(line), nil
+}
+
+func collectTagsForCommits(ctx context.Context, repoCtx *RepositoryContext, targetHashes map[string]struct{}) map[string][]string {
+	result := make(map[string][]string)
+	if repoCtx == nil || strings.TrimSpace(repoCtx.GitDir) == "" || len(targetHashes) == 0 {
 		return result
 	}
-	defer iter.Close()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cliResult, ok := collectTagsViaGitCLI(ctx, repoCtx.GitDir, targetHashes)
+	if !ok {
+		return result
+	}
+	return cliResult
+}
 
-	_ = iter.ForEach(func(ref *plumbing.Reference) error {
-		if ref == nil {
-			return nil
-		}
-		name := ref.Name().Short()
-		if _, ok := targetHashes[ref.Hash()]; ok {
-			result[ref.Hash()] = append(result[ref.Hash()], name)
-			return nil
-		}
-		tagObj, err := repo.TagObject(ref.Hash())
-		if err != nil || tagObj == nil {
-			return nil
-		}
-		if tagObj.TargetType == plumbing.CommitObject {
-			if _, ok := targetHashes[tagObj.Target]; ok {
-				result[tagObj.Target] = append(result[tagObj.Target], name)
+func collectTagsViaGitCLI(ctx context.Context, gitDir string, targetHashes map[string]struct{}) (map[string][]string, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result := make(map[string][]string)
+	seenPerHash := make(map[string]map[string]struct{})
+
+	err := runGitCommandWithGitDirStream(ctx, gitDir, []string{"show-ref", "--tags", "-d"}, func(r io.Reader) error {
+		scanner := bufio.NewScanner(r)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSuffix(scanner.Text(), "\r")
+			hashStr, refName, ok := strings.Cut(line, " ")
+			if !ok || !isValidObjectHash(hashStr) {
+				continue
 			}
-			return nil
-		}
-		if c, err := tagObj.Commit(); err == nil && c != nil {
-			if _, ok := targetHashes[c.Hash]; ok {
-				result[c.Hash] = append(result[c.Hash], name)
+			h := normalizeObjectHash(hashStr)
+			if _, wanted := targetHashes[h]; !wanted {
+				continue
 			}
+			if !strings.HasPrefix(refName, "refs/tags/") {
+				continue
+			}
+			name := strings.TrimSuffix(strings.TrimPrefix(refName, "refs/tags/"), "^{}")
+			if name == "" {
+				continue
+			}
+			seen := seenPerHash[h]
+			if seen == nil {
+				seen = make(map[string]struct{})
+				seenPerHash[h] = seen
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			result[h] = append(result[h], name)
 		}
-		return nil
+		return scanner.Err()
 	})
+	if err != nil {
+		var cmdErr *gitCommandError
+		if errors.As(err, &cmdErr) && cmdErr.exitCode == 1 && cmdErr.stderr == "" {
+			return result, true
+		}
+		return nil, false
+	}
 
 	for h := range result {
 		sort.Strings(result[h])
 	}
-	return result
+	return result, true
 }
 
-func describeHead(headBranch string, commit *object.Commit, tagMap map[plumbing.Hash][]string) string {
+func describeHead(headBranch, headHash string, tagMap map[string][]string) string {
+	norm := normalizeObjectHash(headHash)
 	var parts []string
 	if headBranch != "" {
 		parts = append(parts, headBranch)
 	}
-	if commit != nil {
-		for _, t := range tagMap[commit.Hash] {
+	if !isZeroObjectHash(norm) {
+		for _, t := range tagMap[norm] {
 			if t != headBranch {
 				parts = append(parts, t)
 				break
@@ -229,29 +376,30 @@ func describeHead(headBranch string, commit *object.Commit, tagMap map[plumbing.
 	if len(parts) > 0 {
 		return strings.Join(parts, ", ")
 	}
-	if commit != nil {
-		return shortCommitHash(commit.Hash.String())
+	if !isZeroObjectHash(norm) {
+		return shortCommitHash(norm)
 	}
 	return ""
 }
 
-func formatRangeEndpoint(rawRef string, commit *object.Commit, headBranch string, tagMap map[plumbing.Hash][]string) string {
+func formatRangeEndpoint(rawRef, hash, headBranch string, tagMap map[string][]string) string {
 	rawRef = strings.TrimSpace(rawRef)
 	if rawRef == "HEAD" {
-		if desc := describeHead(headBranch, commit, tagMap); desc != "" {
+		if desc := describeHead(headBranch, hash, tagMap); desc != "" {
 			return "HEAD (" + desc + ")"
 		}
 		return "HEAD"
 	}
 
+	norm := normalizeObjectHash(hash)
 	displayRef := rawRef
-	if commit != nil && len(rawRef) > shortHashLen && isHexPrefixOf(rawRef, commit.Hash.String()) {
+	if !isZeroObjectHash(norm) && len(rawRef) > shortHashLen && isHexPrefixOf(rawRef, norm) {
 		displayRef = shortCommitHash(rawRef)
 	}
 
 	normInput := strings.TrimPrefix(rawRef, "refs/tags/")
-	if commit != nil {
-		tags := tagMap[commit.Hash]
+	if !isZeroObjectHash(norm) {
+		tags := tagMap[norm]
 		for _, t := range tags {
 			if t == normInput {
 				return displayRef
@@ -269,9 +417,7 @@ func isHexPrefixOf(raw, fullHash string) bool {
 		return false
 	}
 	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-		if !isHex {
+		if !isHexChar(raw[i]) {
 			return false
 		}
 	}

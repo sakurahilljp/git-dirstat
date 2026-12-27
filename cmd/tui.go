@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"os"
 
 	"github.com/mattn/go-isatty"
@@ -21,7 +22,6 @@ func NewTUICommand() *cobra.Command {
 	var percentFlag bool
 	var graphFlag bool
 	var statFlag bool
-	var workersFlag int
 
 	tuiCmd := &cobra.Command{
 		Use:           "tui [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
@@ -45,13 +45,20 @@ func NewTUICommand() *cobra.Command {
 	tuiCmd.Flags().BoolVar(&percentFlag, "percent", false, "Show change percentage column")
 	tuiCmd.Flags().BoolVar(&graphFlag, "graph", false, "Show inline change bar graph")
 	tuiCmd.Flags().BoolVar(&statFlag, "stat", false, "Show both percentage and inline bar graph")
-	tuiCmd.Flags().IntVarP(&workersFlag, "workers", "W", 1, "Number of concurrent workers for diff calculation (1 = serial, 0 = auto)")
 
 	return tuiCmd
 }
 
 // RunInteractiveTUI parses config and runs the interactive TUI.
 func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// Verify terminal environment
 	if !isatty.IsTerminal(os.Stdin.Fd()) && !isatty.IsCygwinTerminal(os.Stdin.Fd()) {
 		return model.NewInputError("cannot run interactive TUI in non-terminal environment")
@@ -67,7 +74,7 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		return model.NewRuntimeError("failed to get current working directory: %w", err)
 	}
 
-	repoCtx, err := gitutil.OpenRepository(cwd)
+	repoCtx, err := gitutil.OpenRepository(ctx, cwd)
 	if err != nil {
 		return err
 	}
@@ -77,7 +84,7 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	resolved, err := gitutil.ResolveCommits(repoCtx.Repo, cfg.CommitOpts)
+	resolved, err := gitutil.ResolveCommits(ctx, repoCtx, cfg.CommitOpts)
 	if err != nil {
 		return err
 	}
@@ -98,9 +105,9 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 	pathFilter := treeAgg.PathFilter()
 
 	if resolved.IsWorkingTree {
-		err = gitutil.DiffWorkingTreeStream(repoCtx.Repo, resolved.HeadCommit, repoCtx.RepoRoot, gitutil.DiffOptions{PathFilter: pathFilter, Workers: cfg.Workers}, treeAgg.Consume)
+		err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, gitutil.DiffOptions{PathFilter: pathFilter}, treeAgg.Consume)
 	} else {
-		err = gitutil.DiffCommitsStream(resolved.FromCommit, resolved.ToCommit, gitutil.DiffOptions{PathFilter: pathFilter, Workers: cfg.Workers}, treeAgg.Consume)
+		err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, gitutil.DiffOptions{PathFilter: pathFilter}, treeAgg.Consume)
 	}
 	if err != nil {
 		return err
@@ -111,56 +118,60 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	diffProvider, err := gitutil.NewFileDiffProvider(resolved, repoCtx.RepoRoot, gitutil.FileDiffOptions{})
-	if err != nil {
+	rangeLabel := gitutil.FormatComparisonRange(ctx, repoCtx, cfg.CommitOpts, resolved)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	blameProvider, err := gitutil.NewFileBlameProvider(resolved, repoCtx.RepoRoot, gitutil.FileBlameOptions{})
+	diffProvider, err := gitutil.NewFileDiffProvider(resolved, repoCtx, gitutil.FileDiffOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = diffProvider.Close() }()
+
+	blameProvider, err := gitutil.NewFileBlameProvider(resolved, repoCtx, gitutil.FileBlameOptions{})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = blameProvider.Close() }()
 
-	logProvider, err := gitutil.NewFileLogProvider(resolved, repoCtx.RepoRoot, gitutil.FileLogOptions{})
+	logProvider, err := gitutil.NewFileLogProvider(resolved, repoCtx, gitutil.FileLogOptions{})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = logProvider.Close() }()
 
-	riskProvider, err := gitutil.NewRiskProvider(resolved, repoCtx.RepoRoot, gitutil.RiskOptions{})
+	fileChanges := collectTreeFileChanges(report.Root)
+	riskProvider, err := gitutil.NewRiskProvider(resolved, repoCtx, gitutil.RiskOptions{})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = riskProvider.Close() }()
+	riskLoader := func(ctx context.Context) (model.RiskReport, error) {
+		return riskProvider.LoadContext(ctx, fileChanges)
+	}
 
-	commitDiffProvider, err := gitutil.NewCommitDiffProvider(repoCtx.RepoRoot, gitutil.CommitDiffOptions{})
+	commitDiffProvider, err := gitutil.NewCommitDiffProvider(repoCtx, gitutil.CommitDiffOptions{})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = commitDiffProvider.Close() }()
 
-	fileChanges := collectTreeFileChanges(report.Root)
-
-	return tui.Run(report, tui.Options{
-		ShowPercent:           cfg.ShowPercent,
-		ShowGraph:             cfg.ShowGraph,
-		NoColor:               cfg.NoColor,
-		SortField:             cfg.Sort,
-		Reverse:               cfg.Reverse,
-		DiffLoader:            diffProvider.Load,
-		DiffLoaderWithOptions: diffProvider.LoadWithOptions,
-		BlameLoader:           blameProvider.Load,
-		CommitLoader:          blameProvider.LoadCommit,
-		LogLoader:             logProvider.Load,
-		LogRangeLabel:         logProvider.RangeLabel(),
-		RangeLabel:            gitutil.FormatComparisonRange(repoCtx.Repo, cfg.CommitOpts, resolved),
-		RiskLoader: func() (model.RiskReport, error) {
-			return riskProvider.Load(fileChanges)
-		},
-		CommitFilesLoader:            commitDiffProvider.LoadCommitFiles,
-		CommitPatchLoader:            commitDiffProvider.LoadCommitFilePatch,
-		CommitPatchLoaderWithOptions: commitDiffProvider.LoadCommitFilePatchWithOptions,
+	return tui.Run(ctx, report, tui.Options{
+		ShowPercent:       cfg.ShowPercent,
+		ShowGraph:         cfg.ShowGraph,
+		NoColor:           cfg.NoColor,
+		SortField:         cfg.Sort,
+		Reverse:           cfg.Reverse,
+		DiffLoader:        diffProvider.LoadContext,
+		BlameLoader:       blameProvider.LoadContext,
+		CommitLoader:      blameProvider.LoadCommitContext,
+		LogLoader:         logProvider.LoadContext,
+		LogRangeLabel:     logProvider.RangeLabel(),
+		RangeLabel:        rangeLabel,
+		RiskLoader:        riskLoader,
+		CommitFilesLoader: commitDiffProvider.LoadCommitFilesContext,
+		CommitPatchLoader: commitDiffProvider.LoadCommitFilePatchWithOptionsContext,
 	})
 }
 

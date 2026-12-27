@@ -516,15 +516,11 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 	if tuiFlags.Lookup("format") != nil {
 		t.Errorf("expected tui command not to define --format flag")
 	}
-	wf := tuiFlags.Lookup("workers")
-	if wf == nil {
-		t.Fatalf("expected tui command to define --workers flag")
+	if tuiFlags.Lookup("workers") != nil {
+		t.Errorf("expected tui command not to define --workers flag")
 	}
-	if wf.Shorthand != "W" {
-		t.Errorf("expected --workers shorthand to be %q, got %q", "W", wf.Shorthand)
-	}
-	if wf.DefValue != "1" {
-		t.Errorf("expected --workers default value to be %q, got %q", "1", wf.DefValue)
+	if tuiFlags.ShorthandLookup("W") != nil {
+		t.Errorf("expected tui command not to define -W shorthand flag")
 	}
 
 	tests := []struct {
@@ -545,69 +541,11 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatTable,
 				Exclude:    []string{},
-				Workers:    1,
 			},
-		},
-		{
-			name: "short workers flag",
-			args: []string{"-W", "4"},
-			wantCfg: &model.Config{
-				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
-				TargetPath: ".",
-				Depth:      1,
-				Sort:       model.SortAdded,
-				Format:     model.FormatTable,
-				Exclude:    []string{},
-				Workers:    4,
-			},
-		},
-		{
-			name: "long workers auto mode 0",
-			args: []string{"--workers", "0"},
-			wantCfg: &model.Config{
-				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
-				TargetPath: ".",
-				Depth:      1,
-				Sort:       model.SortAdded,
-				Format:     model.FormatTable,
-				Exclude:    []string{},
-				Workers:    0,
-			},
-		},
-		{
-			name: "explicit workers 1",
-			args: []string{"-W", "1"},
-			wantCfg: &model.Config{
-				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
-				TargetPath: ".",
-				Depth:      1,
-				Sort:       model.SortAdded,
-				Format:     model.FormatTable,
-				Exclude:    []string{},
-				Workers:    1,
-			},
-		},
-		{
-			name:           "invalid workers -1 short flag",
-			args:           []string{"-W", "-1"},
-			wantErrCode:    2,
-			wantErrContain: "workers must be non-negative, got -1",
-		},
-		{
-			name:           "invalid workers -1 long flag",
-			args:           []string{"--workers", "-1"},
-			wantErrCode:    2,
-			wantErrContain: "workers must be non-negative, got -1",
-		},
-		{
-			name:           "invalid workers -100 long flag",
-			args:           []string{"--workers", "-100"},
-			wantErrCode:    2,
-			wantErrContain: "workers must be non-negative, got -100",
 		},
 		{
 			name: "combined flags on working tree",
-			args: []string{"-W", "4", "-d", "2", "-s", "net", "-r", "--stat", "--no-color", "-e", "*.tmp", "-e", "vendor/**"},
+			args: []string{"-d", "2", "-s", "net", "-r", "--stat", "--no-color", "-e", "*.tmp", "-e", "vendor/**"},
 			wantCfg: &model.Config{
 				CommitOpts:  model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
 				TargetPath:  ".",
@@ -619,12 +557,11 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 				NoColor:     true,
 				ShowPercent: true,
 				ShowGraph:   true,
-				Workers:     4,
 			},
 		},
 		{
 			name: "combined flags with two-dot range and dash target",
-			args: []string{"-W", "0", "-d", "3", "-s", "files", "-r", "--stat", "--no-color", "-e", "*.gen.go", "main..feature", "--", "pkg/"},
+			args: []string{"-d", "3", "-s", "files", "-r", "--stat", "--no-color", "-e", "*.gen.go", "main..feature", "--", "pkg/"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{
 					SpecType:   model.CommitSpecTwoDot,
@@ -640,12 +577,11 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 				NoColor:     true,
 				ShowPercent: true,
 				ShowGraph:   true,
-				Workers:     0,
 			},
 		},
 		{
-			name: "three-dot range with workers and dash target",
-			args: []string{"-W", "2", "main...feature", "--", "cmd/"},
+			name: "three-dot range with dash target",
+			args: []string{"main...feature", "--", "cmd/"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{
 					SpecType: model.CommitSpecThreeDot,
@@ -657,12 +593,11 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatTable,
 				Exclude:    []string{},
-				Workers:    2,
 			},
 		},
 		{
-			name: "single commit with target flag and workers",
-			args: []string{"-W", "3", "-t", "internal/", "HEAD~1"},
+			name: "single commit with target flag",
+			args: []string{"-t", "internal/", "HEAD~1"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{
 					SpecType:   model.CommitSpecCommitToHead,
@@ -674,12 +609,11 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatTable,
 				Exclude:    []string{},
-				Workers:    3,
 			},
 		},
 		{
-			name: "two commits with dash target and long workers flag",
-			args: []string{"--workers", "2", "abc123", "def456", "--", "src/"},
+			name: "two commits with dash target",
+			args: []string{"abc123", "def456", "--", "src/"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{
 					SpecType:   model.CommitSpecTwoCommits,
@@ -691,7 +625,6 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatTable,
 				Exclude:    []string{},
-				Workers:    2,
 			},
 		},
 		{
@@ -711,21 +644,6 @@ func TestParseAndValidate_TUICommand(t *testing.T) {
 			args:           []string{"-s", "unknown"},
 			wantErrCode:    2,
 			wantErrContain: "invalid sort field",
-		},
-		{
-			name:         "invalid workers non-integer short flag",
-			args:         []string{"-W", "abc"},
-			wantParseErr: "invalid argument",
-		},
-		{
-			name:         "invalid workers non-integer long flag",
-			args:         []string{"--workers", "xyz"},
-			wantParseErr: "invalid argument",
-		},
-		{
-			name:         "missing workers flag value",
-			args:         []string{"-W"},
-			wantParseErr: "flag needs an argument",
 		},
 		{
 			name:         "undefined format flag rejected on tui",
@@ -800,12 +718,11 @@ func TestParseAndValidate_RootCommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatTable,
 				Exclude:    []string{},
-				Workers:    1,
 			},
 		},
 		{
-			name: "explicit format json and workers 4",
-			args: []string{"--format", "json", "--workers", "4"},
+			name: "explicit format json",
+			args: []string{"--format", "json"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
 				TargetPath: ".",
@@ -813,12 +730,11 @@ func TestParseAndValidate_RootCommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatJSON,
 				Exclude:    []string{},
-				Workers:    4,
 			},
 		},
 		{
-			name: "short format md normalized and workers 0",
-			args: []string{"-f", "md", "-W", "0"},
+			name: "short format md normalized",
+			args: []string{"-f", "md"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
 				TargetPath: ".",
@@ -826,43 +742,11 @@ func TestParseAndValidate_RootCommand(t *testing.T) {
 				Sort:       model.SortAdded,
 				Format:     model.FormatMarkdown,
 				Exclude:    []string{},
-				Workers:    0,
 			},
-		},
-		{
-			name: "explicit workers 1",
-			args: []string{"-W", "1"},
-			wantCfg: &model.Config{
-				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
-				TargetPath: ".",
-				Depth:      1,
-				Sort:       model.SortAdded,
-				Format:     model.FormatTable,
-				Exclude:    []string{},
-				Workers:    1,
-			},
-		},
-		{
-			name:           "invalid workers -1 short flag",
-			args:           []string{"-W", "-1"},
-			wantErrCode:    2,
-			wantErrContain: "workers must be non-negative, got -1",
-		},
-		{
-			name:           "invalid workers -1 long flag",
-			args:           []string{"--workers", "-1"},
-			wantErrCode:    2,
-			wantErrContain: "workers must be non-negative, got -1",
-		},
-		{
-			name:           "invalid workers -100 long flag",
-			args:           []string{"--workers", "-100"},
-			wantErrCode:    2,
-			wantErrContain: "workers must be non-negative, got -100",
 		},
 		{
 			name: "tree flag overrides format",
-			args: []string{"-f", "csv", "--tree", "-W", "2"},
+			args: []string{"-f", "csv", "--tree"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
 				TargetPath: ".",
@@ -871,12 +755,11 @@ func TestParseAndValidate_RootCommand(t *testing.T) {
 				Format:     model.FormatTree,
 				Exclude:    []string{},
 				Tree:       true,
-				Workers:    2,
 			},
 		},
 		{
 			name: "combined flags with range and dash target",
-			args: []string{"-f", "tsv", "-W", "8", "-d", "2", "-s", "percent", "-r", "--stat", "--no-color", "-e", "*.lock", "main..feature", "--", "pkg/"},
+			args: []string{"-f", "tsv", "-d", "2", "-s", "percent", "-r", "--stat", "--no-color", "-e", "*.lock", "main..feature", "--", "pkg/"},
 			wantCfg: &model.Config{
 				CommitOpts: model.CommitOptions{
 					SpecType:   model.CommitSpecTwoDot,
@@ -892,7 +775,6 @@ func TestParseAndValidate_RootCommand(t *testing.T) {
 				NoColor:     true,
 				ShowPercent: true,
 				ShowGraph:   true,
-				Workers:     8,
 			},
 		},
 		{
@@ -912,11 +794,6 @@ func TestParseAndValidate_RootCommand(t *testing.T) {
 			args:           []string{"-s", "unknown"},
 			wantErrCode:    2,
 			wantErrContain: "invalid sort field",
-		},
-		{
-			name:         "invalid workers non-integer",
-			args:         []string{"-W", "abc"},
-			wantParseErr: "invalid argument",
 		},
 	}
 
@@ -969,10 +846,10 @@ func TestParseAndValidate_OptionalFlagsAndTypeErrors(t *testing.T) {
 		return cmd
 	}
 
-	t.Run("minimal command defaults format to table and workers to 1", func(t *testing.T) {
+	t.Run("minimal command defaults format to table", func(t *testing.T) {
 		cmd := newMinimalCmd()
-		if cmd.Flags().Lookup("format") != nil || cmd.Flags().Lookup("workers") != nil {
-			t.Fatalf("minimal command should not define format or workers flags")
+		if cmd.Flags().Lookup("format") != nil {
+			t.Fatalf("minimal command should not define format flag")
 		}
 
 		cfg, err := ParseAndValidate(cmd, nil)
@@ -981,9 +858,6 @@ func TestParseAndValidate_OptionalFlagsAndTypeErrors(t *testing.T) {
 		}
 		if cfg.Format != model.FormatTable {
 			t.Errorf("Format = %q, want %q", cfg.Format, model.FormatTable)
-		}
-		if cfg.Workers != 1 {
-			t.Errorf("Workers = %d, want 1", cfg.Workers)
 		}
 	})
 
@@ -997,26 +871,6 @@ func TestParseAndValidate_OptionalFlagsAndTypeErrors(t *testing.T) {
 		}
 		if cfg.Format != model.FormatTree {
 			t.Errorf("Format = %q, want %q", cfg.Format, model.FormatTree)
-		}
-		if cfg.Workers != 1 {
-			t.Errorf("Workers = %d, want 1", cfg.Workers)
-		}
-	})
-
-	t.Run("wrong-type workers flag returns ExitCode 2 input error", func(t *testing.T) {
-		cmd := newMinimalCmd()
-		cmd.Flags().String("workers", "not-an-int", "Wrong type workers")
-
-		_, err := ParseAndValidate(cmd, nil)
-		if err == nil {
-			t.Fatalf("expected error for wrong-type workers flag, got nil")
-		}
-		var exitErr *model.ExitCodeError
-		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
-			t.Errorf("expected ExitCodeError with code 2, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "invalid workers flag") {
-			t.Errorf("error = %q, want substring %q", err.Error(), "invalid workers flag")
 		}
 	})
 
@@ -1036,6 +890,50 @@ func TestParseAndValidate_OptionalFlagsAndTypeErrors(t *testing.T) {
 			t.Errorf("error = %q, want substring %q", err.Error(), "invalid format flag")
 		}
 	})
+}
+
+func TestWorkersFlagRemoved(t *testing.T) {
+	commands := []struct {
+		name   string
+		new    func() *cobra.Command
+		prefix []string
+	}{
+		{name: "root", new: NewRootCommand},
+		{name: "tui", new: NewTUICommand},
+		{name: "root tui subcommand", new: NewRootCommand, prefix: []string{"tui"}},
+	}
+
+	for _, tc := range commands {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := tc.new()
+			target := cmd
+			if len(tc.prefix) > 0 {
+				sub, _, err := cmd.Find(tc.prefix)
+				if err != nil {
+					t.Fatalf("Find(%v): %v", tc.prefix, err)
+				}
+				target = sub
+			}
+			if target.Flags().Lookup("workers") != nil {
+				t.Errorf("%s should not define --workers flag", tc.name)
+			}
+			if target.Flags().ShorthandLookup("W") != nil {
+				t.Errorf("%s should not define -W flag", tc.name)
+			}
+
+			for _, flag := range [][]string{{"--workers", "2"}, {"-W", "2"}} {
+				c := tc.new()
+				c.SetArgs(append(append([]string(nil), tc.prefix...), flag...))
+				err := c.Execute()
+				if err == nil {
+					t.Fatalf("%s with %v: expected unknown flag error, got nil", tc.name, flag)
+				}
+				if !strings.Contains(err.Error(), "unknown") {
+					t.Errorf("%s with %v: error = %q, want unknown flag error", tc.name, flag, err.Error())
+				}
+			}
+		})
+	}
 }
 
 func TestBlameDateFlagRemoved(t *testing.T) {

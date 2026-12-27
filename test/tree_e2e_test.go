@@ -1,38 +1,25 @@
 package test
 
 import (
-	"bytes"
-	"os"
 	"strings"
 	"testing"
-
-	"github.com/sakurahilljp/git-dirstat/cmd"
 )
 
 func TestE2E_TreeView(t *testing.T) {
-	dir, repo := setupTestRepo(t)
-	defer os.RemoveAll(dir)
-
-	origWd, _ := os.Getwd()
-	defer os.Chdir(origWd)
-	_ = os.Chdir(dir)
+	t.Parallel()
+	dir := setupTestRepo(t)
 
 	// Commit initial files
-	c1 := commitFile(t, repo, dir, "src/components/button.go", "package components\n// button line 1\n// button line 2\n", "Initial button")
-	commitFile(t, repo, dir, "src/components/modal.go", "package components\n// modal line 1\n", "Initial modal")
-	c2 := commitFile(t, repo, dir, "docs/readme.md", "# Docs\nDocumentation text\n", "Initial docs")
+	c1 := commitFile(t, dir, "src/components/button.go", "package components\n// button line 1\n// button line 2\n", "Initial button")
+	commitFile(t, dir, "src/components/modal.go", "package components\n// modal line 1\n", "Initial modal")
+	c2 := commitFile(t, dir, "docs/readme.md", "# Docs\nDocumentation text\n", "Initial docs")
 
 	t.Run("tree_flag_output", func(t *testing.T) {
-		rootCmd := cmd.NewRootCommand()
-		var outBuf bytes.Buffer
-		rootCmd.SetOut(&outBuf)
-		rootCmd.SetArgs([]string{c1.String() + ".." + c2.String(), "--tree"})
-
-		if err := rootCmd.Execute(); err != nil {
+		out, err := runCmdInDir(dir, c1+".."+c2, "--tree")
+		if err != nil {
 			t.Fatalf("unexpected error executing root command with --tree: %v", err)
 		}
 
-		out := outBuf.String()
 		if !strings.Contains(out, "Target: .") {
 			t.Errorf("missing Target header in tree output:\n%s", out)
 		}
@@ -48,16 +35,11 @@ func TestE2E_TreeView(t *testing.T) {
 	})
 
 	t.Run("format_tree_output_with_stat", func(t *testing.T) {
-		rootCmd := cmd.NewRootCommand()
-		var outBuf bytes.Buffer
-		rootCmd.SetOut(&outBuf)
-		rootCmd.SetArgs([]string{c1.String() + ".." + c2.String(), "-f", "tree", "--stat"})
-
-		if err := rootCmd.Execute(); err != nil {
+		out, err := runCmdInDir(dir, c1+".."+c2, "-f", "tree", "--stat")
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		out := outBuf.String()
 		if !strings.Contains(out, "Percent") || !strings.Contains(out, "Graph") {
 			t.Errorf("expected Percent and Graph columns in output:\n%s", out)
 		}
@@ -67,16 +49,11 @@ func TestE2E_TreeView(t *testing.T) {
 	})
 
 	t.Run("tree_with_depth_limit", func(t *testing.T) {
-		rootCmd := cmd.NewRootCommand()
-		var outBuf bytes.Buffer
-		rootCmd.SetOut(&outBuf)
-		rootCmd.SetArgs([]string{c1.String() + ".." + c2.String(), "--tree", "-d", "1"})
-
-		if err := rootCmd.Execute(); err != nil {
+		out, err := runCmdInDir(dir, c1+".."+c2, "--tree", "-d", "1")
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		out := outBuf.String()
 		if !strings.Contains(out, "src/") {
 			t.Errorf("expected src/ at depth 1:\n%s", out)
 		}
@@ -87,12 +64,7 @@ func TestE2E_TreeView(t *testing.T) {
 	})
 
 	t.Run("interactive_in_non_terminal_fails_gracefully", func(t *testing.T) {
-		rootCmd := cmd.NewRootCommand()
-		var outBuf bytes.Buffer
-		rootCmd.SetOut(&outBuf)
-		rootCmd.SetArgs([]string{"-i"})
-
-		err := rootCmd.Execute()
+		_, err := runCmdInDir(dir, "-i")
 		if err == nil {
 			t.Fatalf("expected error when running -i in non-terminal test environment")
 		}

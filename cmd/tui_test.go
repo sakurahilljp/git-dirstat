@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -115,4 +117,20 @@ func TestCollectTreeFileChanges(t *testing.T) {
 			t.Errorf("collectTreeFileChanges() = %v, want %v", got, want)
 		}
 	})
+}
+
+func TestRunInteractiveTUI_CanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	root := NewRootCommand()
+	root.SetArgs([]string{"tui"})
+	err := root.ExecuteContext(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got err=%v, want context.Canceled", err)
+	}
+	var exitErr *model.ExitCodeError
+	if errors.As(err, &exitErr) {
+		t.Fatalf("expected raw context.Canceled, not ExitCodeError: %v", err)
+	}
 }

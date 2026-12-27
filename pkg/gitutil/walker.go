@@ -1,24 +1,29 @@
 package gitutil
 
 import (
-	"container/list"
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"path/filepath"
-	"runtime"
+	"strconv"
 	"strings"
-
-	"golang.org/x/sync/errgroup"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	fdiff "github.com/go-git/go-git/v5/plumbing/format/diff"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/sakurahilljp/git-dirstat/pkg/filter"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
 
-// ChurnCommitConsumer receives the commit and its file diffs.
-type ChurnCommitConsumer func(commit *object.Commit, diffs []model.FileDiff) error
+const (
+	gitChurnLogFormat            = "--format=%x1e%H%x1f"
+	gitChurnLogFormatWithParents = "--format=%x1e%H%x1f%P%x1f"
+	churnStreamBufSize           = 64 * 1024
+)
+
+// ChurnCommitConsumer receives each commit hash and its matching file diffs.
+type ChurnCommitConsumer func(commitHash string, diffs []model.FileDiff) error
 
 // ChurnWalkOptions controls commit history walking and filtering.
 type ChurnWalkOptions struct {
@@ -29,115 +34,138 @@ type ChurnWalkOptions struct {
 	NoMerges    bool
 	FirstParent bool
 	Fast        bool
-	Workers     int
 }
 
-// WalkCommitHistoryStream walks commit history and streams diffs per commit.
+// WalkCommitHistoryStream walks commit history via the external git CLI and streams diffs per commit.
 func WalkCommitHistoryStream(
-	repo *git.Repository,
+	ctx context.Context,
+	repoCtx *RepositoryContext,
 	opts ChurnWalkOptions,
 	pathFilter *filter.PathFilter,
 	consumer ChurnCommitConsumer,
 ) error {
-	startCommit, stopCommits, err := resolveCommitRange(repo, opts.CommitRange)
-	if err != nil {
+	if repoCtx == nil || strings.TrimSpace(repoCtx.GitDir) == "" {
+		return model.NewRuntimeError("repository context with git dir is required")
+	}
+	if consumer == nil {
+		return model.NewRuntimeError("churn commit consumer must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	// Build set of excluded commit hashes if a range like c1..c2 was specified
-	stopSet := make(map[string]struct{})
-	for _, sc := range stopCommits {
-		if err := collectAncestors(sc, stopSet); err != nil {
-			return err
-		}
+	revSpec, emptyRange, err := resolveChurnCommitRange(ctx, repoCtx.GitDir, opts.CommitRange)
+	if err != nil {
+		return err
+	}
+	if emptyRange {
+		return nil
+	}
+	if opts.Since != nil && opts.Until != nil && opts.Since.After(*opts.Until) {
+		return nil
 	}
 
-	queue := list.New()
-	queue.PushBack(startCommit)
-	visited := make(map[string]struct{})
-	visited[startCommit.Hash.String()] = struct{}{}
+	needsDiffMergesFallback := !opts.NoMerges && !opts.FirstParent
+	useDiffMerges := needsDiffMergesFallback
 
-	processedCount := 0
+	for {
+		includeParents := needsDiffMergesFallback && !useDiffMerges
+		args := buildChurnWalkLogArgs(revSpec, opts, useDiffMerges, includeParents, pathFilter)
 
-	for queue.Len() > 0 {
-		elem := queue.Front()
-		queue.Remove(elem)
-		commit := elem.Value.(*object.Commit)
-
-		commitHashStr := commit.Hash.String()
-		if _, isStopped := stopSet[commitHashStr]; isStopped {
-			continue
-		}
-
-		// Enqueue parents
-		numParents := commit.NumParents()
-		if opts.FirstParent {
-			if numParents > 0 {
-				parent, err := commit.Parent(0)
-				if err == nil {
-					pHash := parent.Hash.String()
-					if _, seen := visited[pHash]; !seen {
-						visited[pHash] = struct{}{}
-						queue.PushBack(parent)
+		var (
+			consumerErr error
+			emitted     bool
+			fallbackErr error
+		)
+		streamErr := runGitCommandWithGitDirStream(ctx, repoCtx.GitDir, args, func(r io.Reader) error {
+			return consumeChurnLogStream(
+				r,
+				opts.Fast,
+				includeParents,
+				pathFilter,
+				func(parentHash, commitHash string) ([]model.FileDiff, error) {
+					diffs, err := diffCommitFirstParent(ctx, repoCtx.GitDir, parentHash, commitHash, opts.Fast, pathFilter)
+					if err != nil {
+						fallbackErr = err
+						return nil, err
 					}
-				}
-			}
-		} else {
-			for i := 0; i < numParents; i++ {
-				parent, err := commit.Parent(i)
-				if err == nil {
-					pHash := parent.Hash.String()
-					if _, seen := visited[pHash]; !seen {
-						visited[pHash] = struct{}{}
-						queue.PushBack(parent)
+					return diffs, nil
+				},
+				func(commitHash string, diffs []model.FileDiff) error {
+					if err := ctx.Err(); err != nil {
+						consumerErr = err
+						return errStreamStop
 					}
-				}
+					emitted = true
+					if err := consumer(commitHash, diffs); err != nil {
+						consumerErr = err
+						return errStreamStop
+					}
+					if err := ctx.Err(); err != nil {
+						consumerErr = err
+						return errStreamStop
+					}
+					return nil
+				},
+			)
+		})
+
+		if consumerErr != nil {
+			return consumerErr
+		}
+		if fallbackErr != nil {
+			if errors.Is(fallbackErr, context.Canceled) || errors.Is(fallbackErr, context.DeadlineExceeded) {
+				return fallbackErr
 			}
-		}
-
-		// Date filtering
-		commitTime := commit.Author.When
-		if opts.Until != nil && commitTime.After(*opts.Until) {
-			continue
-		}
-		if opts.Since != nil && commitTime.Before(*opts.Since) {
-			continue
-		}
-
-		// Merge commit handling
-		if opts.NoMerges && numParents > 1 {
-			continue
-		}
-
-		// Process commit diff
-		diffs, err := extractCommitDiffs(commit, opts, pathFilter)
-		if err != nil {
-			return err
-		}
-
-		if len(diffs) > 0 {
-			if err := consumer(commit, diffs); err != nil {
-				return err
+			var exitErr *model.ExitCodeError
+			if errors.As(fallbackErr, &exitErr) {
+				return fallbackErr
 			}
+			return model.NewRuntimeError("failed to diff merge commit against first parent: %w", fallbackErr)
 		}
-
-		processedCount++
-		if opts.MaxCount > 0 && processedCount >= opts.MaxCount {
-			break
+		if streamErr != nil && useDiffMerges && !emitted && isUnsupportedDiffMergesError(streamErr) {
+			// Fallback for Git < 2.31 which does not recognize --diff-merges=first-parent.
+			// Re-run without -m and diff merge commits explicitly against parent 1 via diff-tree
+			// so merges with identical tree to parent 1 (e.g., `git merge -s ours`) are never
+			// misattributed from parent 2.
+			useDiffMerges = false
+			continue
 		}
+		if streamErr != nil {
+			if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
+				return streamErr
+			}
+			var exitErr *model.ExitCodeError
+			if errors.As(streamErr, &exitErr) {
+				return streamErr
+			}
+			return model.NewRuntimeError("failed to walk commit history: %w", streamErr)
+		}
+		return nil
 	}
-
-	return nil
 }
 
-func resolveCommitRange(repo *git.Repository, commitRange string) (*object.Commit, []*object.Commit, error) {
+func resolveChurnCommitRange(ctx context.Context, gitDir, commitRange string) (revSpec string, emptyRange bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	commitRange = strings.TrimSpace(commitRange)
 	if commitRange == "" {
-		head, err := resolveCommit(repo, "HEAD")
+		head, err := resolveCommitHash(ctx, gitDir, "HEAD")
 		if err != nil {
-			return nil, nil, err
+			return "", false, err
 		}
-		return head, nil, nil
+		return head, false, nil
+	}
+
+	if strings.Contains(commitRange, "...") {
+		return "", false, model.NewRuntimeError("failed to resolve revision %q: symmetric range '...' is not supported", commitRange)
 	}
 
 	if strings.Contains(commitRange, "..") {
@@ -148,232 +176,377 @@ func resolveCommitRange(repo *git.Repository, commitRange string) (*object.Commi
 			if toRef == "" {
 				toRef = "HEAD"
 			}
-			toCommit, err := resolveCommit(repo, toRef)
+			toHash, err := resolveCommitHash(ctx, gitDir, toRef)
 			if err != nil {
-				return nil, nil, err
+				return "", false, err
 			}
-			var stopCommits []*object.Commit
-			if fromRef != "" {
-				fromCommit, err := resolveCommit(repo, fromRef)
-				if err != nil {
-					return nil, nil, err
-				}
-				stopCommits = append(stopCommits, fromCommit)
+			if fromRef == "" {
+				return toHash, false, nil
 			}
-			return toCommit, stopCommits, nil
+			fromHash, err := resolveCommitHash(ctx, gitDir, fromRef)
+			if err != nil {
+				return "", false, err
+			}
+			if fromHash == toHash {
+				return "", true, nil
+			}
+			return fromHash + ".." + toHash, false, nil
 		}
 	}
 
-	// Single ref
-	c, err := resolveCommit(repo, commitRange)
+	// Single ref (or malformed multi-'..' range, which resolveCommitHash rejects cleanly).
+	hash, err := resolveCommitHash(ctx, gitDir, commitRange)
 	if err != nil {
-		return nil, nil, err
+		return "", false, err
 	}
-	return c, nil, nil
+	return hash, false, nil
 }
 
-func collectAncestors(commit *object.Commit, set map[string]struct{}) error {
-	queue := list.New()
-	queue.PushBack(commit)
-	set[commit.Hash.String()] = struct{}{}
+func buildChurnWalkLogArgs(revSpec string, opts ChurnWalkOptions, useDiffMerges, includeParents bool, pathFilter *filter.PathFilter) []string {
+	logFormat := gitChurnLogFormat
+	if includeParents {
+		logFormat = gitChurnLogFormatWithParents
+	}
+	var targetPathspec string
+	if opts.MaxCount == 0 {
+		if ps, ok := gitTargetPathspec(pathFilter); ok {
+			targetPathspec = ps
+		}
+	}
+	args := []string{
+		"log",
+		"--no-color",
+		"--no-decorate",
+		"--no-use-mailmap",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--ignore-submodules=none",
+		"--root",
+		"-z",
+		logFormat,
+	}
+	if opts.Fast {
+		args = append(args, "--name-only")
+	} else {
+		args = append(args, "--numstat")
+	}
+	if targetPathspec != "" {
+		// Prevent History Simplification from dropping side-branch commits merged via
+		// `-s ours` or merge commits touching the target directory (matches full scan + Go filter).
+		args = append(args, "--full-history")
+	}
 
-	for queue.Len() > 0 {
-		elem := queue.Front()
-		queue.Remove(elem)
-		c := elem.Value.(*object.Commit)
+	if opts.NoMerges {
+		args = append(args, "--no-merges")
+	}
+	if opts.FirstParent {
+		args = append(args, "--first-parent")
+	}
+	if !opts.NoMerges {
+		if opts.FirstParent {
+			args = append(args, "-m")
+		} else if useDiffMerges {
+			args = append(args, "--diff-merges=first-parent")
+		}
+		// When !useDiffMerges && !opts.NoMerges && !opts.FirstParent (Git < 2.31 fallback),
+		// omit -m and compute merge commit diffs explicitly against parent 1 via diff-tree.
+	}
 
-		for i := 0; i < c.NumParents(); i++ {
-			p, err := c.Parent(i)
+	formatEpochFlag := func(flag string, sec int64) string {
+		if sec >= 0 {
+			return flag + "=@" + strconv.FormatInt(sec, 10)
+		}
+		return flag + "=" + strconv.FormatInt(sec, 10)
+	}
+	if opts.Since != nil {
+		sec := opts.Since.Unix()
+		if opts.Since.Nanosecond() > 0 {
+			sec++
+		}
+		args = append(args, formatEpochFlag("--since", sec))
+	}
+	if opts.Until != nil {
+		args = append(args, formatEpochFlag("--until", opts.Until.Unix()))
+	}
+	if opts.MaxCount > 0 {
+		args = append(args, "-n", strconv.Itoa(opts.MaxCount))
+	}
+
+	args = append(args, revSpec, "--")
+	if targetPathspec != "" {
+		args = append(args, targetPathspec)
+	}
+	return withGitDiffConfigArgs(args...)
+}
+
+func diffCommitFirstParent(
+	ctx context.Context,
+	gitDir string,
+	parentHash string,
+	commitHash string,
+	fast bool,
+	pathFilter *filter.PathFilter,
+) ([]model.FileDiff, error) {
+	args := []string{
+		"diff-tree",
+		"--no-commit-id",
+		"-r",
+		"-z",
+		"--no-color",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--ignore-submodules=none",
+	}
+	if fast {
+		args = append(args, "--name-only")
+	} else {
+		args = append(args, "--numstat")
+	}
+	args = append(args, parentHash, commitHash, "--")
+	if ps, ok := gitTargetPathspec(pathFilter); ok {
+		args = append(args, ps)
+	}
+	args = withGitDiffConfigArgs(args...)
+
+	var diffs []model.FileDiff
+	err := runGitCommandWithGitDirStream(ctx, gitDir, args, func(r io.Reader) error {
+		br := bufio.NewReaderSize(r, churnStreamBufSize)
+		for {
+			tok, ok, err := readZToken(br)
 			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			if len(tok) == 0 {
 				continue
 			}
-			h := p.Hash.String()
-			if _, ok := set[h]; !ok {
-				set[h] = struct{}{}
-				queue.PushBack(p)
-			}
-		}
-	}
-	return nil
-}
-
-func extractCommitDiffs(commit *object.Commit, opts ChurnWalkOptions, pathFilter *filter.PathFilter) ([]model.FileDiff, error) {
-	toTree, err := commit.Tree()
-	if err != nil {
-		return nil, model.NewRuntimeError("failed to get tree for commit %s: %w", commit.Hash, err)
-	}
-
-	if commit.NumParents() == 0 {
-		// Root / initial commit: all files are newly added
-		return extractRootCommitDiffs(toTree, opts, pathFilter)
-	}
-
-	parent, err := commit.Parent(0)
-	if err != nil {
-		return nil, model.NewRuntimeError("failed to get parent for commit %s: %w", commit.Hash, err)
-	}
-	fromTree, err := parent.Tree()
-	if err != nil {
-		return nil, model.NewRuntimeError("failed to get tree for parent commit %s: %w", parent.Hash, err)
-	}
-
-	changes, err := object.DiffTree(fromTree, toTree)
-	if err != nil {
-		return nil, model.NewRuntimeError("failed to diff trees: %w", err)
-	}
-
-	var results []model.FileDiff
-
-	workers := opts.Workers
-	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	workerG, ctx := errgroup.WithContext(ctx)
-	workerG.SetLimit(workers)
-
-	resCh := make(chan model.FileDiff, workers*2)
-
-	consumerG, _ := errgroup.WithContext(context.Background())
-	consumerG.Go(func() error {
-		for d := range resCh {
-			results = append(results, d)
-		}
-		return nil
-	})
-
-	for _, change := range changes {
-		fromPath := ""
-		if change.From.Name != "" {
-			fromPath = filepath.ToSlash(change.From.Name)
-		}
-		toPath := ""
-		if change.To.Name != "" {
-			toPath = filepath.ToSlash(change.To.Name)
-		}
-
-		if pathFilter != nil && !pathFilter.ShouldProcessChange(fromPath, toPath) {
-			continue
-		}
-
-		filePath := toPath
-		if filePath == "" {
-			filePath = fromPath
-		}
-
-		if opts.Fast {
-			resCh <- model.FileDiff{Path: filePath}
-			continue
-		}
-
-		filePathCapture := filePath
-
-		workerG.Go(func() error {
-			patch, err := change.Patch()
+			d, keep, err := parseChurnDiffToken(br, tok, fast, false, pathFilter)
 			if err != nil {
-				return model.NewRuntimeError("failed to create patch for %s: %w", filePathCapture, err)
+				return err
 			}
-
-			for _, fp := range patch.FilePatches() {
-				from, to := fp.Files()
-				isBinary := fp.IsBinary()
-				var added, deleted int
-				if !isBinary {
-					for _, chunk := range fp.Chunks() {
-						switch chunk.Type() {
-						case fdiff.Add:
-							added += countLines(chunk.Content())
-						case fdiff.Delete:
-							deleted += countLines(chunk.Content())
-						}
-					}
-				}
-
-				if from != nil && to != nil && from.Path() != to.Path() {
-					if pathFilter == nil || pathFilter.ShouldProcess(from.Path()) {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case resCh <- model.FileDiff{Path: from.Path(), Deleted: deleted, IsBinary: isBinary}:
-						}
-					}
-					if pathFilter == nil || pathFilter.ShouldProcess(to.Path()) {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case resCh <- model.FileDiff{Path: to.Path(), Added: added, IsBinary: isBinary}:
-						}
-					}
-				} else {
-					target := filePathCapture
-					if to != nil {
-						target = to.Path()
-					} else if from != nil {
-						target = from.Path()
-					}
-					if pathFilter == nil || pathFilter.ShouldProcess(target) {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case resCh <- model.FileDiff{Path: target, Added: added, Deleted: deleted, IsBinary: isBinary}:
-						}
-					}
-				}
+			if keep {
+				diffs = append(diffs, d)
 			}
-			return nil
-		})
+		}
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	workerErr := workerG.Wait()
-	close(resCh)
-	_ = consumerG.Wait()
-
-	if workerErr != nil && workerErr != context.Canceled {
-		return nil, workerErr
-	}
-	return results, nil
+	return diffs, nil
 }
 
-func extractRootCommitDiffs(tree *object.Tree, opts ChurnWalkOptions, pathFilter *filter.PathFilter) ([]model.FileDiff, error) {
-	var results []model.FileDiff
-	fileIter := tree.Files()
-	defer fileIter.Close()
-
-	err := fileIter.ForEach(func(f *object.File) error {
-		path := filepath.ToSlash(f.Name)
-		if pathFilter != nil && !pathFilter.ShouldProcess(path) {
-			return nil
+func parseChurnCommitHeader(tok []byte, includeParents bool) (hash string, firstParent string, isMerge bool, ok bool) {
+	if len(tok) < 42 || tok[0] != 0x1e || tok[len(tok)-1] != 0x1f {
+		return "", "", false, false
+	}
+	inner := tok[1 : len(tok)-1]
+	if !includeParents {
+		h := normalizeObjectHash(string(inner))
+		if !isValidObjectHash(h) {
+			return "", "", false, false
 		}
+		return h, "", false, true
+	}
 
-		if opts.Fast {
-			results = append(results, model.FileDiff{Path: path})
-			return nil
+	hashBytes, parentsBytes, hasSep := bytes.Cut(inner, []byte{0x1f})
+	if !hasSep {
+		return "", "", false, false
+	}
+	h := normalizeObjectHash(string(hashBytes))
+	if !isValidObjectHash(h) {
+		return "", "", false, false
+	}
+	parents := strings.Fields(string(parentsBytes))
+	if len(parents) >= 2 {
+		p0 := normalizeObjectHash(parents[0])
+		if !isValidObjectHash(p0) {
+			return "", "", false, false
 		}
+		return h, p0, true, true
+	}
+	if len(parents) == 1 {
+		p0 := normalizeObjectHash(parents[0])
+		if !isValidObjectHash(p0) {
+			return "", "", false, false
+		}
+		return h, p0, false, true
+	}
+	return h, "", false, true
+}
 
-		isBin, err := f.IsBinary()
+func parseChurnDiffToken(
+	br *bufio.Reader,
+	tok []byte,
+	fast bool,
+	skip bool,
+	pathFilter *filter.PathFilter,
+) (model.FileDiff, bool, error) {
+	if fast {
+		if skip {
+			return model.FileDiff{}, false, nil
+		}
+		p := filepath.ToSlash(string(tok))
+		if pathFilter != nil && !pathFilter.ShouldProcess(p) {
+			return model.FileDiff{}, false, nil
+		}
+		return model.FileDiff{Path: p}, true, nil
+	}
+
+	tab1 := bytes.IndexByte(tok, '\t')
+	if tab1 < 0 {
+		return model.FileDiff{}, false, nil
+	}
+	tab2Rel := bytes.IndexByte(tok[tab1+1:], '\t')
+	if tab2Rel < 0 {
+		return model.FileDiff{}, false, nil
+	}
+	tab2 := tab1 + 1 + tab2Rel
+
+	addedBytes := tok[:tab1]
+	deletedBytes := tok[tab1+1 : tab2]
+	pathBytes := tok[tab2+1:]
+
+	if len(pathBytes) == 0 {
+		// Defensive handling for rename/copy records under -z: <oldPath>\0<newPath>\0
+		if _, ok, err := readZToken(br); err != nil {
+			return model.FileDiff{}, false, err
+		} else if !ok {
+			return model.FileDiff{}, false, fmt.Errorf("unexpected EOF reading numstat rename source path")
+		}
+		dstTok, ok, err := readZToken(br)
 		if err != nil {
-			isBin = false
+			return model.FileDiff{}, false, err
 		}
+		if !ok {
+			return model.FileDiff{}, false, fmt.Errorf("unexpected EOF reading numstat rename destination path")
+		}
+		pathBytes = dstTok
+	}
 
-		added := 0
-		if !isBin {
-			r, err := f.Reader()
-			if err == nil {
-				defer r.Close()
-				added, _ = countLinesFromReader(r)
+	if skip {
+		return model.FileDiff{}, false, nil
+	}
+
+	p := filepath.ToSlash(string(pathBytes))
+	if pathFilter != nil && !pathFilter.ShouldProcess(p) {
+		return model.FileDiff{}, false, nil
+	}
+
+	isBinary := bytes.Equal(addedBytes, []byte{'-'}) || bytes.Equal(deletedBytes, []byte{'-'})
+	added, deleted := 0, 0
+	if !isBinary {
+		vAdd, convErr := strconv.Atoi(string(addedBytes))
+		if convErr != nil {
+			return model.FileDiff{}, false, fmt.Errorf("invalid numstat added count %q for %q: %w", addedBytes, p, convErr)
+		}
+		vDel, convErr := strconv.Atoi(string(deletedBytes))
+		if convErr != nil {
+			return model.FileDiff{}, false, fmt.Errorf("invalid numstat deleted count %q for %q: %w", deletedBytes, p, convErr)
+		}
+		added, deleted = vAdd, vDel
+	}
+
+	return model.FileDiff{
+		Path:     p,
+		Added:    added,
+		Deleted:  deleted,
+		IsBinary: isBinary,
+	}, true, nil
+}
+
+func consumeChurnLogStream(
+	r io.Reader,
+	fast bool,
+	includeParents bool,
+	pathFilter *filter.PathFilter,
+	loadMergeDiff func(parentHash, commitHash string) ([]model.FileDiff, error),
+	onCommit func(commitHash string, diffs []model.FileDiff) error,
+) error {
+	br := bufio.NewReaderSize(r, churnStreamBufSize)
+
+	var (
+		currentHash          string
+		currentFirstParent   string
+		currentIsMerge       bool
+		lastCommitHash       string
+		skipCurrent          bool
+		expectFirstDiffToken bool
+		currentDiffs         []model.FileDiff
+	)
+
+	flush := func() error {
+		if currentHash != "" && !skipCurrent {
+			if currentIsMerge && includeParents && loadMergeDiff != nil {
+				mergeDiffs, err := loadMergeDiff(currentFirstParent, currentHash)
+				if err != nil {
+					return err
+				}
+				if len(mergeDiffs) > 0 {
+					if err := onCommit(currentHash, mergeDiffs); err != nil {
+						return err
+					}
+				}
+			} else if len(currentDiffs) > 0 {
+				out := make([]model.FileDiff, len(currentDiffs))
+				copy(out, currentDiffs)
+				if err := onCommit(currentHash, out); err != nil {
+					return err
+				}
 			}
 		}
-
-		results = append(results, model.FileDiff{
-			Path:     path,
-			Added:    added,
-			Deleted:  0,
-			IsBinary: isBin,
-		})
+		currentDiffs = currentDiffs[:0]
 		return nil
-	})
+	}
 
-	return results, err
+	for {
+		tok, ok, err := readZToken(br)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return flush()
+		}
+
+		if hash, firstParent, isMerge, isHeader := parseChurnCommitHeader(tok, includeParents); isHeader {
+			if err := flush(); err != nil {
+				return err
+			}
+			if hash == lastCommitHash {
+				skipCurrent = true
+			} else {
+				lastCommitHash = hash
+				skipCurrent = false
+			}
+			currentHash = hash
+			currentFirstParent = firstParent
+			currentIsMerge = isMerge
+			expectFirstDiffToken = true
+			continue
+		}
+
+		if currentHash == "" {
+			return fmt.Errorf("unexpected git log output format before commit header")
+		}
+		if expectFirstDiffToken {
+			tok = bytes.TrimPrefix(tok, []byte{'\n'})
+			expectFirstDiffToken = false
+			if len(tok) == 0 {
+				continue
+			}
+		}
+		if len(tok) == 0 {
+			continue
+		}
+
+		skipToken := skipCurrent || (currentIsMerge && includeParents)
+		d, keep, err := parseChurnDiffToken(br, tok, fast, skipToken, pathFilter)
+		if err != nil {
+			return err
+		}
+		if keep {
+			currentDiffs = append(currentDiffs, d)
+		}
+	}
 }

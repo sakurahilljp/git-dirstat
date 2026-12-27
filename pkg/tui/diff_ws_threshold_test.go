@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -126,11 +127,7 @@ func TestIgnoreWhitespace_ToggleCacheAndFocus(t *testing.T) {
 
 	app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
-			normalCalls++
-			return normalPatch, nil
-		},
-		DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
+		DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 			if ignoreWhitespace {
 				ignCalls++
 				return ignPatch, nil
@@ -204,11 +201,11 @@ func TestIgnoreWhitespace_ToggleCacheAndFocus(t *testing.T) {
 func TestIgnoreWhitespace_StaleAsyncResponseIgnored(t *testing.T) {
 	app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+			if ignoreWhitespace {
+				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+ignorews\n"}, nil
+			}
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+normal\n"}, nil
-		},
-		DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
-			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+ignorews\n"}, nil
 		},
 	})
 	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
@@ -232,12 +229,9 @@ func TestIgnoreWhitespace_StaleAsyncResponseIgnored(t *testing.T) {
 }
 
 func TestIgnoreWhitespace_DisabledStatesAndSearchSync(t *testing.T) {
-	// 1. Nil DiffLoaderWithOptions: w is a no-op and footer omits [w] IgnoreWS.
+	// 1. Nil DiffLoader: w is a no-op and footer omits [w] IgnoreWS.
 	appNil := NewAppModel(buildSimpleFileReport("a.go"), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
-			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
-		},
 	})
 	_, _ = appNil.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	_, cmd := appNil.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
@@ -247,7 +241,7 @@ func TestIgnoreWhitespace_DisabledStatesAndSearchSync(t *testing.T) {
 	_, _ = appNil.Update(tea.KeyMsg{Type: tea.KeyTab})
 	_, _ = appNil.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}})
 	if appNil.ignoreWhitespace {
-		t.Errorf("expected w to be no-op when DiffLoaderWithOptions is nil")
+		t.Errorf("expected w to be no-op when DiffLoader is nil")
 	}
 	if strings.Contains(appNil.renderFooter(), "IgnoreWS") {
 		t.Errorf("expected footer to omit IgnoreWS when loader nil: %q", appNil.renderFooter())
@@ -256,16 +250,16 @@ func TestIgnoreWhitespace_DisabledStatesAndSearchSync(t *testing.T) {
 	// 2. Directory, Blame, and Log modes ignore w.
 	appModes := NewAppModel(buildSimpleFileReport("a.go"), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+			if ignoreWhitespace {
+				return model.FilePatch{Path: path, Diff: "@@ -2,1 +2,1 @@\n-keep\n+target-hit\n"}, nil
+			}
 			return model.FilePatch{Path: path, Diff: "@@ -1,2 +1,2 @@\n-alpha\n+alpha\n-keep\n+target-hit\n"}, nil
 		},
-		DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
-			return model.FilePatch{Path: path, Diff: "@@ -2,1 +2,1 @@\n-keep\n+target-hit\n"}, nil
-		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{SourceLines: []model.SourceBlameLine{{LineNo: 1, Text: "keep"}, {LineNo: 2, Text: "target-hit"}}}, nil
 		},
-		LogLoader: func(path string, isDir, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{Entries: []model.LogEntry{{Hash: "abcdef1234567", ShortHash: "abcdef1", Subject: "init"}}}, nil
 		},
 	})
@@ -327,25 +321,19 @@ func TestIgnoreWhitespace_CommitDrilldownInheritanceAndRestore(t *testing.T) {
 	}
 	app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
-			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
-		},
-		DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
+		DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 			if ignoreWhitespace {
 				return model.FilePatch{Path: path, Diff: "", Message: "No non-whitespace changes"}, nil
 			}
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 		},
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(ctx context.Context, h string) (model.CommitFilesReport, error) {
 			return model.CommitFilesReport{
 				Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "drill commit"},
 				Tree:   &model.TreeReport{Target: ".", Root: cloneTreeNode(root)},
 			}, nil
 		},
-		CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
-			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+ws-and-logic\n"}, nil
-		},
-		CommitPatchLoaderWithOptions: func(h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+		CommitPatchLoader: func(ctx context.Context, h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 			if ignoreWhitespace {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+logic-only\n"}, nil
 			}
@@ -563,11 +551,11 @@ func TestIgnoreWhitespaceAndThreshold_ResponsiveWidthsAndNoColor(t *testing.T) {
 			t.Run(fmt.Sprintf("w%d_nc%v", w, noColor), func(t *testing.T) {
 				app := NewAppModel(buildThresholdTestReport(), Options{
 					NoColor: noColor,
-					DiffLoader: func(path string) (model.FilePatch, error) {
+					DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+						if ignoreWhitespace {
+							return model.FilePatch{}, errors.New("boom")
+						}
 						return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
-					},
-					DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
-						return model.FilePatch{}, errors.New("boom")
 					},
 				})
 				_, _ = app.Update(tea.WindowSizeMsg{Width: w, Height: 28})
@@ -602,23 +590,23 @@ func TestIgnoreWhitespace_BlockedDuringTextInput(t *testing.T) {
 	newApp := func() *AppModel {
 		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+ws\n"}, nil
+				}
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 			},
-			DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+ws\n"}, nil
-			},
-			CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			CommitFilesLoader: func(ctx context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{
 					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "msg"},
 					Tree:   &model.TreeReport{Target: ".", Root: cloneTreeNode(drillRoot)},
 				}, nil
 			},
-			CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+			CommitPatchLoader: func(ctx context.Context, h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-x\n+ws\n"}, nil
+				}
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-x\n+y\n"}, nil
-			},
-			CommitPatchLoaderWithOptions: func(h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-x\n+ws\n"}, nil
 			},
 		})
 		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
@@ -700,15 +688,12 @@ func TestIgnoreWhitespace_ErrorCacheIsolationAndMidFlightSwitch(t *testing.T) {
 		ignLoads := 0
 		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
-				normalLoads++
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+normal-ok\n"}, nil
-			},
-			DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
+			DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 				if ignoreWhitespace {
 					ignLoads++
 					return model.FilePatch{}, errors.New("ignore-ws boom")
 				}
+				normalLoads++
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+normal-ok\n"}, nil
 			},
 		})
@@ -763,11 +748,11 @@ func TestIgnoreWhitespace_ErrorCacheIsolationAndMidFlightSwitch(t *testing.T) {
 		}
 		app := NewAppModel(rep, Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+ignws-" + path + "\n"}, nil
+				}
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+normal-" + path + "\n"}, nil
-			},
-			DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+ignws-" + path + "\n"}, nil
 			},
 		})
 		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
@@ -830,23 +815,20 @@ func TestCommitDrilldown_IgnoreWhitespace_EdgeCases(t *testing.T) {
 		}
 	}
 
-	t.Run("nil CommitPatchLoaderWithOptions disables w and omits footer hint and inheritance", func(t *testing.T) {
+	t.Run("nil CommitPatchLoader disables w and omits footer hint and inheritance", func(t *testing.T) {
 		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+ws\n"}, nil
+				}
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 			},
-			DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+ws\n"}, nil
-			},
-			CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			CommitFilesLoader: func(ctx context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{
 					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "c"},
 					Tree:   &model.TreeReport{Target: ".", Root: makeDrillRoot()},
 				}, nil
-			},
-			CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+normal\n"}, nil
 			},
 		})
 		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
@@ -862,7 +844,7 @@ func TestCommitDrilldown_IgnoreWhitespace_EdgeCases(t *testing.T) {
 			_, _ = app.Update(cmd())
 		}
 		if app.drill.ignoreWhitespace {
-			t.Fatalf("expected drill NOT to inherit ignoreWhitespace when CommitPatchLoaderWithOptions is nil")
+			t.Fatalf("expected drill NOT to inherit ignoreWhitespace when CommitPatchLoader is nil")
 		}
 		// Move to x.go (past ., sub/, sub/y.go)
 		for i := 0; i < 3; i++ {
@@ -890,13 +872,13 @@ func TestCommitDrilldown_IgnoreWhitespace_EdgeCases(t *testing.T) {
 	t.Run("directory selected makes w a no-op", func(t *testing.T) {
 		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 			NoColor: true,
-			CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{
 					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "c"},
 					Tree:   &model.TreeReport{Target: ".", Root: makeDrillRoot()},
 				}, nil
 			},
-			CommitPatchLoaderWithOptions: func(h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+			CommitPatchLoader: func(ctx context.Context, h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 				t.Fatalf("loader must not be called for directory")
 				return model.FilePatch{}, nil
 			},
@@ -927,16 +909,13 @@ func TestCommitDrilldown_IgnoreWhitespace_EdgeCases(t *testing.T) {
 	t.Run("stale commitPatchLoadedMsg guard on rapid w toggle and cache error isolation", func(t *testing.T) {
 		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 			NoColor: true,
-			CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{
 					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "c"},
 					Tree:   &model.TreeReport{Target: ".", Root: makeDrillRoot()},
 				}, nil
 			},
-			CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+drill-normal\n"}, nil
-			},
-			CommitPatchLoaderWithOptions: func(h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+			CommitPatchLoader: func(ctx context.Context, h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 				if ignoreWhitespace {
 					return model.FilePatch{}, errors.New("drill-ws-err")
 				}
@@ -979,16 +958,13 @@ func TestCommitDrilldown_IgnoreWhitespace_EdgeCases(t *testing.T) {
 	t.Run("searchPendingJump works on both cache miss and cache hit after w toggle", func(t *testing.T) {
 		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 			NoColor: true,
-			CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{
 					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "c"},
 					Tree:   &model.TreeReport{Target: ".", Root: makeDrillRoot()},
 				}, nil
 			},
-			CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1,3 +1,3 @@\n-ws1\n+ws1\n-ws2\n+ws2\n-k\n+needle\n"}, nil
-			},
-			CommitPatchLoaderWithOptions: func(h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+			CommitPatchLoader: func(ctx context.Context, h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 				if ignoreWhitespace {
 					return model.FilePatch{Path: path, Diff: "@@ -3,1 +3,1 @@\n-k\n+needle\n"}, nil
 				}
@@ -1035,16 +1011,13 @@ func TestCommitDrilldown_IgnoreWhitespace_EdgeCases(t *testing.T) {
 	t.Run("searchPendingJump is ignored while actively searching and cleared on manual move", func(t *testing.T) {
 		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 			NoColor: true,
-			CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+			CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 				return model.CommitFilesReport{
 					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "pending"},
 					Tree:   &model.TreeReport{Target: ".", Root: makeDrillRoot()},
 				}, nil
 			},
-			CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
-				return model.FilePatch{Path: path, Diff: "@@ -1,3 +1,3 @@\n line0\n-old\n+hit\n"}, nil
-			},
-			CommitPatchLoaderWithOptions: func(h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+			CommitPatchLoader: func(ctx context.Context, h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1,3 +1,3 @@\n line0\n-old\n+hit\n"}, nil
 			},
 		})
@@ -1082,19 +1055,16 @@ func TestCommitDrilldown_IgnoreWhitespace_EdgeCases(t *testing.T) {
 		for _, noColor := range []bool{false, true} {
 			app := NewAppModel(buildSimpleFileReport("a.go"), Options{
 				NoColor: noColor,
-				DiffLoader: func(path string) (model.FilePatch, error) {
+				DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
 					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 				},
-				DiffLoaderWithOptions: func(path string, ignoreWhitespace bool) (model.FilePatch, error) {
-					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
-				},
-				BlameLoader: func(path string) (model.FileBlame, error) {
+				BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 					return model.FileBlame{}, nil
 				},
-				LogLoader: func(path string, isDir, includeStats bool) (model.PathLog, error) {
+				LogLoader: func(_ context.Context, path string, isDir, includeStats bool) (model.PathLog, error) {
 					return model.PathLog{}, nil
 				},
-				CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+				CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 					return model.CommitFilesReport{}, nil
 				},
 			})
@@ -1194,7 +1164,7 @@ func TestThresholdFilter_EdgeCasesAndHelpDocs(t *testing.T) {
 	t.Run("t ignored in focusDetail, cursor fallback when selected file hidden, and Esc stage 3 preserves visible cursor", func(t *testing.T) {
 		app := NewAppModel(buildThresholdTestReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 			},
 		})

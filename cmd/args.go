@@ -43,8 +43,8 @@ func resolveExcludePatterns(cmd *cobra.Command, repoRoot string, exclude []strin
 }
 
 // ParseAndValidate parses positional arguments and flags from a Cobra command.
-// The --depth and --sort flags are required on cmd, while --format and --workers
-// are optional (defaulting to model.FormatTable and 1 when not defined).
+// The --depth and --sort flags are required on cmd, while --format is optional
+// (defaulting to model.FormatTable when not defined).
 func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) {
 	// 1. Validate flags
 	depth, err := cmd.Flags().GetInt("depth")
@@ -83,16 +83,6 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 
 	tree, _ := cmd.Flags().GetBool("tree")
 	interactive, _ := cmd.Flags().GetBool("interactive")
-	workers := 1
-	if cmd.Flags().Lookup("workers") != nil {
-		workers, err = cmd.Flags().GetInt("workers")
-		if err != nil {
-			return nil, model.NewInputError("invalid workers flag: %w", err)
-		}
-		if workers < 0 {
-			return nil, model.NewInputError("workers must be non-negative, got %d", workers)
-		}
-	}
 	if tree {
 		format = model.FormatTree
 	}
@@ -170,7 +160,6 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 		ShowGraph:   graph,
 		Tree:        tree,
 		Interactive: interactive,
-		Workers:     workers,
 	}, nil
 }
 

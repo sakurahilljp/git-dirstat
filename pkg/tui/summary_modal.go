@@ -35,7 +35,7 @@ func (m *AppModel) toggleSummaryModal() tea.Cmd {
 	m.summaryPage = summaryPageOverview
 	m.summaryAuthorCursor = 0
 	m.summaryAuthorScroll = 0
-	if m.opts.RiskLoader != nil && !m.riskLoaded && !m.riskLoading {
+	if m.hasRiskLoader() && !m.riskLoaded && !m.riskLoading {
 		m.riskLoading = true
 		return m.startRiskLoad()
 	}
@@ -476,7 +476,7 @@ func (m *AppModel) summaryAuthorsLines(innerWidth, bodyHeight int) []string {
 
 	scope := "Scope: "
 	switch {
-	case m.opts.RiskLoader == nil:
+	case !m.hasRiskLoader():
 		scope += "unavailable"
 	case m.riskReport != nil && m.riskReport.WindowLabel != "":
 		scope += fmt.Sprintf("Recent HEAD (%s, %d non-merge commits)", sanitizeBlameField(m.riskReport.WindowLabel), m.riskReport.AnalyzedCommits)
@@ -491,7 +491,7 @@ func (m *AppModel) summaryAuthorsLines(innerWidth, bodyHeight int) []string {
 	lines = append(lines, truncateToWidth(scope, innerWidth))
 
 	switch {
-	case m.opts.RiskLoader == nil:
+	case !m.hasRiskLoader():
 		lines = append(lines, "", "  Author history is unavailable in this session.")
 		return lines
 	case m.riskLoading:

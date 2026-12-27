@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -302,13 +303,13 @@ func TestCommitDrill_EntryPoints(t *testing.T) {
 
 	makeOpts := func(withCommitLoader bool) Options {
 		opts := Options{
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{
 					Path: path,
 					Diff: "diff --git a/pkg/tree.go b/pkg/tree.go\n@@ -1,2 +1,3 @@\n line1\n+added local\n line2\n",
 				}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{
 					Path:          path,
 					IsWorkingTree: true,
@@ -323,15 +324,15 @@ func TestCommitDrill_EntryPoints(t *testing.T) {
 					},
 				}, nil
 			},
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
 			},
 		}
 		if withCommitLoader {
-			opts.CommitFilesLoader = func(hash string) (model.CommitFilesReport, error) {
+			opts.CommitFilesLoader = func(_ context.Context, hash string) (model.CommitFilesReport, error) {
 				return makeDrillReport(hash, false, 1, false), nil
 			}
-			opts.CommitPatchLoader = func(hash, path string) (model.FilePatch, error) {
+			opts.CommitPatchLoader = func(_ context.Context, hash, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: makeMultiHunkDiff()}, nil
 			}
 		}
@@ -475,14 +476,14 @@ func TestCommitDrill_AsyncLoadingStaleErrorsAndCache(t *testing.T) {
 
 	opts := Options{
 		NoColor: true,
-		CommitFilesLoader: func(hash string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, hash string) (model.CommitFilesReport, error) {
 			filesCalls[hash]++
 			if hash == errHash {
 				return model.CommitFilesReport{}, errors.New("boom files")
 			}
 			return makeDrillReport(hash, false, 1, false), nil
 		},
-		CommitPatchLoader: func(hash, path string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, hash, path string, _ bool) (model.FilePatch, error) {
 			patchCalls[hash+":"+path]++
 			if path == "pkg/del.go" {
 				return model.FilePatch{}, errors.New("boom patch")
@@ -599,7 +600,7 @@ func TestCommitDrill_AsyncLoadingStaleErrorsAndCache(t *testing.T) {
 	// Nil CommitPatchLoader fallback
 	appNoPatch := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		CommitFilesLoader: func(hash string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, hash string) (model.CommitFilesReport, error) {
 			return makeDrillReport(hash, false, 1, false), nil
 		},
 	})
@@ -617,10 +618,10 @@ func TestCommitDrill_LeftTreePaneInteractions(t *testing.T) {
 		ShowPercent: true,
 		ShowGraph:   true,
 		NoColor:     true,
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			return makeDrillReport(h, false, 1, false), nil
 		},
-		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, h, p string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: p, Diff: makeMultiHunkDiff()}, nil
 		},
 	}
@@ -628,6 +629,8 @@ func TestCommitDrill_LeftTreePaneInteractions(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), opts)
 	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	app.drill.filterInput.Cursor.BlinkSpeed = time.Millisecond
+	app.drill.searchInput.Cursor.BlinkSpeed = time.Millisecond
 
 	view := app.View()
 	// Initial full expansion includes deepest file deep.go
@@ -749,10 +752,10 @@ func TestCommitDrill_RightPaneInfoDiffHunkAndSearch(t *testing.T) {
 	hash := strings.Repeat("d", 40)
 	opts := Options{
 		NoColor: true,
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			return makeDrillReport(h, true, 2, true), nil
 		},
-		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, h, p string, _ bool) (model.FilePatch, error) {
 			if p == "assets/logo.png" {
 				return model.FilePatch{Path: p, IsBinary: true, Message: "Binary file (diff unavailable)"}, nil
 			}
@@ -925,7 +928,7 @@ func TestCommitDrill_LosslessUnwindAndBackspaceExit(t *testing.T) {
 	hash := strings.Repeat("f", 40)
 	opts := Options{
 		NoColor: true,
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{
 				Path:  path,
 				IsDir: isDir,
@@ -934,13 +937,13 @@ func TestCommitDrill_LosslessUnwindAndBackspaceExit(t *testing.T) {
 				},
 			}, nil
 		},
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			return model.RiskReport{Files: map[string]model.NodeRisk{}, Dirs: map[string]model.NodeRisk{}}, nil
 		},
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			return makeDrillReport(h, false, 1, false), nil
 		},
-		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, h, p string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: p, Diff: makeMultiHunkDiff()}, nil
 		},
 	}
@@ -1040,12 +1043,14 @@ func TestCommitDrill_GlobalQuitAndHelpModal(t *testing.T) {
 	hash := strings.Repeat("5", 40)
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			return makeDrillReport(h, false, 1, false), nil
 		},
 	})
 	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	app.drill.filterInput.Cursor.BlinkSpeed = time.Millisecond
+	app.drill.searchInput.Cursor.BlinkSpeed = time.Millisecond
 
 	// ? opens help modal while drill is active
 	_, _ = app.Update(keyRune('?'))
@@ -1083,10 +1088,10 @@ func TestCommitDrill_ResponsiveLayoutsAndBounds(t *testing.T) {
 	hash := strings.Repeat("6", 40)
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			return makeDrillReport(h, false, 1, false), nil
 		},
-		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, h, p string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: p, Diff: makeMultiHunkDiff()}, nil
 		},
 	})
@@ -1194,10 +1199,10 @@ func TestCommitDrill_ANSISanitizationAndNoColor(t *testing.T) {
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			return evilReport, nil
 		},
-		CommitPatchLoader: func(h, p string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, h, p string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{
 				Path: p,
 				Diff: "@@ -0,0 +1 @@\n+hello " + malicious + " " + osc + "\n",
@@ -1206,6 +1211,8 @@ func TestCommitDrill_ANSISanitizationAndNoColor(t *testing.T) {
 	})
 	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	app.drill.filterInput.Cursor.BlinkSpeed = time.Millisecond
+	app.drill.searchInput.Cursor.BlinkSpeed = time.Millisecond
 
 	rootView := app.View()
 	if strings.ContainsRune(rootView, '\x1b') {
@@ -1244,22 +1251,22 @@ func TestCommitDrill_FooterEnterFilesVisibility(t *testing.T) {
 	baseOpts := func(withCommit, withBlame, withLog bool) Options {
 		opts := Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 			},
 		}
 		if withCommit {
-			opts.CommitFilesLoader = func(h string) (model.CommitFilesReport, error) {
+			opts.CommitFilesLoader = func(_ context.Context, h string) (model.CommitFilesReport, error) {
 				return makeDrillReport(h, false, 1, false), nil
 			}
 		}
 		if withBlame {
-			opts.BlameLoader = func(path string) (model.FileBlame, error) {
+			opts.BlameLoader = func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{Path: path, OldLines: []model.BlameLine{{Hash: hash[:7], FullHash: hash}}}, nil
 			}
 		}
 		if withLog {
-			opts.LogLoader = func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			opts.LogLoader = func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, Entries: []model.LogEntry{{Hash: hash, ShortHash: hash[:7]}}}, nil
 			}
 		}
@@ -1323,15 +1330,17 @@ func TestCommitDrill_TextInputBlocksGlobalQAndHelp(t *testing.T) {
 	hash := strings.Repeat("c", 40)
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			return makeDrillReport(h, false, 1, false), nil
 		},
-		CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, h, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+query?\n"}, nil
 		},
 	})
 	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	app.drill.filterInput.Cursor.BlinkSpeed = time.Millisecond
+	app.drill.searchInput.Cursor.BlinkSpeed = time.Millisecond
 
 	// 1. Drill filter mode: typing 'q' and '?' inserts text; does NOT quit or open help.
 	_, _ = app.Update(keyRune('/'))
@@ -1399,16 +1408,18 @@ func TestCommitDrill_CacheImmutabilityOnReentry(t *testing.T) {
 	loads := 0
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			loads++
 			return makeDrillReport(h, false, 1, false), nil
 		},
-		CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, h, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
 		},
 	})
 	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	app.drill.filterInput.Cursor.BlinkSpeed = time.Millisecond
+	app.drill.searchInput.Cursor.BlinkSpeed = time.Millisecond
 
 	initialPaths := make([]string, len(app.drill.visibleNodes))
 	for i, fn := range app.drill.visibleNodes {
@@ -1451,7 +1462,7 @@ func TestCommitDrill_NarrowDiffSummaryTruncation(t *testing.T) {
 	hash := strings.Repeat("e", 40)
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		CommitFilesLoader: func(h string) (model.CommitFilesReport, error) {
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
 			return model.CommitFilesReport{
 				Commit: model.CommitInfo{Hash: h, ShortHash: h[:7], Message: "narrow test"},
 				Tree: &model.TreeReport{
@@ -1483,7 +1494,7 @@ func TestCommitDrill_NarrowDiffSummaryTruncation(t *testing.T) {
 				},
 			}, nil
 		},
-		CommitPatchLoader: func(h, path string) (model.FilePatch, error) {
+		CommitPatchLoader: func(_ context.Context, h, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, IsBinary: true, Message: "Binary file (diff unavailable)"}, nil
 		},
 	})

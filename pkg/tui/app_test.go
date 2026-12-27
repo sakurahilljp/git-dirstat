@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -386,7 +387,7 @@ func TestAppModel_NilDiffLoaderFallback(t *testing.T) {
 
 func TestAppModel_OnDemandDiffLoadAndCache(t *testing.T) {
 	loadCalls := 0
-	loader := func(path string) (model.FilePatch, error) {
+	loader := func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 		loadCalls++
 		return model.FilePatch{
 			Path: path,
@@ -446,7 +447,7 @@ func TestAppModel_OnDemandDiffLoadAndCache(t *testing.T) {
 }
 
 func TestAppModel_StaleDiffResponseProtection(t *testing.T) {
-	loader := func(path string) (model.FilePatch, error) {
+	loader := func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 		return model.FilePatch{
 			Path: path,
 			Diff: "--- a/" + path + "\n+++ b/" + path + "\n@@ -1 +1 @@\n+content-of-" + path,
@@ -599,7 +600,7 @@ func TestAppModel_DiffContentStates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			app := NewAppModel(createTestTreeReport(), Options{
 				NoColor: true,
-				DiffLoader: func(path string) (model.FilePatch, error) {
+				DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 					return model.FilePatch{}, nil
 				},
 			})
@@ -677,7 +678,7 @@ func TestAppModel_ColorAndNoColorRendering(t *testing.T) {
 		`\ No newline at end of file`,
 	}, "\n")
 
-	loader := func(path string) (model.FilePatch, error) {
+	loader := func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 		return model.FilePatch{Path: path, Diff: sampleDiff}, nil
 	}
 
@@ -813,7 +814,7 @@ func TestWrapLineAndExpandTabs(t *testing.T) {
 func TestAppModel_FocusAndLayout(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+hello"}, nil
 		},
 	})
@@ -897,7 +898,7 @@ func TestAppModel_DetailViewportScrolling(t *testing.T) {
 	for i := 1; i <= 60; i++ {
 		diffLines = append(diffLines, fmt.Sprintf("+line %02d", i))
 	}
-	loader := func(path string) (model.FilePatch, error) {
+	loader := func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 		return model.FilePatch{Path: path, Diff: strings.Join(diffLines, "\n")}, nil
 	}
 
@@ -1039,7 +1040,7 @@ func TestAppModel_InitTriggersLoadForFileRoot(t *testing.T) {
 	called := false
 	app := NewAppModel(fileRoot, Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			called = true
 			return model.FilePatch{Path: path, Diff: "+hello"}, nil
 		},
@@ -1066,7 +1067,7 @@ func TestAppModel_InitTriggersLoadForFileRoot(t *testing.T) {
 func TestAppModel_NilReportNoPanic(t *testing.T) {
 	app := NewAppModel(nil, Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
 	})
@@ -1144,13 +1145,13 @@ func TestAppModel_BlameToggleInTreeAndDiffFocus(t *testing.T) {
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{
 				Path: path,
 				Diff: "@@ -1,1 +1,1 @@\n-old\n+new\n",
 			}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			blameCalls++
 			return model.FileBlame{
 				Path: path,
@@ -1246,10 +1247,10 @@ func TestAppModel_BlameDateToggleAndOptions(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor:       true,
 		ShowBlameDate: false,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			blameCalls++
 			return model.FileBlame{
 				Path: path,
@@ -1323,10 +1324,10 @@ func TestAppModel_BlameDateToggleAndOptions(t *testing.T) {
 	appInitDate := NewAppModel(createTestTreeReport(), Options{
 		NoColor:       true,
 		ShowBlameDate: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{
 				Path: path,
 				SourceLines: []model.SourceBlameLine{
@@ -1366,7 +1367,7 @@ func TestAppModel_BlameLoaderNilNoOp(t *testing.T) {
 	t.Run("BlameLoader nil", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
 			},
 			BlameLoader: nil,
@@ -1393,7 +1394,7 @@ func TestAppModel_BlameLoaderNilNoOp(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor:    true,
 			DiffLoader: nil,
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{}, nil
 			},
 		})
@@ -1412,10 +1413,10 @@ func TestAppModel_StaleBlameResponseAndToggleOffInvalidation(t *testing.T) {
 	blameCalls := 0
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1,1 +1,0 @@\n-line-of-" + path + "\n"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			blameCalls++
 			return model.FileBlame{
 				Path: path,
@@ -1608,10 +1609,10 @@ func TestParseHunkHeaderAndDiffCommitMapping(t *testing.T) {
 	t.Run("commit mode maps context, deleted, and added lines across hunks", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: multiHunkDiff}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{Path: path, OldLines: oldLines, NewLines: newLines, IsWorkingTree: false}, nil
 			},
 		})
@@ -1651,10 +1652,10 @@ func TestParseHunkHeaderAndDiffCommitMapping(t *testing.T) {
 	t.Run("working tree maps added lines to commitKindLocal", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1,1 +1,1 @@\n-del\n+add\n"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{Path: path, OldLines: oldLines, IsWorkingTree: true}, nil
 			},
 		})
@@ -1702,10 +1703,10 @@ func TestAppModel_BlameFullFileSourceLinesAndDynamicLineNumbers(t *testing.T) {
 	t.Run("100-line file uses 3-column right-aligned line numbers", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "+x"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{Path: path, SourceLines: src100, IsWorkingTree: true}, nil
 			},
 		})
@@ -1730,10 +1731,10 @@ func TestAppModel_BlameFullFileSourceLinesAndDynamicLineNumbers(t *testing.T) {
 	t.Run("deleted file displays [deleted] badge and fallback source lines", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "-gone"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{
 					Path:      path,
 					IsDeleted: true,
@@ -1765,10 +1766,10 @@ func TestAppModel_BlameFullFileSourceLinesAndDynamicLineNumbers(t *testing.T) {
 	t.Run("empty SourceLines displays fallback message", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: ""}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{Path: path}, nil
 			},
 		})
@@ -1793,10 +1794,10 @@ func TestAppModel_BlameZeroValuesAndWrapAlignment(t *testing.T) {
 			app := NewAppModel(createTestTreeReport(), Options{
 				NoColor:       true,
 				ShowBlameDate: showDate,
-				DiffLoader: func(path string) (model.FilePatch, error) {
+				DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 					return model.FilePatch{Path: path, Diff: "+x"}, nil
 				},
-				BlameLoader: func(path string) (model.FileBlame, error) {
+				BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 					return model.FileBlame{
 						Path: path,
 						SourceLines: []model.SourceBlameLine{
@@ -1887,10 +1888,10 @@ func TestAppModel_BlameNarrowPane(t *testing.T) {
 			app := NewAppModel(createTestTreeReport(), Options{
 				NoColor:       tc.noColor,
 				ShowBlameDate: tc.showDate,
-				DiffLoader: func(path string) (model.FilePatch, error) {
+				DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 					return model.FilePatch{Path: path, Diff: "+x"}, nil
 				},
-				BlameLoader: func(path string) (model.FileBlame, error) {
+				BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 					return model.FileBlame{Path: path, SourceLines: src}, nil
 				},
 			})
@@ -1933,10 +1934,10 @@ func TestAppModel_BlameNarrowPane(t *testing.T) {
 	// pressing Tab widens to rightInnerWidth=61 >= 39 -> gutter appears.
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{Path: path, SourceLines: src}, nil
 		},
 	})
@@ -2011,10 +2012,10 @@ func TestAppModel_ActiveLineBoldAndNoColorMarker(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor:       false,
 			ShowBlameDate: false,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: sampleDiff}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return sampleBlame, nil
 			},
 		})
@@ -2079,13 +2080,13 @@ func TestAppModel_ActiveLineBoldAndNoColorMarker(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor:       true,
 			ShowBlameDate: false,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: sampleDiff}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return sampleBlame, nil
 			},
-			CommitLoader: func(hash string) (model.CommitInfo, error) {
+			CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 				return model.CommitInfo{Hash: hash, ShortHash: hash[:7], AuthorName: "Alice", Date: t1, Message: "msg"}, nil
 			},
 		})
@@ -2152,10 +2153,10 @@ func TestAppModel_BlameNonRenderableStates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			app := NewAppModel(createTestTreeReport(), Options{
 				NoColor: true,
-				DiffLoader: func(path string) (model.FilePatch, error) {
+				DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
 				},
-				BlameLoader: func(path string) (model.FileBlame, error) {
+				BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 					return model.FileBlame{}, nil
 				},
 			})
@@ -2184,10 +2185,10 @@ func TestAppModel_CommitDetailPanelToggleAndLayout(t *testing.T) {
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{
 				Path: path,
 				SourceLines: []model.SourceBlameLine{
@@ -2195,7 +2196,7 @@ func TestAppModel_CommitDetailPanelToggleAndLayout(t *testing.T) {
 				},
 			}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			return model.CommitInfo{Hash: hash, ShortHash: "abcdef1", AuthorName: "Alice", Date: t1, Message: longMsg}, nil
 		},
 	})
@@ -2277,13 +2278,13 @@ func TestAppModel_CommitDetailFromDiffModeOnDemandAndAutoFollow(t *testing.T) {
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{
 				Path: path,
 				Diff: "@@ -1,2 +1,2 @@\n-old1\n-old2\n+new-local\n",
 			}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			blameCalls++
 			return model.FileBlame{
 				Path:          path,
@@ -2294,7 +2295,7 @@ func TestAppModel_CommitDetailFromDiffModeOnDemandAndAutoFollow(t *testing.T) {
 				},
 			}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			commitCalls[hash]++
 			msg := "first commit"
 			author := "Alice"
@@ -2371,10 +2372,10 @@ func TestAppModel_CommitDetailStaleResponseAndEdgeStates(t *testing.T) {
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{
 				Path: path,
 				SourceLines: []model.SourceBlameLine{
@@ -2383,7 +2384,7 @@ func TestAppModel_CommitDetailStaleResponseAndEdgeStates(t *testing.T) {
 				},
 			}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			return model.CommitInfo{Hash: hash, ShortHash: hash[:7], AuthorName: "Author", Message: "msg-" + hash[:7]}, nil
 		},
 	})
@@ -2470,10 +2471,10 @@ func TestAppModel_CommitDetailStaleResponseAndEdgeStates(t *testing.T) {
 func TestAppModel_BlameHelpAndFooterKeybindings(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{Path: path}, nil
 		},
 	})
@@ -2547,7 +2548,7 @@ func TestWrapCommitMessage_SingleEllipsisAndBlameLoaderGuard(t *testing.T) {
 	report := createTestTreeReport()
 	app := NewAppModel(report, Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
 	})
@@ -2586,10 +2587,10 @@ func TestAppModel_BlameSameCommitHighlight(t *testing.T) {
 	t.Run("color mode highlights matching commit rows and (local) group across full width", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: false,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "+x"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return sampleBlame, nil
 			},
 		})
@@ -2652,10 +2653,10 @@ func TestAppModel_BlameSameCommitHighlight(t *testing.T) {
 	t.Run("NoColor mode marks active with '>' and matching commit/local with '*' without ANSI", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "+x"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return sampleBlame, nil
 			},
 		})
@@ -2717,10 +2718,10 @@ func TestAppModel_JumpSameCommitBlock(t *testing.T) {
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1,3 +1,3 @@\n-old\n+new\n ctx\n"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return sampleBlame, nil
 		},
 	})
@@ -2822,10 +2823,10 @@ func TestAppModel_BlameNarrowPaneSameCommitHighlight(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor:       false,
 			ShowBlameDate: true, // gutterTotal=33, min width=49; width=30 triggers !useGutter
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "+x"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return sampleBlame, nil
 			},
 		})
@@ -2863,10 +2864,10 @@ func TestAppModel_BlameNarrowPaneSameCommitHighlight(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor:       true,
 			ShowBlameDate: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "+x"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return sampleBlame, nil
 			},
 		})
@@ -2898,7 +2899,7 @@ func TestAppModel_BlameNarrowPaneSameCommitHighlight(t *testing.T) {
 	t.Run("Diff mode focusTree omits active background highlight", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: false,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
 			},
 		})
@@ -2938,13 +2939,13 @@ func TestAppModel_JumpSameCommitBlock_EdgeCases(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor:       true,
 		ShowBlameDate: true, // Starts directly in Blame+Date mode
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{Path: path, SourceLines: src, IsWorkingTree: true}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			commitCalls++
 			return model.CommitInfo{Hash: hash, ShortHash: hash[:7], AuthorName: "Author", Date: t1, Message: "msg-" + hash[:7]}, nil
 		},
@@ -3022,10 +3023,10 @@ func TestAppModel_FooterColorWidthAndBlameLabel(t *testing.T) {
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: false,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{Path: path}, nil
 		},
 	})
@@ -3070,13 +3071,13 @@ func TestAppModel_FooterColorWidthAndBlameLabel(t *testing.T) {
 func TestAppModel_BlameStatusMessageSanitization(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			return model.CommitInfo{}, nil
 		},
 	})
@@ -3119,8 +3120,10 @@ func TestAppModel_BlameStatusMessageSanitization(t *testing.T) {
 
 func TestAppModel_SymmetricBlameModeStateMachine(t *testing.T) {
 	t.Run("NewAppModel ShowBlameDate startup behavior", func(t *testing.T) {
-		diffLoader := func(path string) (model.FilePatch, error) { return model.FilePatch{Path: path, Diff: "+x"}, nil }
-		blameLoader := func(path string) (model.FileBlame, error) { return model.FileBlame{Path: path}, nil }
+		diffLoader := func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
+			return model.FilePatch{Path: path, Diff: "+x"}, nil
+		}
+		blameLoader := func(_ context.Context, path string) (model.FileBlame, error) { return model.FileBlame{Path: path}, nil }
 
 		both := NewAppModel(createTestTreeReport(), Options{ShowBlameDate: true, DiffLoader: diffLoader, BlameLoader: blameLoader})
 		if !both.showBlame || !both.opts.ShowBlameDate {
@@ -3142,10 +3145,10 @@ func TestAppModel_SymmetricBlameModeStateMachine(t *testing.T) {
 		h1 := "1111111111111111111111111111111111111111"
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1,3 +1,3 @@\n line1\n line2\n line3\n"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{
 					Path: path,
 					SourceLines: []model.SourceBlameLine{
@@ -3155,7 +3158,7 @@ func TestAppModel_SymmetricBlameModeStateMachine(t *testing.T) {
 					},
 				}, nil
 			},
-			CommitLoader: func(hash string) (model.CommitInfo, error) {
+			CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 				return model.CommitInfo{Hash: hash, ShortHash: hash[:7], AuthorName: "A", Message: "ok"}, nil
 			},
 		})
@@ -3319,12 +3322,12 @@ func sampleLogEntries() []model.LogEntry {
 func TestAppModel_LogTreeExpandKeyChange(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		logLoader func(path string, isDir bool, includeStats bool) (model.PathLog, error)
+		logLoader func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error)
 	}{
 		{name: "without LogLoader", logLoader: nil},
 		{
 			name: "with LogLoader",
-			logLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			logLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats}, nil
 			},
 		},
@@ -3373,7 +3376,7 @@ func TestAppModel_LogDisabledWhenLoaderNil(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor:   true,
 		LogLoader: nil,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+x"}, nil
 		},
 	})
@@ -3419,10 +3422,10 @@ func TestAppModel_LogSymmetricStateMachineBothPanes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			app := NewAppModel(createTestTreeReport(), Options{
 				NoColor: true,
-				DiffLoader: func(path string) (model.FilePatch, error) {
+				DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n+x"}, nil
 				},
-				LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+				LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 					return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
 				},
 			})
@@ -3466,11 +3469,11 @@ func TestAppModel_LogFollowsTreeCursorAndResetsDetailState(t *testing.T) {
 	var calls []call
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			calls = append(calls, call{path: path, isDir: isDir, includeStats: includeStats})
 			return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			return model.CommitInfo{Hash: hash, ShortHash: hash[:7], AuthorName: "Alice", Message: "msg-" + hash[:7]}, nil
 		},
 	})
@@ -3526,10 +3529,10 @@ func TestAppModel_LogToggleOffAndBlameInteractions(t *testing.T) {
 	newApp := func() *AppModel {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n+diffline"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{
 					Path: path,
 					SourceLines: []model.SourceBlameLine{
@@ -3537,7 +3540,7 @@ func TestAppModel_LogToggleOffAndBlameInteractions(t *testing.T) {
 					},
 				}, nil
 			},
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
 			},
 		})
@@ -3653,7 +3656,7 @@ func TestAppModel_LogOnelineRendering(t *testing.T) {
 	t.Run("fields, width truncation, no-color marker, and truncation note", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				entries := sampleLogEntries()
 				entries = append(entries, model.LogEntry{
 					Hash:       "3333333333333333333333333333333333333333",
@@ -3710,7 +3713,7 @@ func TestAppModel_LogOnelineRendering(t *testing.T) {
 
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: false,
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, Entries: sampleLogEntries()}, nil
 			},
 		})
@@ -3729,7 +3732,7 @@ func TestAppModel_LogOnelineRendering(t *testing.T) {
 	t.Run("loading, empty, and error states", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{}, nil
 			},
 		})
@@ -3796,7 +3799,7 @@ func TestAppModel_LogDetailRendering(t *testing.T) {
 
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: entries, Truncated: true}, nil
 			},
 		})
@@ -3852,7 +3855,7 @@ func TestAppModel_LogDetailRendering(t *testing.T) {
 	t.Run("loading, empty, and error states", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{}, nil
 			},
 		})
@@ -3892,7 +3895,7 @@ func TestAppModel_LogCacheReuseDetailToOneline(t *testing.T) {
 	var calls []call
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			calls = append(calls, call{path: path, isDir: isDir, includeStats: includeStats})
 			return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
 		},
@@ -3939,10 +3942,10 @@ func TestAppModel_LogCommitDetailPanelSpaceBehavior(t *testing.T) {
 		NoColor:     true,
 		DiffLoader:  nil,
 		BlameLoader: nil,
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			commitCalls = append(commitCalls, hash)
 			return model.CommitInfo{
 				Hash:       hash,
@@ -4001,7 +4004,7 @@ func TestAppModel_LogCommitDetailPanelSpaceBehavior(t *testing.T) {
 	// When CommitLoader is nil, Space in oneline log is a safe no-op.
 	appNoCommit := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{Path: path, IsDir: isDir, Entries: sampleLogEntries()}, nil
 		},
 	})
@@ -4029,13 +4032,13 @@ func TestAppModel_LogStaleAndCrossModeMsgProtection(t *testing.T) {
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "+fresh-diff"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{Path: path, SourceLines: []model.SourceBlameLine{{LineNo: 1, Text: "fresh-blame"}}}, nil
 		},
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: manyEntries}, nil
 		},
 	})
@@ -4115,13 +4118,13 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
 
-	logLoader := func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+	logLoader := func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 		return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
 	}
-	diffLoader := func(path string) (model.FilePatch, error) {
+	diffLoader := func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 		return model.FilePatch{Path: path, Diff: "+x"}, nil
 	}
-	blameLoader := func(path string) (model.FileBlame, error) {
+	blameLoader := func(_ context.Context, path string) (model.FileBlame, error) {
 		return model.FileBlame{Path: path}, nil
 	}
 
@@ -4239,10 +4242,10 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 		return NewAppModel(createTestTreeReport(), Options{
 			NoColor:   noColor,
 			SortField: model.SortAdded,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+new\n"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{
 					Path: path,
 					SourceLines: []model.SourceBlameLine{
@@ -4250,7 +4253,7 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 					},
 				}, nil
 			},
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
 			},
 		})
@@ -4533,7 +4536,7 @@ func TestAppModel_LogTruncationFooterVisibleOnEndJump(t *testing.T) {
 	}
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{
 				Path:      path,
 				IsDir:     isDir,
@@ -4556,7 +4559,7 @@ func TestAppModel_LogTruncationFooterVisibleOnEndJump(t *testing.T) {
 
 func TestAppModel_LogRangeLabelHeader(t *testing.T) {
 	curr := &model.TreeNode{Path: "pkg/tree.go", IsDir: false}
-	loader := func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+	loader := func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 		return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: sampleLogEntries()}, nil
 	}
 
@@ -4737,13 +4740,13 @@ func TestAppModel_DetailSearchCore(t *testing.T) {
 	newApp := func(noColor bool) *AppModel {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: noColor,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: diffText}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{Path: path, SourceLines: blameLines, IsWorkingTree: true}, nil
 			},
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
 			},
 		})
@@ -4903,16 +4906,16 @@ func newDetailSearchTestApp(t *testing.T, noColor bool, width, height int, diffT
 	t.Helper()
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: noColor,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: diffText}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{Path: path, SourceLines: blameLines, IsWorkingTree: true}, nil
 		},
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			if info, ok := commits[hash]; ok {
 				return info, nil
 			}
@@ -5818,7 +5821,7 @@ func TestAppModel_DetailSearchLifecycleAndEdgeCases(t *testing.T) {
 	t.Run("cleared on exiting log mode onto directory Details/Files", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
 			},
 		})
@@ -5902,33 +5905,40 @@ func TestAppModel_DetailSearchLifecycleAndEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("exiting log mode while diff is still loading defers jump until diffLoadedMsg", func(t *testing.T) {
-		var pendingDiffCmd tea.Cmd
+	t.Run("exiting log mode restarts canceled diff load and defers jump until diffLoadedMsg", func(t *testing.T) {
+		calls := 0
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
+				calls++
 				return model.FilePatch{Path: path, Diff: diffText}, nil
 			},
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
 			},
 		})
 		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
-		pendingDiffCmd = moveToFilePath(t, app, "pkg/tree.go")
+		_ = moveToFilePath(t, app, "pkg/tree.go")
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 		_, lCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
 		deliverLogTestCmd(app, lCmd)
+		if app.diffLoading {
+			t.Fatalf("expected entering log mode to cancel in-flight diff load")
+		}
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 		typeDetailSearch(app, "shared-token")
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
-		if !app.diffLoading || app.detailCursor != 1 {
-			t.Fatalf("expected diff still loading and log cursor=1, got diffLoading=%v cursor=%d", app.diffLoading, app.detailCursor)
+		if app.detailCursor != 1 {
+			t.Fatalf("expected log cursor=1, got cursor=%d", app.detailCursor)
 		}
-		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-		if !app.detailSearchPendingJump {
-			t.Fatalf("expected detailSearchPendingJump when exiting log while diffLoading")
+		_, exitCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+		if !app.diffLoading || !app.detailSearchPendingJump || exitCmd == nil {
+			t.Fatalf("expected restarted diff load and detailSearchPendingJump when exiting log, got loading=%v pending=%v cmdNil=%v", app.diffLoading, app.detailSearchPendingJump, exitCmd == nil)
 		}
-		deliverLogTestCmd(app, pendingDiffCmd)
+		deliverLogTestCmd(app, exitCmd)
+		if calls != 1 {
+			t.Errorf("expected diff loader called once after restart, got %d", calls)
+		}
 		if app.detailSearchPendingJump || app.detailSearchQuery != "shared-token" || app.detailCursor != 3 {
 			t.Errorf("after diffLoadedMsg got pending=%v query=%q cursor=%d, want false/'shared-token'/3", app.detailSearchPendingJump, app.detailSearchQuery, app.detailCursor)
 		}
@@ -5937,7 +5947,7 @@ func TestAppModel_DetailSearchLifecycleAndEdgeCases(t *testing.T) {
 	t.Run("exiting log mode onto file with nil DiffLoader clears search", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
 			},
 		})
@@ -6010,10 +6020,10 @@ func TestAppModel_DetailSearchLifecycleAndEdgeCases(t *testing.T) {
 	t.Run("returning from uncached log to cached diff with match at line 0 clears detailSearchPendingJump", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "match-at-zero\nother\n"}, nil
 			},
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, Entries: logEntries}, nil
 			},
 		})
@@ -6780,10 +6790,10 @@ func TestAppModel_BlameHighlightScopeGuards(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor:       true,
 			ShowBlameDate: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: "+x\n"}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return model.FileBlame{Path: path, SourceLines: blameLines}, nil
 			},
 		})
@@ -6826,7 +6836,7 @@ func TestAppModel_BlameHighlightScopeGuards(t *testing.T) {
 				opts: Options{
 					NoColor:       true,
 					ShowBlameDate: true,
-					DiffLoader: func(path string) (model.FilePatch, error) {
+					DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 						return model.FilePatch{Path: path, Diff: "+x\n"}, nil
 					},
 				},
@@ -6836,7 +6846,7 @@ func TestAppModel_BlameHighlightScopeGuards(t *testing.T) {
 				opts: Options{
 					NoColor:       true,
 					ShowBlameDate: true,
-					BlameLoader: func(path string) (model.FileBlame, error) {
+					BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 						return model.FileBlame{Path: path, SourceLines: blameLines}, nil
 					},
 				},
@@ -7006,15 +7016,15 @@ func TestAppModel_BlameHighlightFooterHeaderAndHelp(t *testing.T) {
 						t.Run(name, func(t *testing.T) {
 							opts := Options{
 								NoColor: noColor,
-								DiffLoader: func(path string) (model.FilePatch, error) {
+								DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 									return model.FilePatch{Path: path, Diff: "+x\n"}, nil
 								},
-								BlameLoader: func(path string) (model.FileBlame, error) {
+								BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 									return model.FileBlame{Path: path, SourceLines: blameLines}, nil
 								},
 							}
 							if withLog {
-								opts.LogLoader = func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+								opts.LogLoader = func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 									return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
 								}
 							}
@@ -7126,18 +7136,18 @@ func makeSyncTestApp(t *testing.T, width, height int, diffText string, blame mod
 	t.Helper()
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: diffText}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			b := blame
 			b.Path = path
 			return b, nil
 		},
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats}, nil
 		},
-		CommitLoader: func(hash string) (model.CommitInfo, error) {
+		CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 			if info, ok := commits[hash]; ok {
 				return info, nil
 			}
@@ -7579,10 +7589,10 @@ func TestAppModel_DiffBlameLineSync_AsyncPendingLoad(t *testing.T) {
 	t.Run("Blame to Diff while diffLoading", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: diffText}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				b := blame
 				b.Path = path
 				return b, nil
@@ -7876,10 +7886,10 @@ func TestAppModel_DiffBlameLineSync_NonRenderableBlame(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			app := NewAppModel(createTestTreeReport(), Options{
 				NoColor: true,
-				DiffLoader: func(path string) (model.FilePatch, error) {
+				DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 					return model.FilePatch{Path: path, Diff: diffText}, nil
 				},
-				BlameLoader: func(path string) (model.FileBlame, error) {
+				BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 					return tc.blame, tc.err
 				},
 			})
@@ -8001,15 +8011,15 @@ func TestAppModel_DiffHunkJump_NoOpOutsideDiff(t *testing.T) {
 	newApp := func() *AppModel {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: diffText}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				b := blame
 				b.Path = path
 				return b, nil
 			},
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats, Entries: logEntries}, nil
 			},
 		})
@@ -8178,17 +8188,17 @@ func TestAppModel_DiffHunkJump_FooterAndHelp(t *testing.T) {
 				t.Run(fmt.Sprintf("blame=%v/log=%v/noColor=%v", withBlame, withLog, noColor), func(t *testing.T) {
 					opts := Options{
 						NoColor: noColor,
-						DiffLoader: func(path string) (model.FilePatch, error) {
+						DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 							return model.FilePatch{Path: path, Diff: diffText}, nil
 						},
 					}
 					if withBlame {
-						opts.BlameLoader = func(path string) (model.FileBlame, error) {
+						opts.BlameLoader = func(_ context.Context, path string) (model.FileBlame, error) {
 							return model.FileBlame{Path: path, SourceLines: makeBlameLines(1, nil)}, nil
 						}
 					}
 					if withLog {
-						opts.LogLoader = func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+						opts.LogLoader = func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 							return model.PathLog{Path: path, IsDir: isDir, HasStats: includeStats}, nil
 						}
 					}
@@ -8433,10 +8443,10 @@ func TestAppModel_DiffBlameLineSync_ToggleDateWhileLoadingPreservesPendingSync(t
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: diffText}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{Path: path, SourceLines: sourceLines}, nil
 		},
 	})
@@ -8471,13 +8481,13 @@ func TestAppModel_DiffBlameLineSync_ToggleDateWhileLoadingPreservesPendingSync(t
 func TestAppModel_DiffHunkJump_FooterHiddenOnDirectory(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1,1 +1,1 @@\n-a\n+b\n"}, nil
 		},
-		BlameLoader: func(path string) (model.FileBlame, error) {
+		BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 			return model.FileBlame{Path: path}, nil
 		},
-		LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+		LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 			return model.PathLog{Path: path, IsDir: isDir}, nil
 		},
 	})
@@ -8537,7 +8547,7 @@ func TestAppModel_PaneDimensionsBoundaries(t *testing.T) {
 		t.Run(fmt.Sprintf("w%d_%s", tc.width, focusLabel), func(t *testing.T) {
 			app := NewAppModel(createTestTreeReport(), Options{
 				NoColor: true,
-				DiffLoader: func(path string) (model.FilePatch, error) {
+				DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 					return model.FilePatch{Path: path, Diff: "+x"}, nil
 				},
 			})
@@ -8599,10 +8609,10 @@ func TestAppModel_WideFixedPaneFocusRoundTrips(t *testing.T) {
 				}
 				app := NewAppModel(createTestTreeReport(), Options{
 					NoColor: noColor,
-					DiffLoader: func(path string) (model.FilePatch, error) {
+					DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 						return model.FilePatch{Path: path, Diff: diffText}, nil
 					},
-					BlameLoader: func(path string) (model.FileBlame, error) {
+					BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 						return model.FileBlame{Path: path, SourceLines: blameSrc}, nil
 					},
 				})
@@ -8798,7 +8808,7 @@ func TestAppModel_WideWindowResizeTransitions(t *testing.T) {
 		t.Helper()
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: longDiff}, nil
 			},
 		})
@@ -9021,10 +9031,10 @@ func TestAppModel_RiskLifecycleAsyncInitAndLoaded(t *testing.T) {
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor:   true,
 		SortField: model.SortAdded,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n+line\n"}, nil
 		},
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			loadCalls++
 			return rep, nil
 		},
@@ -9139,7 +9149,7 @@ func TestAppModel_RiskLoadedResortsAndPreservesCursor(t *testing.T) {
 			app := NewAppModel(report, Options{
 				NoColor:   true,
 				SortField: model.SortAdded,
-				RiskLoader: func() (model.RiskReport, error) {
+				RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 					return model.RiskReport{}, nil
 				},
 			})
@@ -9212,10 +9222,10 @@ func TestAppModel_RiskErrorHandling(t *testing.T) {
 
 	app := NewAppModel(report, Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n+x\n"}, nil
 		},
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			return model.RiskReport{}, errors.New("risk analysis failed")
 		},
 	})
@@ -9281,7 +9291,7 @@ func TestAppModel_RiskMetricsToggleKeyC(t *testing.T) {
 		app := NewAppModel(report, Options{
 			NoColor:   true,
 			SortField: model.SortAdded,
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				loadCalls++
 				return rep, nil
 			},
@@ -9374,7 +9384,7 @@ func TestAppModel_RiskMetricsToggleKeyC(t *testing.T) {
 		loadCalls := 0
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				loadCalls++
 				return sampleRiskReport(), nil
 			},
@@ -9418,7 +9428,7 @@ func TestAppModel_RiskDetailHeaderLineCountAndPaneHeight(t *testing.T) {
 	fileNode := &model.TreeNode{Name: "a.go", Path: "pkg/a.go", IsDir: false}
 	withRisk := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			return sampleRiskReport(), nil
 		},
 	})
@@ -9486,19 +9496,19 @@ func TestAppModel_RiskDetailHeaderLineCountAndPaneHeight(t *testing.T) {
 
 		app := NewAppModel(rep, Options{
 			NoColor: true,
-			DiffLoader: func(path string) (model.FilePatch, error) {
+			DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 				return model.FilePatch{Path: path, Diff: diffText}, nil
 			},
-			BlameLoader: func(path string) (model.FileBlame, error) {
+			BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
 				return blameData, nil
 			},
-			CommitLoader: func(hash string) (model.CommitInfo, error) {
+			CommitLoader: func(_ context.Context, hash string) (model.CommitInfo, error) {
 				return commitInfo, nil
 			},
-			LogLoader: func(path string, isDir bool, includeStats bool) (model.PathLog, error) {
+			LogLoader: func(_ context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error) {
 				return logData, nil
 			},
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				return riskRep, nil
 			},
 		})
@@ -9701,7 +9711,7 @@ func TestAppModel_RiskHeaderLineFormattingAndTruncation(t *testing.T) {
 				rep := tc.report
 				app := NewAppModel(createTestTreeReport(), Options{
 					NoColor: true,
-					RiskLoader: func() (model.RiskReport, error) {
+					RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 						return rep, nil
 					},
 				})
@@ -9725,7 +9735,7 @@ func TestAppModel_RiskHeaderLineFormattingAndTruncation(t *testing.T) {
 		rep := sampleRiskReport()
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: false,
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				return rep, nil
 			},
 		})
@@ -9825,7 +9835,7 @@ func TestAppModel_RiskDirectoryViewDirectAndTopRiskFiles(t *testing.T) {
 	app := NewAppModel(rep, Options{
 		NoColor:   true,
 		SortField: model.SortAdded,
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			return riskRep, nil
 		},
 	})
@@ -9907,7 +9917,7 @@ func TestAppModel_RiskSortCyclingAndOrdering(t *testing.T) {
 
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor: true,
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				return model.RiskReport{}, nil
 			},
 		})
@@ -10017,10 +10027,10 @@ func TestAppModel_RiskNoColorAndHelpOverlay(t *testing.T) {
 
 	app := NewAppModel(rep, Options{
 		NoColor: true,
-		DiffLoader: func(path string) (model.FilePatch, error) {
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
 			return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n+x\n"}, nil
 		},
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			return riskRep, nil
 		},
 	})
@@ -10313,7 +10323,7 @@ func TestAppModel_RiskDirectoryTruncationAtNarrow80(t *testing.T) {
 			app := NewAppModel(rep, Options{
 				NoColor:   noColor,
 				SortField: model.SortAdded,
-				RiskLoader: func() (model.RiskReport, error) {
+				RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 					return riskRep, nil
 				},
 			})
@@ -10475,7 +10485,7 @@ func TestAppModel_SortFileDiffsForDetail_AllTieBreakersAndReverse(t *testing.T) 
 
 	app := NewAppModel(createTestTreeReport(), Options{
 		NoColor: true,
-		RiskLoader: func() (model.RiskReport, error) {
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 			return riskRep, nil
 		},
 	})
@@ -10719,7 +10729,7 @@ func TestAppModel_CycleRiskModeAndSyncSortReset(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor:   true,
 			SortField: model.SortAdded,
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				return riskRep, nil
 			},
 		})
@@ -10766,7 +10776,7 @@ func TestAppModel_CycleRiskModeAndSyncSortReset(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{
 			NoColor:   true,
 			SortField: model.SortDeleted,
-			RiskLoader: func() (model.RiskReport, error) {
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
 				return sampleRiskReport(), nil
 			},
 		})
