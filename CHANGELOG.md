@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-27
+
 ### Removed
 - **BREAKING CHANGE**: Completely removed the `-W` / `--workers` CLI flag and `Workers` struct fields (`model.Config.Workers`, `gitutil.DiffOptions.Workers`, `gitutil.ChurnWalkOptions.Workers`). Passing `-W` or `--workers` now exits with Exit Code 2 (unknown flag). Concurrency is handled natively by the external `git` CLI streaming engine.
 
