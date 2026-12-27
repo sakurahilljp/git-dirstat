@@ -44,16 +44,36 @@ func (m *AppModel) netStatStyle(net int, base lipgloss.Style) lipgloss.Style {
 	return base
 }
 
-func (m *AppModel) formatDiffStat(added, deleted int, sep string) string {
-	addStr := fmt.Sprintf("+%d", added)
-	delStr := fmt.Sprintf("-%d", deleted)
+func (m *AppModel) appendTreeDiffStatSegments(segs []styledSegment, added, deleted int, neutral lipgloss.Style, hl rowHighlight) []styledSegment {
+	addStyle := neutral
 	if added > 0 {
-		addStr = m.styled(addedStyle, addStr)
+		addStyle = m.styleForHighlight(addedStyle, hl)
 	}
+	delStyle := neutral
 	if deleted > 0 {
-		delStr = m.styled(deletedStyle, delStr)
+		delStyle = m.styleForHighlight(deletedStyle, hl)
 	}
-	return addStr + sep + delStr
+	return append(segs,
+		styledSegment{text: fmt.Sprintf("+%d", added), style: addStyle},
+		styledSegment{text: "/", style: neutral},
+		styledSegment{text: fmt.Sprintf("-%d", deleted), style: delStyle},
+	)
+}
+
+func (m *AppModel) renderTreeRowSegments(segs []styledSegment, isCursor bool) string {
+	var b strings.Builder
+	if isCursor {
+		b.WriteString(m.styled(cursorStyle, "> "))
+	} else {
+		b.WriteString("  ")
+	}
+	for _, seg := range segs {
+		if seg.text == "" {
+			continue
+		}
+		b.WriteString(m.styled(seg.style, seg.text))
+	}
+	return b.String()
 }
 
 func (m *AppModel) headerStatsSegments(prefix string, sum model.Summary) []styledSegment {
@@ -115,7 +135,7 @@ func (m *AppModel) renderHeader() string {
 	var sum model.Summary
 	if m.report != nil {
 		if m.report.Target != "" {
-			target = m.report.Target
+			target = sanitizeBlameField(m.report.Target)
 		}
 		sum = m.report.Summary
 	}
@@ -219,49 +239,57 @@ func (m *AppModel) renderTreePane(width, height int) string {
 			}
 		}
 
-		namePart := m.styled(fileStyle, n.Name)
+		isCursor := i == m.cursor
+		neutral := lipgloss.Style{}
+		hl := rowHighlightNone
+		if isCursor {
+			neutral = cursorStyle
+			hl = rowHighlightCurrent
+		}
+
+		nameStyle := fileStyle
 		if n.IsDir {
-			namePart = m.styled(dirStyle, n.Name)
+			nameStyle = dirStyle
 		}
 
-		diffPart := m.formatDiffStat(n.Added, n.Deleted, "/")
+		segs := make([]styledSegment, 0, 14)
+		segs = append(segs,
+			styledSegment{text: fn.prefix + icon, style: neutral},
+			styledSegment{text: sanitizeBlameField(n.Name), style: m.styleForHighlight(nameStyle, hl)},
+			styledSegment{text: fmt.Sprintf(" (%d files, ", n.Files), style: neutral},
+		)
+		segs = m.appendTreeDiffStatSegments(segs, n.Added, n.Deleted, neutral, hl)
 
-		pctPart := ""
 		if m.opts.ShowPercent {
-			pctPart = fmt.Sprintf(" %.1f%%", n.Percent)
+			segs = append(segs, styledSegment{text: fmt.Sprintf(" %.1f%%", n.Percent), style: neutral})
 		}
-
-		graphPart := ""
 		if m.opts.ShowGraph && totalChanges > 0 {
 			barLen := int(math.Round(float64(n.Added+n.Deleted) / float64(totalChanges) * 10))
 			if barLen == 0 && (n.Added+n.Deleted) > 0 {
 				barLen = 1
 			}
-			graphPart = " " + strings.Repeat("■", barLen)
+			segs = append(segs, styledSegment{text: " " + strings.Repeat("■", barLen), style: neutral})
 		}
+		segs = append(segs, styledSegment{text: ")", style: neutral})
 
-		riskPart := ""
 		if m.isRiskActive() {
 			if r, ok := m.nodeRisk(n); ok {
 				if badge := r.Level.Badge(); badge != "" {
-					riskPart += " " + m.styled(m.styleForRiskLevel(r.Level), badge)
+					segs = append(segs,
+						styledSegment{text: " ", style: neutral},
+						styledSegment{text: badge, style: m.styleForHighlight(m.styleForRiskLevel(r.Level), hl)},
+					)
 				}
 				if m.riskMode == riskModeFull {
-					riskPart += " " + m.styled(riskMetricStyle, fmt.Sprintf("%dc/%da", r.Commits, r.Authors))
+					segs = append(segs,
+						styledSegment{text: " ", style: neutral},
+						styledSegment{text: fmt.Sprintf("%dc/%da", r.Commits, r.Authors), style: m.styleForHighlight(riskMetricStyle, hl)},
+					)
 				}
 			}
 		}
 
-		rowText := fmt.Sprintf("%s%s%s (%d files, %s%s%s)%s",
-			fn.prefix, icon, namePart, n.Files, diffPart, pctPart, graphPart, riskPart)
-
-		if i == m.cursor {
-			rowText = m.styled(cursorStyle, "> "+rowText)
-		} else {
-			rowText = "  " + rowText
-		}
-
-		lines = append(lines, rowText)
+		lines = append(lines, m.renderTreeRowSegments(segs, isCursor))
 	}
 
 	return strings.Join(lines, "\n")
@@ -279,7 +307,7 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 		return strings.Join(lines, "\n")
 	}
 
-	lines = append(lines, truncateToWidth(fmt.Sprintf("Path: %s", curr.Path), width))
+	lines = append(lines, truncateToWidth(fmt.Sprintf("Path: %s", sanitizeBlameField(curr.Path)), width))
 	if curr.IsDir {
 		segs := []styledSegment{
 			{text: fmt.Sprintf("Files: %d  |  Net: ", curr.Files)},
@@ -348,7 +376,7 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 					lines = append(lines, m.renderDirectoryRiskFileRow(f, r, "", width))
 				} else {
 					segs := make([]styledSegment, 0, 5)
-					segs = append(segs, styledSegment{text: fmt.Sprintf("• %s (", f.Path)})
+					segs = append(segs, styledSegment{text: fmt.Sprintf("• %s (", sanitizeBlameField(f.Path))})
 					segs = append(segs, m.diffStatSegments(f.Added, f.Deleted, " / ", lipgloss.Style{})...)
 					segs = append(segs, styledSegment{text: ")"})
 					lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))

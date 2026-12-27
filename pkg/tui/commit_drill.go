@@ -1471,6 +1471,17 @@ func (m *AppModel) styleForFileStatus(st model.FileChangeStatus) lipgloss.Style 
 	}
 }
 
+func (m *AppModel) statusBadgeSegments(st model.FileChangeStatus, isBinary bool, hl rowHighlight) []styledSegment {
+	var segs []styledSegment
+	if st != model.FileStatusUnknown {
+		segs = append(segs, styledSegment{text: "[" + string(st) + "]", style: m.styleForHighlight(m.styleForFileStatus(st), hl)})
+	}
+	if isBinary {
+		segs = append(segs, styledSegment{text: "[B]", style: m.styleForHighlight(statusBinaryStyle, hl)})
+	}
+	return segs
+}
+
 func (m *AppModel) renderStatusBadge(st model.FileChangeStatus, isBinary bool) string {
 	var parts []string
 	if st != model.FileStatusUnknown {
@@ -1540,49 +1551,49 @@ func (m *AppModel) renderDrillTreePane(width, height int) string {
 			}
 		}
 
-		statusPart := ""
+		isCursor := i == d.cursor
+		neutral := lipgloss.Style{}
+		hl := rowHighlightNone
+		if isCursor {
+			neutral = cursorStyle
+			hl = rowHighlightCurrent
+		}
+
+		nameStyle := fileStyle
+		if n.IsDir {
+			nameStyle = dirStyle
+		}
+
+		segs := make([]styledSegment, 0, 14)
+		segs = append(segs, styledSegment{text: fn.prefix + icon, style: neutral})
 		if !n.IsDir {
-			if b := m.renderStatusBadge(n.Status, n.IsBinary); b != "" {
-				statusPart = b + " "
+			if badgeSegs := m.statusBadgeSegments(n.Status, n.IsBinary, hl); len(badgeSegs) > 0 {
+				segs = append(segs, badgeSegs...)
+				segs = append(segs, styledSegment{text: " ", style: neutral})
 			}
 		}
-
-		namePart := m.styled(fileStyle, sanitizeBlameField(n.Name))
+		segs = append(segs, styledSegment{text: sanitizeBlameField(n.Name), style: m.styleForHighlight(nameStyle, hl)})
 		if n.IsDir {
-			namePart = m.styled(dirStyle, sanitizeBlameField(n.Name))
+			segs = append(segs, styledSegment{text: fmt.Sprintf(" (%d files, ", n.Files), style: neutral})
+		} else {
+			segs = append(segs, styledSegment{text: " (", style: neutral})
 		}
 
-		diffPart := m.formatDiffStat(n.Added, n.Deleted, "/")
+		segs = m.appendTreeDiffStatSegments(segs, n.Added, n.Deleted, neutral, hl)
 
-		pctPart := ""
 		if m.opts.ShowPercent {
-			pctPart = fmt.Sprintf(" %.1f%%", n.Percent)
+			segs = append(segs, styledSegment{text: fmt.Sprintf(" %.1f%%", n.Percent), style: neutral})
 		}
-
-		graphPart := ""
 		if m.opts.ShowGraph && totalChanges > 0 {
 			barLen := int(math.Round(float64(n.Added+n.Deleted) / float64(totalChanges) * 10))
 			if barLen == 0 && (n.Added+n.Deleted) > 0 {
 				barLen = 1
 			}
-			graphPart = " " + strings.Repeat("■", barLen)
+			segs = append(segs, styledSegment{text: " " + strings.Repeat("■", barLen), style: neutral})
 		}
+		segs = append(segs, styledSegment{text: ")", style: neutral})
 
-		var rowText string
-		if n.IsDir {
-			rowText = fmt.Sprintf("%s%s%s (%d files, %s%s%s)",
-				fn.prefix, icon, namePart, n.Files, diffPart, pctPart, graphPart)
-		} else {
-			rowText = fmt.Sprintf("%s%s%s%s (%s%s%s)",
-				fn.prefix, icon, statusPart, namePart, diffPart, pctPart, graphPart)
-		}
-
-		if i == d.cursor {
-			rowText = m.styled(cursorStyle, "> "+rowText)
-		} else {
-			rowText = "  " + rowText
-		}
-		lines = append(lines, rowText)
+		lines = append(lines, m.renderTreeRowSegments(segs, isCursor))
 	}
 
 	return strings.Join(lines, "\n")

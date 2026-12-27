@@ -107,8 +107,10 @@ func renderTruncatedSegments(segs []styledSegment, maxWidth int, noColor bool) s
 			part.WriteRune(r)
 			used += rw
 		}
-		b.WriteString(renderChunk(seg.style, part.String()))
-		ellipsisStyle = seg.style
+		if part.Len() > 0 {
+			b.WriteString(renderChunk(seg.style, part.String()))
+			ellipsisStyle = seg.style
+		}
 		break
 	}
 	b.WriteString(renderChunk(ellipsisStyle, "…"))

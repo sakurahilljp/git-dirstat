@@ -1954,3 +1954,188 @@ func TestCommitDrill_StatColors(t *testing.T) {
 		}
 	})
 }
+
+func TestCommitDrill_TreePaneCursorRowBackground(t *testing.T) {
+	setTrueColorProfile(t)
+	hash := strings.Repeat("a", 40)
+	root := &model.TreeNode{
+		Name:     ".",
+		Path:     ".",
+		IsDir:    true,
+		Files:    5,
+		Added:    10,
+		Deleted:  8,
+		Net:      2,
+		Percent:  100.0,
+		Expanded: true,
+		Children: []*model.TreeNode{
+			{Name: "add.go", Path: "add.go", Files: 1, Added: 5, Deleted: 0, Net: 5, Percent: 27.8, Status: model.FileStatusAdded},
+			{Name: "del.go", Path: "del.go", Files: 1, Added: 0, Deleted: 5, Net: -5, Percent: 27.8, Status: model.FileStatusDeleted},
+			{Name: "mix.go", Path: "mix.go", Files: 1, Added: 5, Deleted: 3, Net: 2, Percent: 44.4, Status: model.FileStatusModified},
+			{Name: "mod_bin.png", Path: "mod_bin.png", Files: 1, Added: 0, Deleted: 0, Net: 0, Percent: 0.0, Status: model.FileStatusModified, IsBinary: true},
+			{Name: "unk_bin.dat", Path: "unk_bin.dat", Files: 1, Added: 0, Deleted: 0, Net: 0, Percent: 0.0, Status: model.FileStatusUnknown, IsBinary: true},
+		},
+	}
+	rep := model.CommitFilesReport{
+		Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "cursor bg"},
+		Tree: &model.TreeReport{
+			Target:  ".",
+			Summary: model.Summary{TotalFiles: 5, TotalAdded: 10, TotalDeleted: 8, Net: 2},
+			Root:    root,
+		},
+	}
+
+	newDrillApp := func(noColor bool) *AppModel {
+		app := NewAppModel(createTestTreeReport(), Options{
+			NoColor:     noColor,
+			ShowPercent: true,
+			ShowGraph:   true,
+			CommitFilesLoader: func(_ context.Context, _ string) (model.CommitFilesReport, error) {
+				return rep, nil
+			},
+			CommitPatchLoader: func(_ context.Context, _, path string, _ bool) (model.FilePatch, error) {
+				return model.FilePatch{Path: path, Message: "ok"}, nil
+			},
+		})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+		runCmdLoop(app, app.enterCommitDrilldown(hash))
+		return app
+	}
+
+	cases := []struct {
+		name      string
+		cursor    int
+		wantRow   string
+		wantPlain string
+	}{
+		{
+			name:   "dir row",
+			cursor: 0,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("▼ ") +
+				dirStyle.Bold(true).Background(colorSelected).Render(".") +
+				cursorStyle.Render(" (5 files, ") +
+				addedStyle.Bold(true).Background(colorSelected).Render("+10") +
+				cursorStyle.Render("/") +
+				deletedStyle.Bold(true).Background(colorSelected).Render("-8") +
+				cursorStyle.Render(" 100.0%") +
+				cursorStyle.Render(" "+strings.Repeat("■", 10)) +
+				cursorStyle.Render(")"),
+			wantPlain: "> ▼ . (5 files, +10/-8 100.0% " + strings.Repeat("■", 10) + ")",
+		},
+		{
+			name:   "added [A] file with added-only stats",
+			cursor: 1,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("├──   ") +
+				statusAddedStyle.Bold(true).Background(colorSelected).Render("[A]") +
+				cursorStyle.Render(" ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("add.go") +
+				cursorStyle.Render(" (") +
+				addedStyle.Bold(true).Background(colorSelected).Render("+5") +
+				cursorStyle.Render("/") +
+				cursorStyle.Render("-0") +
+				cursorStyle.Render(" 27.8%") +
+				cursorStyle.Render(" "+strings.Repeat("■", 3)) +
+				cursorStyle.Render(")"),
+			wantPlain: "> ├──   [A] add.go (+5/-0 27.8% " + strings.Repeat("■", 3) + ")",
+		},
+		{
+			name:   "deleted [D] file with deleted-only stats",
+			cursor: 2,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("├──   ") +
+				statusDeletedStyle.Bold(true).Background(colorSelected).Render("[D]") +
+				cursorStyle.Render(" ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("del.go") +
+				cursorStyle.Render(" (") +
+				cursorStyle.Render("+0") +
+				cursorStyle.Render("/") +
+				deletedStyle.Bold(true).Background(colorSelected).Render("-5") +
+				cursorStyle.Render(" 27.8%") +
+				cursorStyle.Render(" "+strings.Repeat("■", 3)) +
+				cursorStyle.Render(")"),
+			wantPlain: "> ├──   [D] del.go (+0/-5 27.8% " + strings.Repeat("■", 3) + ")",
+		},
+		{
+			name:   "modified [M] file with mixed stats",
+			cursor: 3,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("├──   ") +
+				statusModifiedStyle.Bold(true).Background(colorSelected).Render("[M]") +
+				cursorStyle.Render(" ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("mix.go") +
+				cursorStyle.Render(" (") +
+				addedStyle.Bold(true).Background(colorSelected).Render("+5") +
+				cursorStyle.Render("/") +
+				deletedStyle.Bold(true).Background(colorSelected).Render("-3") +
+				cursorStyle.Render(" 44.4%") +
+				cursorStyle.Render(" "+strings.Repeat("■", 4)) +
+				cursorStyle.Render(")"),
+			wantPlain: "> ├──   [M] mix.go (+5/-3 44.4% " + strings.Repeat("■", 4) + ")",
+		},
+		{
+			name:   "modified binary [M][B] file with zero stats",
+			cursor: 4,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("├──   ") +
+				statusModifiedStyle.Bold(true).Background(colorSelected).Render("[M]") +
+				statusBinaryStyle.Bold(true).Background(colorSelected).Render("[B]") +
+				cursorStyle.Render(" ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("mod_bin.png") +
+				cursorStyle.Render(" (") +
+				cursorStyle.Render("+0") +
+				cursorStyle.Render("/") +
+				cursorStyle.Render("-0") +
+				cursorStyle.Render(" 0.0%") +
+				cursorStyle.Render(" ") +
+				cursorStyle.Render(")"),
+			wantPlain: "> ├──   [M][B] mod_bin.png (+0/-0 0.0% )",
+		},
+		{
+			name:   "unknown binary [B] file with zero stats",
+			cursor: 5,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("└──   ") +
+				statusBinaryStyle.Bold(true).Background(colorSelected).Render("[B]") +
+				cursorStyle.Render(" ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("unk_bin.dat") +
+				cursorStyle.Render(" (") +
+				cursorStyle.Render("+0") +
+				cursorStyle.Render("/") +
+				cursorStyle.Render("-0") +
+				cursorStyle.Render(" 0.0%") +
+				cursorStyle.Render(" ") +
+				cursorStyle.Render(")"),
+			wantPlain: "> └──   [B] unk_bin.dat (+0/-0 0.0% )",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newDrillApp(false)
+			app.drill.cursor = tc.cursor
+			lines := strings.Split(app.renderDrillTreePane(120, 20), "\n")
+			rowIdx := tc.cursor + 1 // skip title line
+			if rowIdx >= len(lines) {
+				t.Fatalf("cursor row %d out of range (%d lines)", rowIdx, len(lines))
+			}
+			row := lines[rowIdx]
+			assertAllVisibleTextHasBG(t, row, "237")
+			if row != tc.wantRow {
+				t.Errorf("drill cursor row mismatch:\ngot:  %q\nwant: %q", row, tc.wantRow)
+			}
+
+			appNC := newDrillApp(true)
+			appNC.drill.cursor = tc.cursor
+			ncRendered := appNC.renderDrillTreePane(120, 20)
+			if strings.ContainsRune(ncRendered, '\x1b') {
+				t.Errorf("NoColor drill tree pane leaked ESC: %q", ncRendered)
+			}
+			ncLines := strings.Split(ncRendered, "\n")
+			if ncLines[rowIdx] != tc.wantPlain {
+				t.Errorf("NoColor drill cursor row = %q, want %q", ncLines[rowIdx], tc.wantPlain)
+			}
+		})
+	}
+}

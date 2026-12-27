@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -1554,8 +1555,8 @@ func TestRenderTruncatedSegments(t *testing.T) {
 				name:      "exact boundary at end of first segment",
 				maxWidth:  3,
 				wantPlain: "ab…",
-				// target=2 fits seg1 completely; seg2 breaks with empty part and owns ellipsis style.
-				wantColor: headerInfoStyle.Render("ab") + addedStyle.Render("…"),
+				// target=2 fits seg1 completely; seg2 emits zero runes so seg1 keeps ellipsis style.
+				wantColor: headerInfoStyle.Render("ab") + headerInfoStyle.Render("…"),
 			},
 			{
 				name:      "mid second segment",
@@ -1567,7 +1568,7 @@ func TestRenderTruncatedSegments(t *testing.T) {
 				name:      "exact boundary skipping empty segment to third non-empty segment",
 				maxWidth:  7,
 				wantPlain: "ab+123…",
-				wantColor: headerInfoStyle.Render("ab") + addedStyle.Render("+123") + deletedStyle.Render("…"),
+				wantColor: headerInfoStyle.Render("ab") + addedStyle.Render("+123") + addedStyle.Render("…"),
 			},
 			{
 				name:      "mid third non-empty segment",
@@ -1620,12 +1621,12 @@ func TestRenderTruncatedSegments(t *testing.T) {
 			{
 				maxWidth:  2,
 				wantPlain: "a…",
-				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("…"),
+				wantColor: headerInfoStyle.Render("a") + headerInfoStyle.Render("…"),
 			},
 			{
 				maxWidth:  3,
 				wantPlain: "a…",
-				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("…"),
+				wantColor: headerInfoStyle.Render("a") + headerInfoStyle.Render("…"),
 			},
 			{
 				maxWidth:  4,
@@ -1640,7 +1641,7 @@ func TestRenderTruncatedSegments(t *testing.T) {
 			{
 				maxWidth:  8,
 				wantPlain: "a日本語…",
-				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("日本語") + deletedStyle.Render("…"),
+				wantColor: headerInfoStyle.Render("a") + addedStyle.Render("日本語") + addedStyle.Render("…"),
 			},
 			{
 				maxWidth:  9,
@@ -2151,4 +2152,438 @@ func TestAppModel_DetailPaneStatColors(t *testing.T) {
 			})
 		}
 	})
+}
+
+// assertAllVisibleTextHasBG verifies that s contains only valid ANSI SGR
+// sequences and that every visible rune is rendered with 256-color background
+// bgCode (e.g. "237" for 48;5;237) active.
+func assertAllVisibleTextHasBG(t *testing.T, s, bgCode string) {
+	t.Helper()
+	assertValidANSISequences(t, s)
+	activeBG := false
+	seenText := false
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			loc := ansiEscapePattern.FindStringIndex(s[i:])
+			if loc == nil || loc[0] != 0 {
+				t.Fatalf("invalid ANSI escape at byte %d in %q", i, s)
+			}
+			seq := s[i : i+loc[1]]
+			if !strings.HasSuffix(seq, "m") {
+				t.Fatalf("unexpected non-SGR escape %q in %q", seq, s)
+			}
+			params := seq[2 : len(seq)-1]
+			if params == "" {
+				activeBG = false
+			} else {
+				toks := strings.Split(params, ";")
+				for k := 0; k < len(toks); k++ {
+					switch toks[k] {
+					case "", "0", "49":
+						activeBG = false
+					case "38":
+						if k+1 < len(toks) && toks[k+1] == "5" && k+2 < len(toks) {
+							k += 2
+						} else if k+1 < len(toks) && toks[k+1] == "2" && k+4 < len(toks) {
+							k += 4
+						}
+					case "48":
+						if k+1 < len(toks) && toks[k+1] == "5" && k+2 < len(toks) {
+							activeBG = toks[k+2] == bgCode
+							k += 2
+						} else if k+1 < len(toks) && toks[k+1] == "2" && k+4 < len(toks) {
+							activeBG = false
+							k += 4
+						}
+					case "40", "41", "42", "43", "44", "45", "46", "47", "100", "101", "102", "103", "104", "105", "106", "107":
+						activeBG = false
+					}
+				}
+			}
+			i += loc[1]
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !activeBG {
+			t.Errorf("rune %q at byte %d rendered without background 48;5;%s in row %q", r, i, bgCode, s)
+			return
+		}
+		seenText = true
+		i += size
+	}
+	if !seenText {
+		t.Errorf("expected non-empty text in row %q", s)
+	}
+}
+
+func TestAppModel_FieldSanitization(t *testing.T) {
+	setTrueColorProfile(t)
+
+	dirty := "a\x1b[31mRED\x1b[0m\x1b]0;evil\x07\rb\nc\td"
+	clean := "aRED b c    d"
+	dirtyDir := "dir_" + dirty + "/"
+	cleanDir := "dir_" + clean + "/"
+	dirtyFile := "file_" + dirty + ".go"
+	cleanFile := "file_" + clean + ".go"
+
+	assertNoInjectedControls := func(t *testing.T, label, s string, noColor bool) {
+		t.Helper()
+		if strings.ContainsRune(s, '\r') {
+			t.Errorf("%s leaked CR: %q", label, s)
+		}
+		if strings.ContainsRune(s, '\t') {
+			t.Errorf("%s leaked TAB: %q", label, s)
+		}
+		if noColor {
+			if strings.ContainsRune(s, '\x1b') {
+				t.Errorf("%s NoColor leaked ESC: %q", label, s)
+			}
+			return
+		}
+		assertValidANSISequences(t, s)
+		if strings.Contains(s, "\x1b[31m") {
+			t.Errorf("%s leaked injected SGR \\x1b[31m: %q", label, s)
+		}
+		if strings.Contains(s, "\x1b]0;") {
+			t.Errorf("%s leaked injected OSC \\x1b]0;: %q", label, s)
+		}
+	}
+
+	t.Run("renderHeader sanitizes report Target", func(t *testing.T) {
+		rep := &model.TreeReport{
+			Target:  dirty,
+			Summary: model.Summary{TotalFiles: 1, TotalAdded: 2, TotalDeleted: 1, Net: 1},
+			Root:    &model.TreeNode{Name: ".", Path: ".", IsDir: true, Expanded: true},
+		}
+		for _, rangeLbl := range []string{"", "v1..v2"} {
+			for _, noColor := range []bool{true, false} {
+				name := fmt.Sprintf("range=%q/noColor=%v", rangeLbl, noColor)
+				t.Run(name, func(t *testing.T) {
+					app := NewAppModel(rep, Options{NoColor: noColor, RangeLabel: rangeLbl})
+					app.width = 200
+					got := app.renderHeader()
+					if strings.Count(got, "\n") != 1 || !strings.HasSuffix(got, "\n") {
+						t.Fatalf("expected single header line ending in \\n, got %q", got)
+					}
+					line := strings.TrimSuffix(got, "\n")
+					assertNoInjectedControls(t, "header", line, noColor)
+
+					titlePlain := "git-dirstat TUI"
+					if !noColor {
+						titlePlain = " git-dirstat TUI "
+					}
+					wantPlain := titlePlain + "  Target: " + clean + "  |  Files: 1  Added: +2  Deleted: -1  Net: +1"
+					if rangeLbl != "" {
+						wantPlain = titlePlain + "  Range: " + rangeLbl + "  |  Target: " + clean + "  |  Files: 1  Added: +2  Deleted: -1  Net: +1"
+					}
+					gotPlain := line
+					if !noColor {
+						gotPlain = stripANSI(line)
+					}
+					if gotPlain != wantPlain {
+						t.Errorf("header = %q, want %q", gotPlain, wantPlain)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("renderTreePane sanitizes dir and file node names", func(t *testing.T) {
+		rep := &model.TreeReport{
+			Target:  ".",
+			Summary: model.Summary{TotalFiles: 1, TotalAdded: 2, TotalDeleted: 1, Net: 1},
+			Root: &model.TreeNode{
+				Name:     dirtyDir,
+				Path:     dirtyDir,
+				IsDir:    true,
+				Files:    1,
+				Added:    2,
+				Deleted:  1,
+				Net:      1,
+				Expanded: true,
+				Children: []*model.TreeNode{
+					{Name: dirtyFile, Path: dirtyDir + dirtyFile, Files: 1, Added: 2, Deleted: 1, Net: 1},
+				},
+			},
+		}
+		for _, noColor := range []bool{true, false} {
+			t.Run(fmt.Sprintf("noColor=%v", noColor), func(t *testing.T) {
+				app := NewAppModel(rep, Options{NoColor: noColor})
+				app.width = 160
+				app.height = 20
+				app.cursor = 0
+				got := app.renderTreePane(140, 10)
+				assertNoInjectedControls(t, "treePane", got, noColor)
+
+				lines := strings.Split(got, "\n")
+				if len(lines) != 3 {
+					t.Fatalf("expected 3 tree lines (title + dir + file), got %d: %q", len(lines), got)
+				}
+				wantDir := "> ▼ " + cleanDir + " (1 files, +2/-1)"
+				wantFile := "  └──   " + cleanFile + " (1 files, +2/-1)"
+				gotDir, gotFile := lines[1], lines[2]
+				if !noColor {
+					assertAllVisibleTextHasBG(t, lines[1], "237")
+					gotDir = stripANSI(lines[1])
+					gotFile = stripANSI(lines[2])
+				}
+				if gotDir != wantDir {
+					t.Errorf("dir row = %q, want %q", gotDir, wantDir)
+				}
+				if gotFile != wantFile {
+					t.Errorf("file row = %q, want %q", gotFile, wantFile)
+				}
+			})
+		}
+	})
+
+	t.Run("renderDetailPane sanitizes curr.Path and direct file f.Path", func(t *testing.T) {
+		dirNode := &model.TreeNode{
+			Name:     dirtyDir,
+			Path:     dirtyDir,
+			IsDir:    true,
+			Files:    1,
+			Added:    2,
+			Deleted:  1,
+			Net:      1,
+			Expanded: true,
+			FileDiffs: []model.FileDiff{
+				{Path: dirtyFile, Added: 2, Deleted: 1},
+			},
+			Children: []*model.TreeNode{
+				{Name: dirtyFile, Path: dirtyFile, Files: 1, Added: 2, Deleted: 1, Net: 1},
+			},
+		}
+		rep := &model.TreeReport{Target: ".", Root: dirNode}
+		for _, noColor := range []bool{true, false} {
+			t.Run(fmt.Sprintf("dir/noColor=%v", noColor), func(t *testing.T) {
+				app := NewAppModel(rep, Options{NoColor: noColor})
+				app.cursor = 0
+				got := app.renderDetailPane(140, 12)
+				assertNoInjectedControls(t, "detailPane dir", got, noColor)
+
+				lines := strings.Split(got, "\n")
+				if len(lines) != 5 {
+					t.Fatalf("expected 5 detail lines (title, Path, Files, sep, direct file), got %d: %q", len(lines), got)
+				}
+				gotPath, gotRow := lines[1], lines[4]
+				if !noColor {
+					gotPath = stripANSI(lines[1])
+					gotRow = stripANSI(lines[4])
+				}
+				if want := "Path: " + cleanDir; gotPath != want {
+					t.Errorf("dir Path line = %q, want %q", gotPath, want)
+				}
+				if want := "• " + cleanFile + " (+2 / -1)"; gotRow != want {
+					t.Errorf("direct file row = %q, want %q", gotRow, want)
+				}
+			})
+			t.Run(fmt.Sprintf("file/noColor=%v", noColor), func(t *testing.T) {
+				app := NewAppModel(rep, Options{NoColor: noColor, DiffLoader: nil})
+				app.cursor = 1
+				got := app.renderDetailPane(140, 12)
+				assertNoInjectedControls(t, "detailPane file", got, noColor)
+
+				lines := strings.Split(got, "\n")
+				if len(lines) != 5 {
+					t.Fatalf("expected 5 detail lines for file, got %d: %q", len(lines), got)
+				}
+				gotPath := lines[1]
+				if !noColor {
+					gotPath = stripANSI(lines[1])
+				}
+				if want := "Path: " + cleanFile; gotPath != want {
+					t.Errorf("file Path line = %q, want %q", gotPath, want)
+				}
+			})
+		}
+	})
+}
+
+func TestAppModel_TreePaneCursorRowBackground(t *testing.T) {
+	setTrueColorProfile(t)
+
+	root := &model.TreeNode{
+		Name:     ".",
+		Path:     ".",
+		IsDir:    true,
+		Files:    4,
+		Added:    10,
+		Deleted:  8,
+		Net:      2,
+		Percent:  100.0,
+		Expanded: true,
+		Children: []*model.TreeNode{
+			{Name: "add_only.go", Path: "add_only.go", Files: 1, Added: 5, Deleted: 0, Net: 5, Percent: 27.8},
+			{Name: "del_only.go", Path: "del_only.go", Files: 1, Added: 0, Deleted: 5, Net: -5, Percent: 27.8},
+			{Name: "mixed.go", Path: "mixed.go", Files: 1, Added: 5, Deleted: 3, Net: 2, Percent: 44.4},
+			{Name: "zero.bin", Path: "zero.bin", Files: 1, Added: 0, Deleted: 0, Net: 0, Percent: 0.0},
+		},
+	}
+	rep := &model.TreeReport{
+		Target:  ".",
+		Summary: model.Summary{TotalFiles: 4, TotalAdded: 10, TotalDeleted: 8, Net: 2},
+		Root:    root,
+	}
+	riskRep := &model.RiskReport{
+		Dirs: map[string]model.NodeRisk{
+			"": {Commits: 12, Authors: 4, Level: model.RiskHigh},
+		},
+		Files: map[string]model.NodeRisk{
+			"add_only.go": {Commits: 8, Authors: 3, Level: model.RiskHigh},
+			"del_only.go": {Commits: 5, Authors: 2, Level: model.RiskMedium},
+			"mixed.go":    {Commits: 2, Authors: 1, Level: model.RiskLow},
+			"zero.bin":    {Commits: 1, Authors: 1, Level: model.RiskLow},
+		},
+	}
+	noopRiskLoader := func(context.Context) (model.RiskReport, error) { return *riskRep, nil }
+
+	cases := []struct {
+		name      string
+		cursor    int
+		wantRow   string
+		wantPlain string
+	}{
+		{
+			name:   "dir with high risk badge and metrics",
+			cursor: 0,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("▼ ") +
+				dirStyle.Bold(true).Background(colorSelected).Render(".") +
+				cursorStyle.Render(" (4 files, ") +
+				addedStyle.Bold(true).Background(colorSelected).Render("+10") +
+				cursorStyle.Render("/") +
+				deletedStyle.Bold(true).Background(colorSelected).Render("-8") +
+				cursorStyle.Render(" 100.0%") +
+				cursorStyle.Render(" "+strings.Repeat("■", 10)) +
+				cursorStyle.Render(")") +
+				cursorStyle.Render(" ") +
+				riskHighStyle.Bold(true).Background(colorSelected).Render("[!]") +
+				cursorStyle.Render(" ") +
+				riskMetricStyle.Bold(true).Background(colorSelected).Render("12c/4a"),
+			wantPlain: "> ▼ . (4 files, +10/-8 100.0% " + strings.Repeat("■", 10) + ") [!] 12c/4a",
+		},
+		{
+			name:   "added-only file with high risk badge and metrics",
+			cursor: 1,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("├──   ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("add_only.go") +
+				cursorStyle.Render(" (1 files, ") +
+				addedStyle.Bold(true).Background(colorSelected).Render("+5") +
+				cursorStyle.Render("/") +
+				cursorStyle.Render("-0") +
+				cursorStyle.Render(" 27.8%") +
+				cursorStyle.Render(" "+strings.Repeat("■", 3)) +
+				cursorStyle.Render(")") +
+				cursorStyle.Render(" ") +
+				riskHighStyle.Bold(true).Background(colorSelected).Render("[!]") +
+				cursorStyle.Render(" ") +
+				riskMetricStyle.Bold(true).Background(colorSelected).Render("8c/3a"),
+			wantPlain: "> ├──   add_only.go (1 files, +5/-0 27.8% " + strings.Repeat("■", 3) + ") [!] 8c/3a",
+		},
+		{
+			name:   "deleted-only file with medium risk badge and metrics",
+			cursor: 2,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("├──   ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("del_only.go") +
+				cursorStyle.Render(" (1 files, ") +
+				cursorStyle.Render("+0") +
+				cursorStyle.Render("/") +
+				deletedStyle.Bold(true).Background(colorSelected).Render("-5") +
+				cursorStyle.Render(" 27.8%") +
+				cursorStyle.Render(" "+strings.Repeat("■", 3)) +
+				cursorStyle.Render(")") +
+				cursorStyle.Render(" ") +
+				riskMedStyle.Bold(true).Background(colorSelected).Render("[~]") +
+				cursorStyle.Render(" ") +
+				riskMetricStyle.Bold(true).Background(colorSelected).Render("5c/2a"),
+			wantPlain: "> ├──   del_only.go (1 files, +0/-5 27.8% " + strings.Repeat("■", 3) + ") [~] 5c/2a",
+		},
+		{
+			name:   "mixed file with low risk metrics only",
+			cursor: 3,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("├──   ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("mixed.go") +
+				cursorStyle.Render(" (1 files, ") +
+				addedStyle.Bold(true).Background(colorSelected).Render("+5") +
+				cursorStyle.Render("/") +
+				deletedStyle.Bold(true).Background(colorSelected).Render("-3") +
+				cursorStyle.Render(" 44.4%") +
+				cursorStyle.Render(" "+strings.Repeat("■", 4)) +
+				cursorStyle.Render(")") +
+				cursorStyle.Render(" ") +
+				riskMetricStyle.Bold(true).Background(colorSelected).Render("2c/1a"),
+			wantPlain: "> ├──   mixed.go (1 files, +5/-3 44.4% " + strings.Repeat("■", 4) + ") 2c/1a",
+		},
+		{
+			name:   "zero file with low risk metrics only",
+			cursor: 4,
+			wantRow: cursorStyle.Render("> ") +
+				cursorStyle.Render("└──   ") +
+				fileStyle.Bold(true).Background(colorSelected).Render("zero.bin") +
+				cursorStyle.Render(" (1 files, ") +
+				cursorStyle.Render("+0") +
+				cursorStyle.Render("/") +
+				cursorStyle.Render("-0") +
+				cursorStyle.Render(" 0.0%") +
+				cursorStyle.Render(" ") +
+				cursorStyle.Render(")") +
+				cursorStyle.Render(" ") +
+				riskMetricStyle.Bold(true).Background(colorSelected).Render("1c/1a"),
+			wantPlain: "> └──   zero.bin (1 files, +0/-0 0.0% ) 1c/1a",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := NewAppModel(rep, Options{
+				NoColor:     false,
+				ShowPercent: true,
+				ShowGraph:   true,
+				RiskLoader:  noopRiskLoader,
+			})
+			app.width = 160
+			app.height = 24
+			app.riskMode = riskModeFull
+			app.riskLoaded = true
+			app.riskReport = riskRep
+			app.cursor = tc.cursor
+
+			lines := strings.Split(app.renderTreePane(120, 20), "\n")
+			rowIdx := tc.cursor + 1 // skip title line
+			if rowIdx >= len(lines) {
+				t.Fatalf("cursor row %d out of range (%d lines)", rowIdx, len(lines))
+			}
+			row := lines[rowIdx]
+			assertAllVisibleTextHasBG(t, row, "237")
+			if row != tc.wantRow {
+				t.Errorf("cursor row mismatch:\ngot:  %q\nwant: %q", row, tc.wantRow)
+			}
+
+			appNC := NewAppModel(rep, Options{
+				NoColor:     true,
+				ShowPercent: true,
+				ShowGraph:   true,
+				RiskLoader:  noopRiskLoader,
+			})
+			appNC.width = 160
+			appNC.height = 24
+			appNC.riskMode = riskModeFull
+			appNC.riskLoaded = true
+			appNC.riskReport = riskRep
+			appNC.cursor = tc.cursor
+
+			ncRendered := appNC.renderTreePane(120, 20)
+			if strings.ContainsRune(ncRendered, '\x1b') {
+				t.Errorf("NoColor tree pane leaked ESC: %q", ncRendered)
+			}
+			ncLines := strings.Split(ncRendered, "\n")
+			if ncLines[rowIdx] != tc.wantPlain {
+				t.Errorf("NoColor cursor row = %q, want %q", ncLines[rowIdx], tc.wantPlain)
+			}
+		})
+	}
 }
