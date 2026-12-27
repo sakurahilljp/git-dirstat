@@ -576,7 +576,8 @@ func TestSummaryModal_OverviewContentAndInlineBar(t *testing.T) {
 		view := app.View()
 
 		for _, want := range []string{
-			"Range: main..feat  |  Target: my-repo  |  Files: 6  +120 / -40 (Net: +80)",
+			"Range:  main..feat",
+			"Target: my-repo  |  Files: 6  +120 / -40 (Net: +80)",
 			"Change Types:",
 			"Added    (A)     1   16.7%",
 			"Modified (M)     3   50.0%",
@@ -617,6 +618,409 @@ func TestSummaryModal_OverviewContentAndInlineBar(t *testing.T) {
 		}
 		if !strings.Contains(ev, "(No changes)") {
 			t.Errorf("Overview missing (No changes) placeholder:\n%s", ev)
+		}
+	})
+
+	t.Run("overview_two_line_header_and_target_truncation", func(t *testing.T) {
+		// Screenshot-equivalent case fits untruncated at innerWidth=76.
+		children := make([]*model.TreeNode, 0, 73)
+		for i := 0; i < 73; i++ {
+			added, deleted := 279, 94
+			if i == 0 {
+				added = 20414 - 72*279
+				deleted = 6901 - 72*94
+			}
+			children = append(children, &model.TreeNode{
+				Name:    fmt.Sprintf("f%02d.go", i),
+				Path:    fmt.Sprintf("f%02d.go", i),
+				Files:   1,
+				Added:   added,
+				Deleted: deleted,
+				Net:     added - deleted,
+				Status:  model.FileStatusModified,
+			})
+		}
+		ssReport := &model.TreeReport{
+			Target: ".",
+			Root: &model.TreeNode{
+				Name: ".", Path: ".", IsDir: true,
+				Children: children,
+			},
+		}
+		ssApp := NewAppModel(ssReport, Options{
+			NoColor:    true,
+			RangeLabel: "v0.11.0..HEAD (main, v0.12.1)",
+		})
+		lines := ssApp.summaryOverviewLinesForHeight(76, 24)
+		if lines[0] != "Range:  v0.11.0..HEAD (main, v0.12.1)" {
+			t.Errorf("line 0 = %q, want untruncated Range line", lines[0])
+		}
+		if lines[1] != "Target: .  |  Files: 73  +20414 / -6901 (Net: +13513)" {
+			t.Errorf("line 1 = %q, want untruncated Target/Files line", lines[1])
+		}
+
+		// Long ASCII target: Target is truncated, Files stats remain intact.
+		const stats = "Files: 73  +20414 / -6901 (Net: +13513)"
+		longASCII := "very/deeply/nested/directory/path/that/exceeds/modal/inner/width/easily"
+		gotASCII := formatSummaryTargetFilesLine(longASCII, stats, 76)
+		if lipgloss.Width(gotASCII) > 76 {
+			t.Errorf("ASCII line width %d > 76: %q", lipgloss.Width(gotASCII), gotASCII)
+		}
+		if !strings.HasSuffix(gotASCII, "  |  "+stats) || !strings.Contains(gotASCII, "…") {
+			t.Errorf("ASCII target should truncate while preserving stats: %q", gotASCII)
+		}
+
+		// Long CJK target: display-width truncation keeps Files stats intact within innerWidth.
+		longCJK := "機能開発/とても長い日本語ディレクトリ名/さらに深い階層/サブモジュール"
+		gotCJK := formatSummaryTargetFilesLine(longCJK, stats, 76)
+		if lipgloss.Width(gotCJK) > 76 {
+			t.Errorf("CJK line width %d > 76: %q", lipgloss.Width(gotCJK), gotCJK)
+		}
+		if !strings.HasSuffix(gotCJK, "  |  "+stats) || !strings.Contains(gotCJK, "…") {
+			t.Errorf("CJK target should truncate while preserving stats: %q", gotCJK)
+		}
+
+		// Very narrow innerWidth where even "Target: …  |  " + stats cannot fit:
+		// drop Target prefix and show stats directly.
+		narrowStats := formatSummaryTargetFilesLine(".", stats, 42)
+		if narrowStats != stats {
+			t.Errorf("narrow line (w=42) = %q, want %q", narrowStats, stats)
+		}
+		ultraNarrow := formatSummaryTargetFilesLine(".", stats, 20)
+		if lipgloss.Width(ultraNarrow) > 20 || !strings.HasPrefix(ultraNarrow, "Files: 73") {
+			t.Errorf("ultra-narrow line (w=20) = %q, want truncated stats within 20 cols", ultraNarrow)
+		}
+
+		// Very long RangeLabel truncates only the Range line without affecting Target/Files.
+		longRange := "feature/" + strings.Repeat("long-branch-", 10)
+		lrApp := NewAppModel(ssReport, Options{
+			NoColor:    true,
+			RangeLabel: longRange,
+		})
+		lrLines := lrApp.summaryOverviewLinesForHeight(76, 24)
+		if lipgloss.Width(lrLines[0]) != 76 || !strings.HasSuffix(lrLines[0], "…") {
+			t.Errorf("long Range line should truncate to 76 cols with ellipsis, got w=%d %q", lipgloss.Width(lrLines[0]), lrLines[0])
+		}
+		if lrLines[1] != "Target: .  |  "+stats {
+			t.Errorf("long Range must not affect Target/Files line: %q", lrLines[1])
+		}
+	})
+
+	t.Run("overview_full_height_at_36_rows", func(t *testing.T) {
+		report := &model.TreeReport{
+			Target: ".",
+			Root: &model.TreeNode{
+				Name: ".", Path: ".", IsDir: true,
+				Children: []*model.TreeNode{
+					{Name: "a/", Path: "a/", IsDir: true, Children: []*model.TreeNode{{Name: "a.go", Path: "a/a.go", Files: 1, Added: 50, Deleted: 10, Status: model.FileStatusModified}}},
+					{Name: "b/", Path: "b/", IsDir: true, Children: []*model.TreeNode{{Name: "b.go", Path: "b/b.go", Files: 1, Added: 40, Deleted: 10, Status: model.FileStatusModified}}},
+					{Name: "c/", Path: "c/", IsDir: true, Children: []*model.TreeNode{{Name: "c.go", Path: "c/c.go", Files: 1, Added: 30, Deleted: 10, Status: model.FileStatusModified}}},
+					{Name: "d/", Path: "d/", IsDir: true, Children: []*model.TreeNode{{Name: "d.go", Path: "d/d.go", Files: 1, Added: 20, Deleted: 10, Status: model.FileStatusModified}}},
+					{Name: "e/", Path: "e/", IsDir: true, Children: []*model.TreeNode{{Name: "e.go", Path: "e/e.go", Files: 1, Added: 10, Deleted: 10, Status: model.FileStatusModified}}},
+				},
+			},
+		}
+		app := NewAppModel(report, Options{
+			NoColor:    true,
+			RangeLabel: "v0.11.0..HEAD (main, v0.12.1)",
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
+				return makeSampleRiskReport("last 90d", 2), nil
+			},
+		})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 36})
+		execCmd(app, keyCmd(app, keyRune('S')))
+		innerW, bodyH := app.summaryModalDims()
+		if innerW != 76 || bodyH != 24 {
+			t.Fatalf("summaryModalDims() at 100x36 = (%d, %d), want (76, 24)", innerW, bodyH)
+		}
+		lines := app.summaryOverviewLinesForHeight(innerW, bodyH)
+		if len(lines) != 24 {
+			t.Fatalf("expected 24 full overview lines (no compaction), got %d:\n%s", len(lines), strings.Join(lines, "\n"))
+		}
+		if lines[2] != "" {
+			t.Errorf("expected blank separator line after header at full height, got %q", lines[2])
+		}
+		if !strings.HasPrefix(lines[23], "Risk: ") {
+			t.Errorf("expected Risk line at index 23, got %q", lines[23])
+		}
+	})
+
+	t.Run("format_target_files_line_boundaries", func(t *testing.T) {
+		const stats = "Files: 1"
+		prefixLen := lipgloss.Width("Target: ")
+		sepLen := lipgloss.Width("  |  ")
+		// exact full width for target="ab", stats="Files: 1" is 8 + 2 + 5 + 8 = 23.
+		exactFull := "Target: ab  |  Files: 1"
+		exactW := prefixLen + 2 + sepLen + lipgloss.Width(stats)
+
+		tests := []struct {
+			name       string
+			target     string
+			stats      string
+			innerWidth int
+			want       string
+		}{
+			{
+				name:       "innerWidth_zero_no_truncation",
+				target:     "very/long/target",
+				stats:      stats,
+				innerWidth: 0,
+				want:       "Target: very/long/target  |  Files: 1",
+			},
+			{
+				name:       "innerWidth_negative_no_truncation",
+				target:     "very/long/target",
+				stats:      stats,
+				innerWidth: -5,
+				want:       "Target: very/long/target  |  Files: 1",
+			},
+			{
+				name:       "exact_full_width_fit",
+				target:     "ab",
+				stats:      stats,
+				innerWidth: exactW,
+				want:       exactFull,
+			},
+			{
+				name:       "target_avail_1_ascii",
+				target:     "ab",
+				stats:      stats,
+				innerWidth: exactW - 1,
+				want:       "Target: …  |  Files: 1",
+			},
+			{
+				name:       "target_avail_1_cjk",
+				target:     "日",
+				stats:      stats,
+				innerWidth: exactW - 1,
+				want:       "Target: …  |  Files: 1",
+			},
+			{
+				name:       "target_avail_4_cjk_leaves_spare_col",
+				target:     "日本語",
+				stats:      stats,
+				innerWidth: prefixLen + 4 + sepLen + lipgloss.Width(stats),
+				want:       "Target: 日…  |  Files: 1",
+			},
+			{
+				name:       "target_avail_0_falls_back_to_stats",
+				target:     "ab",
+				stats:      stats,
+				innerWidth: prefixLen + sepLen + lipgloss.Width(stats),
+				want:       stats,
+			},
+			{
+				name:       "stats_exact_fit_innerWidth",
+				target:     "ab",
+				stats:      stats,
+				innerWidth: lipgloss.Width(stats),
+				want:       stats,
+			},
+			{
+				name:       "stats_exceeds_innerWidth_by_1",
+				target:     "ab",
+				stats:      stats,
+				innerWidth: lipgloss.Width(stats) - 1,
+				want:       "Files:…",
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got := formatSummaryTargetFilesLine(tc.target, tc.stats, tc.innerWidth)
+				if got != tc.want {
+					t.Errorf("formatSummaryTargetFilesLine(%q, %q, %d) = %q, want %q",
+						tc.target, tc.stats, tc.innerWidth, got, tc.want)
+				}
+				if tc.innerWidth > 0 && lipgloss.Width(got) > tc.innerWidth {
+					t.Errorf("width %d exceeds innerWidth %d: %q", lipgloss.Width(got), tc.innerWidth, got)
+				}
+			})
+		}
+	})
+
+	t.Run("overview_header_nil_report_empty_target_and_blank_or_cjk_range", func(t *testing.T) {
+		// Nil report falls back to Target: . and zero stats without panicking.
+		nilApp := NewAppModel(nil, Options{NoColor: true})
+		nilLines := nilApp.summaryOverviewLinesForHeight(76, 24)
+		if nilLines[0] != "Target: .  |  Files: 0  +0 / -0 (Net: +0)" {
+			t.Errorf("nil report header = %q, want fallback Target: .", nilLines[0])
+		}
+
+		// Empty Target falls back to ".".
+		emptyTargetApp := NewAppModel(&model.TreeReport{
+			Target: "",
+			Root:   &model.TreeNode{Name: ".", Path: ".", IsDir: true},
+		}, Options{NoColor: true})
+		etLines := emptyTargetApp.summaryOverviewLinesForHeight(76, 24)
+		if etLines[0] != "Target: .  |  Files: 0  +0 / -0 (Net: +0)" {
+			t.Errorf("empty Target header = %q, want fallback Target: .", etLines[0])
+		}
+
+		// Whitespace-only and ANSI-only RangeLabel omit the Range line.
+		for _, tc := range []struct {
+			name  string
+			label string
+		}{
+			{"whitespace_only", "   \t  "},
+			{"ansi_only", "\x1b[31m\x1b[0m"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app := NewAppModel(&model.TreeReport{
+					Target: "repo",
+					Root:   &model.TreeNode{Name: ".", Path: ".", IsDir: true},
+				}, Options{NoColor: true, RangeLabel: tc.label})
+				lines := app.summaryOverviewLinesForHeight(76, 24)
+				if !strings.HasPrefix(lines[0], "Target: repo  |  Files: 0") {
+					t.Errorf("RangeLabel %q should omit Range line, got line 0 = %q", tc.label, lines[0])
+				}
+			})
+		}
+
+		// Full-width CJK RangeLabel truncates only the Range line within innerWidth.
+		cjkRange := "機能開発ブランチ/" + strings.Repeat("とても長い名前", 8)
+		cjkApp := NewAppModel(&model.TreeReport{
+			Target: ".",
+			Root:   &model.TreeNode{Name: ".", Path: ".", IsDir: true},
+		}, Options{NoColor: true, RangeLabel: cjkRange})
+		cjkLines := cjkApp.summaryOverviewLinesForHeight(76, 24)
+		if lipgloss.Width(cjkLines[0]) > 76 || !strings.HasPrefix(cjkLines[0], "Range:  ") || !strings.HasSuffix(cjkLines[0], "…") {
+			t.Errorf("CJK Range line should truncate within 76 cols with ellipsis, got w=%d %q",
+				lipgloss.Width(cjkLines[0]), cjkLines[0])
+		}
+		if cjkLines[1] != "Target: .  |  Files: 0  +0 / -0 (Net: +0)" {
+			t.Errorf("CJK Range must not affect Target/Files line: %q", cjkLines[1])
+		}
+	})
+
+	t.Run("overview_compaction_at_35_30_26_and_24_rows", func(t *testing.T) {
+		report := &model.TreeReport{
+			Target: ".",
+			Root: &model.TreeNode{
+				Name: ".", Path: ".", IsDir: true,
+				Children: []*model.TreeNode{
+					{Name: "a/", Path: "a/", IsDir: true, Children: []*model.TreeNode{{Name: "a.go", Path: "a/a.go", Files: 1, Added: 50, Deleted: 10, Status: model.FileStatusModified}}},
+					{Name: "b/", Path: "b/", IsDir: true, Children: []*model.TreeNode{{Name: "b.go", Path: "b/b.go", Files: 1, Added: 40, Deleted: 10, Status: model.FileStatusModified}}},
+					{Name: "c/", Path: "c/", IsDir: true, Children: []*model.TreeNode{{Name: "c.go", Path: "c/c.go", Files: 1, Added: 30, Deleted: 10, Status: model.FileStatusModified}}},
+					{Name: "d/", Path: "d/", IsDir: true, Children: []*model.TreeNode{{Name: "d.go", Path: "d/d.go", Files: 1, Added: 20, Deleted: 10, Status: model.FileStatusModified}}},
+					{Name: "e/", Path: "e/", IsDir: true, Children: []*model.TreeNode{{Name: "e.go", Path: "e/e.go", Files: 1, Added: 10, Deleted: 10, Status: model.FileStatusModified}}},
+				},
+			},
+		}
+		newApp := func(h int, withRisk bool) *AppModel {
+			var loader func(context.Context) (model.RiskReport, error)
+			if withRisk {
+				loader = func(_ context.Context) (model.RiskReport, error) {
+					return makeSampleRiskReport("last 90d", 2), nil
+				}
+			}
+			app := NewAppModel(report, Options{
+				NoColor:    true,
+				RangeLabel: "v0.11.0..HEAD (main, v0.12.1)",
+				RiskLoader: loader,
+			})
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: h})
+			execCmd(app, keyCmd(app, keyRune('S')))
+			return app
+		}
+
+		// At Height=35 (bodyHeight=23, old cap), 24-line overview compacts by dropping blank separators (20 lines).
+		app35 := newApp(35, true)
+		_, bodyH35 := app35.summaryModalDims()
+		if bodyH35 != 23 {
+			t.Fatalf("bodyHeight at Height=35 = %d, want 23", bodyH35)
+		}
+		lines35 := app35.summaryOverviewLinesForHeight(76, bodyH35)
+		if len(lines35) != 20 {
+			t.Errorf("Height=35 compacted line count = %d, want 20", len(lines35))
+		}
+		for i, l := range lines35 {
+			if l == "" {
+				t.Errorf("Height=35 compacted output should drop blank line at index %d", i)
+			}
+		}
+
+		// At Height=30 (bodyHeight=18), drops blanks and caps Top Directories to 3 rows, keeping Risk on line 17.
+		app30 := newApp(30, true)
+		_, bodyH30 := app30.summaryModalDims()
+		if bodyH30 != 18 {
+			t.Fatalf("bodyHeight at Height=30 = %d, want 18", bodyH30)
+		}
+		lines30 := app30.summaryOverviewLinesForHeight(76, bodyH30)
+		if len(lines30) != 18 {
+			t.Fatalf("Height=30 compacted line count = %d, want 18:\n%s", len(lines30), strings.Join(lines30, "\n"))
+		}
+		if lines30[13] != "Top Directories:" || !strings.HasPrefix(lines30[17], "Risk: ") {
+			t.Errorf("Height=30 expected Top Directories at 13 and Risk at 17, got %q and %q", lines30[13], lines30[17])
+		}
+
+		// At Height=26 (bodyHeight=14) without risk, compact (13 lines) < bodyHeight so Top Directories header fits with 0 dir rows.
+		app26 := newApp(26, false)
+		_, bodyH26 := app26.summaryModalDims()
+		if bodyH26 != 14 {
+			t.Fatalf("bodyHeight at Height=26 = %d, want 14", bodyH26)
+		}
+		lines26 := app26.summaryOverviewLinesForHeight(76, bodyH26)
+		if len(lines26) != 14 || lines26[13] != "Top Directories:" {
+			t.Errorf("Height=26 without risk got len=%d lines=%q, want len=14 last=\"Top Directories:\"",
+				len(lines26), lines26)
+		}
+
+		// At Height=24 (bodyHeight=12), rendered modal stays within 24 terminal rows with Range/Target intact
+		// (Other/Bin and Risk rows are intentionally clipped as an Option A trade-off when RangeLabel is set).
+		app24 := newApp(24, true)
+		ovRows24, outerW24 := extractModalBounds(t, stripANSI(app24.View()))
+		if len(ovRows24) != 24 || outerW24 > 100 {
+			t.Errorf("Height=24 modal outer dims = %dx%d, want width<=100 height=24", outerW24, len(ovRows24))
+		}
+		view24 := app24.View()
+		if !strings.Contains(view24, "Range:  v0.11.0..HEAD") || !strings.Contains(view24, "Target: .  |  Files: 5") {
+			t.Errorf("Height=24 modal missing Range/Target header:\n%s", view24)
+		}
+	})
+
+	t.Run("authors_tab_at_body_height_24", func(t *testing.T) {
+		// Exactly 21 authors fit without scroll indicator when bodyHeight=24 (2 header + 1 sep + 21 rows).
+		app21 := NewAppModel(makeSummaryTreeReport(), Options{
+			NoColor: true,
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
+				return makeSampleRiskReport("last 90d", 21), nil
+			},
+		})
+		_, _ = app21.Update(tea.WindowSizeMsg{Width: 100, Height: 36})
+		execCmd(app21, keyCmd(app21, keyRune('S')))
+		_, _ = app21.Update(keyRune('2'))
+		innerW, bodyH := app21.summaryModalDims()
+		if innerW != 76 || bodyH != 24 {
+			t.Fatalf("summaryModalDims() at 100x36 = (%d, %d), want (76, 24)", innerW, bodyH)
+		}
+		lines21 := app21.summaryAuthorsLines(innerW, bodyH)
+		if len(lines21) != 24 {
+			t.Fatalf("21 authors at bodyHeight=24 produced %d lines, want 24", len(lines21))
+		}
+		if strings.Contains(strings.Join(lines21, "\n"), "of 21 authors") {
+			t.Errorf("21 authors should fit without scroll indicator at bodyHeight=24")
+		}
+		if !strings.Contains(lines21[23], "Author 21") {
+			t.Errorf("expected Author 21 at last body row (index 23), got %q", lines21[23])
+		}
+
+		// 22 authors reserve 1 row for scroll indicator -> 20 visible author rows.
+		app22 := NewAppModel(makeSummaryTreeReport(), Options{
+			NoColor: true,
+			RiskLoader: func(_ context.Context) (model.RiskReport, error) {
+				return makeSampleRiskReport("last 90d", 22), nil
+			},
+		})
+		_, _ = app22.Update(tea.WindowSizeMsg{Width: 100, Height: 36})
+		execCmd(app22, keyCmd(app22, keyRune('S')))
+		_, _ = app22.Update(keyRune('2'))
+		lines22 := app22.summaryAuthorsLines(innerW, bodyH)
+		if len(lines22) != 24 {
+			t.Fatalf("22 authors at bodyHeight=24 produced %d lines, want 24", len(lines22))
+		}
+		if !strings.Contains(lines22[22], "Author 20") || !strings.Contains(lines22[23], "(1-20 of 22 authors)") {
+			t.Errorf("22 authors at bodyHeight=24 rows 22-23 = %q / %q, want Author 20 and scroll indicator",
+				lines22[22], lines22[23])
 		}
 	})
 }
@@ -899,6 +1303,7 @@ func TestSummaryModal_ResponsiveSizes(t *testing.T) {
 		w, h        int
 		checkBounds bool
 	}{
+		{100, 36, true},
 		{100, 30, true},
 		{80, 24, true},
 		{70, 16, false},

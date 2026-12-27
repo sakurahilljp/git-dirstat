@@ -180,7 +180,7 @@ func (m *AppModel) summaryModalDims() (innerWidth, bodyHeight int) {
 
 	// Reserve 12 vertical chrome lines: title + blank + 3-line tab bar + blank + blank + footer (8)
 	// plus modal padding (2) and double border (2).
-	bodyHeight = 23
+	bodyHeight = 24
 	if maxH := m.height - 12; maxH < bodyHeight {
 		bodyHeight = maxH
 	}
@@ -322,6 +322,22 @@ func renderInlineBar(pct float64, width int) string {
 	return strings.Repeat("■", filled) + strings.Repeat("·", width-filled)
 }
 
+func formatSummaryTargetFilesLine(target, stats string, innerWidth int) string {
+	const (
+		prefix = "Target: "
+		sep    = "  |  "
+	)
+	full := prefix + target + sep + stats
+	if innerWidth <= 0 || lipgloss.Width(full) <= innerWidth {
+		return full
+	}
+	targetAvail := innerWidth - lipgloss.Width(prefix) - lipgloss.Width(sep) - lipgloss.Width(stats)
+	if targetAvail >= 1 {
+		return prefix + truncateToWidth(target, targetAvail) + sep + stats
+	}
+	return truncateToWidth(stats, innerWidth)
+}
+
 func (m *AppModel) summaryOverviewLines(innerWidth int) []string {
 	return m.summaryOverviewLinesForHeight(innerWidth, 0)
 }
@@ -335,12 +351,13 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 		target = sanitizeBlameField(m.report.Target)
 	}
 	rangeLabel := strings.TrimSpace(sanitizeBlameField(m.opts.RangeLabel))
-	overview := fmt.Sprintf("Target: %s  |  Files: %d  +%d / -%d (Net: %+d)",
-		target, summary.TotalFiles, summary.TotalAdded, summary.TotalDeleted, summary.Net)
 	if rangeLabel != "" {
-		overview = fmt.Sprintf("Range: %s  |  %s", rangeLabel, overview)
+		// Two spaces align the value column with "Target: " on the next line (both 8 cols).
+		lines = append(lines, truncateToWidth("Range:  "+rangeLabel, innerWidth))
 	}
-	lines = append(lines, truncateToWidth(overview, innerWidth))
+	stats := fmt.Sprintf("Files: %d  +%d / -%d (Net: %+d)",
+		summary.TotalFiles, summary.TotalAdded, summary.TotalDeleted, summary.Net)
+	lines = append(lines, formatSummaryTargetFilesLine(target, stats, innerWidth))
 	lines = append(lines, "")
 
 	// Change status breakdown (A/M/D/Binary).
