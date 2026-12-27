@@ -57,11 +57,13 @@ flowchart TD
     end
 
     subgraph Interactive TUI Layer
-        TUIApp["pkg/tui/app.go: Interactive terminal tree, diff, blame & log browser"]
+        TUIApp["pkg/tui/app.go, update.go, view.go, tree.go, loaders.go: Core state, event loop, tree & async loaders"]
+        TUIDetail["pkg/tui/detail_*.go: Diff, blame, log, nav, search & virtualized viewport"]
+        TUIRisk["pkg/tui/risk.go: Risk display mode, header & directory risk rows"]
         TUIDrill["pkg/tui/commit_drill.go: Isolated single-commit drill-down view"]
-        TUISummary["pkg/tui/summary_modal.go: Tabbed release summary & author filter modal"]
+        TUIModals["pkg/tui/help_modal.go, summary_modal.go: Tabbed help, release summary & author filter modals"]
         TUIFooter["pkg/tui/footer.go: Two-row status & priority-fitted keybind footer"]
-        TUIStyles["pkg/tui/styles.go: Lipgloss style definitions"]
+        TUIStyles["pkg/tui/styles.go, textutil.go: Lipgloss styles, ANSI sanitization & width helpers"]
     end
 
     subgraph Domain Models
@@ -84,13 +86,15 @@ flowchart TD
     CmdTUI --> GitRisk
     CmdTUI --> GitCommitDiff
     CmdTUI --> TUIApp
+    TUIApp --> TUIDetail
+    TUIApp --> TUIRisk
     TUIApp --> TUIDrill
-    TUIApp --> TUISummary
+    TUIApp --> TUIModals
     TUIApp --> TUIFooter
     TUIApp -.-> TUIStyles
     TUIDrill -.-> TUIFooter
     TUIDrill -.-> TUIStyles
-    TUISummary -.-> TUIStyles
+    TUIModals -.-> TUIStyles
     TUIFooter -.-> TUIStyles
     GitCommitDiff --> GitFileDiff
     GitCommitDiff --> TreeAgg

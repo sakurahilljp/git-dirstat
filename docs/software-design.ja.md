@@ -57,11 +57,13 @@ flowchart TD
     end
 
     subgraph TUI["対話型 TUI 層"]
-        TUIApp["pkg/tui/app.go: ツリー・Diff・Blame・Log ブラウザ"]
+        TUIApp["pkg/tui/app.go, update.go, view.go, tree.go, loaders.go: コア状態・イベントループ・ツリー・非同期ロード"]
+        TUIDetail["pkg/tui/detail_*.go: Diff・Blame・Log・ナビ・検索・仮想スクロール Viewport"]
+        TUIRisk["pkg/tui/risk.go: リスク表示モード・ヘッダー・ディレクトリリスク行"]
         TUIDrill["pkg/tui/commit_drill.go: 独立した単一コミットドリルダウン画面"]
-        TUISummary["pkg/tui/summary_modal.go: タブ式リリースサマリー・Author フィルタモーダル"]
+        TUIModals["pkg/tui/help_modal.go, summary_modal.go: タブ式ヘルプ・リリースサマリー・Author フィルタモーダル"]
         TUIFooter["pkg/tui/footer.go: 2 行ステータス・優先度付きキーバインドフッター"]
-        TUIStyles["pkg/tui/styles.go: Lipgloss スタイル定義"]
+        TUIStyles["pkg/tui/styles.go, textutil.go: Lipgloss スタイル・ANSI サニタイズ・幅計算ヘルパー"]
     end
 
     subgraph Domain["ドメインモデル"]
@@ -84,13 +86,15 @@ flowchart TD
     CmdTUI --> GitRisk
     CmdTUI --> GitCommitDiff
     CmdTUI --> TUIApp
+    TUIApp --> TUIDetail
+    TUIApp --> TUIRisk
     TUIApp --> TUIDrill
-    TUIApp --> TUISummary
+    TUIApp --> TUIModals
     TUIApp --> TUIFooter
     TUIApp -.-> TUIStyles
     TUIDrill -.-> TUIFooter
     TUIDrill -.-> TUIStyles
-    TUISummary -.-> TUIStyles
+    TUIModals -.-> TUIStyles
     TUIFooter -.-> TUIStyles
     GitCommitDiff --> GitFileDiff
     GitCommitDiff --> TreeAgg

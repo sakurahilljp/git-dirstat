@@ -17,11 +17,6 @@ const (
 	summaryBarWidth     = 14
 )
 
-type modalTab struct {
-	page  int
-	label string
-}
-
 func (m *AppModel) toggleSummaryModal() tea.Cmd {
 	if m.drill != nil {
 		return nil
@@ -338,10 +333,6 @@ func formatSummaryTargetFilesLine(target, stats string, innerWidth int) string {
 	return truncateToWidth(stats, innerWidth)
 }
 
-func (m *AppModel) summaryOverviewLines(innerWidth int) []string {
-	return m.summaryOverviewLinesForHeight(innerWidth, 0)
-}
-
 func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []string {
 	summary := model.BuildReleaseSummary(m.report)
 	var lines []string
@@ -466,13 +457,8 @@ func (m *AppModel) summaryOverviewLinesForHeight(innerWidth, bodyHeight int) []s
 			}
 			compact = append(compact, topDirRows...)
 		} else if riskLine == "" && len(compact) < bodyHeight {
+			// Exactly one row remains (maxTopDirs == 0), so only the header fits.
 			compact = append(compact, topDirHeader)
-			for _, r := range topDirRows {
-				if len(compact) >= bodyHeight {
-					break
-				}
-				compact = append(compact, r)
-			}
 		}
 		if riskLine != "" {
 			compact = append(compact, riskLine)
@@ -589,8 +575,7 @@ func (m *AppModel) summaryAuthorsLines(innerWidth, bodyHeight int) []string {
 	return lines
 }
 
-func (m *AppModel) renderSummaryOverlay(background string) string {
-	_ = background
+func (m *AppModel) renderSummaryOverlay() string {
 	const title = "git-dirstat Release Summary Dashboard"
 	footer := "[Tab / ← / → / 1 / 2] Switch tab   [Esc / S] Close"
 	if m.summaryPage == summaryPageAuthors {
@@ -631,18 +616,5 @@ func (m *AppModel) renderSummaryOverlay(background string) string {
 	rows = append(rows, m.styled(helpFooterStyle, padRightToWidth(footer, innerWidth)))
 
 	modalText := strings.Join(rows, "\n")
-	if m.opts.NoColor {
-		modal := lipgloss.NewStyle().
-			Border(lipgloss.DoubleBorder()).
-			Padding(1, 2).
-			Render(modalText)
-		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal,
-			lipgloss.WithWhitespaceChars(" "),
-		)
-	}
-	modal := helpModalStyle.Render(modalText)
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal,
-		lipgloss.WithWhitespaceChars(" "),
-		lipgloss.WithWhitespaceForeground(lipgloss.Color("240")),
-	)
+	return m.renderModalFrame(modalText)
 }
