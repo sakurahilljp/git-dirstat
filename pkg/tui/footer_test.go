@@ -21,7 +21,7 @@ func TestFormatKeyHintRow(t *testing.T) {
 		{text: "[o/O] All", priority: 3},
 		{text: "[/] Filter", priority: 1},
 	}
-	pinned := "[?] Help  [q] Quit"
+	pinned := "[?] Help  [Q] Quit"
 
 	t.Run("wide width fits all with double-space separator and right-pinned edge", func(t *testing.T) {
 		got := formatKeyHintRow(items, pinned, 140)
@@ -376,8 +376,16 @@ func TestTwoRowFooter_AllModesSizesAndHeightInvariant(t *testing.T) {
 							if !strings.Contains(rows[1], "[Ctrl+C] Quit") {
 								t.Errorf("input row 2 missing '[Ctrl+C] Quit': %q", rows[1])
 							}
-						} else if !strings.Contains(rows[1], "[?] Help") || !strings.Contains(rows[1], "[q] Quit") {
-							t.Errorf("row 2 missing pinned '[?] Help' / '[q] Quit': %q", rows[1])
+							if strings.Contains(rows[1], "[q] Quit") || strings.Contains(rows[1], "[Q] Quit") {
+								t.Errorf("input row 2 unexpectedly contains default Quit hint: %q", rows[1])
+							}
+						} else {
+							if !strings.Contains(rows[1], "[?] Help") || !strings.Contains(rows[1], "[Q] Quit") {
+								t.Errorf("row 2 missing pinned '[?] Help' / '[Q] Quit': %q", rows[1])
+							}
+							if strings.Contains(rows[1], "[q] Quit") {
+								t.Errorf("row 2 unexpectedly contains stale '[q] Quit': %q", rows[1])
+							}
 						}
 					}
 					// Check total View() height fits terminal height.
@@ -397,7 +405,7 @@ func TestTwoRowFooter_AllModesSizesAndHeightInvariant(t *testing.T) {
 }
 
 func TestFormatKeyHintRow_BoundariesUnicodeAndStability(t *testing.T) {
-	pinned := "[?] Help  [q] Quit"
+	pinned := "[?] Help  [Q] Quit"
 	rightW := lipgloss.Width(pinned) // 18
 
 	t.Run("exact availLeft boundaries around rightPinned", func(t *testing.T) {
@@ -462,7 +470,7 @@ func TestFormatKeyHintRow_BoundariesUnicodeAndStability(t *testing.T) {
 			{text: "[検] 検索", priority: 2},
 			{text: "[終] 表示終了", priority: 1},
 		}
-		cjkPinned := "[?] ヘルプ  [q] 終了"
+		cjkPinned := "[?] ヘルプ  [Q] 終了"
 		cjkPinnedW := lipgloss.Width(cjkPinned)
 
 		for w := 0; w <= 80; w++ {

@@ -8,7 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-const footerRightPinnedDefault = "[?] Help  [q] Quit"
+const footerRightPinnedDefault = "[?] Help  [Q] Quit"
 const footerRightPinnedInput = "[Ctrl+C] Quit"
 
 type footerHint struct {

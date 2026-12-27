@@ -258,14 +258,130 @@ func TestAppModel_Filtering(t *testing.T) {
 	}
 }
 
-func TestAppModel_Quit(t *testing.T) {
-	report := createTestTreeReport()
-	app := NewAppModel(report, Options{})
-
-	_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+// containsQuitMsg reports whether cmd (or any nested tea.BatchMsg) emits tea.QuitMsg.
+// It executes returned tea.Cmds synchronously, so callers must ensure they terminate
+// promptly (for example, lower Cursor.BlinkSpeed and avoid blocking loaders).
+func containsQuitMsg(cmd tea.Cmd) bool {
 	if cmd == nil {
-		t.Errorf("expected quit cmd on 'q'")
+		return false
 	}
+	return msgContainsQuit(cmd())
+}
+
+func msgContainsQuit(msg tea.Msg) bool {
+	switch m := msg.(type) {
+	case tea.QuitMsg:
+		return true
+	case tea.BatchMsg:
+		for _, sub := range m {
+			if containsQuitMsg(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestAppModel_Quit(t *testing.T) {
+	nonInputModes := []struct {
+		name  string
+		setup func(*AppModel)
+	}{
+		{name: "tree focus", setup: func(a *AppModel) {}},
+		{name: "detail focus", setup: func(a *AppModel) { a.focus = focusDetail }},
+		{name: "help modal", setup: func(a *AppModel) { a.showHelp = true }},
+		{name: "summary modal", setup: func(a *AppModel) { a.showSummary = true }},
+	}
+
+	t.Run("Q and Ctrl+C emit tea.QuitMsg across non-input modes", func(t *testing.T) {
+		keys := []struct {
+			name string
+			key  tea.KeyMsg
+		}{
+			{name: "uppercase Q", key: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}}},
+			{name: "ctrl+c", key: tea.KeyMsg{Type: tea.KeyCtrlC}},
+		}
+		for _, mode := range nonInputModes {
+			for _, tc := range keys {
+				t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+					app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+					_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+					mode.setup(app)
+					_, cmd := app.Update(tc.key)
+					if cmd == nil {
+						t.Fatalf("expected quit cmd on %s in %s", tc.name, mode.name)
+					}
+					msg := cmd()
+					if _, ok := msg.(tea.QuitMsg); !ok {
+						t.Fatalf("expected tea.QuitMsg on %s in %s, got %T", tc.name, mode.name, msg)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("lowercase q does not quit across non-input modes", func(t *testing.T) {
+		for _, tc := range nonInputModes {
+			t.Run(tc.name, func(t *testing.T) {
+				app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+				_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+				tc.setup(app)
+				_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+				if cmd != nil {
+					t.Fatalf("expected nil cmd on lowercase 'q' in %s, got non-nil", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("main filter and detail search accept q and Q and quit on Ctrl+C", func(t *testing.T) {
+		app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+		app.filterInput.Cursor.BlinkSpeed = time.Millisecond
+		app.detailSearchInput.Cursor.BlinkSpeed = time.Millisecond
+
+		app.isFiltering = true
+		app.filterInput.Focus()
+		for _, r := range []rune{'q', 'Q'} {
+			_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+			if containsQuitMsg(cmd) {
+				t.Fatalf("typing %q during main filter triggered tea.Quit", r)
+			}
+		}
+		if got := app.filterInput.Value(); got != "qQ" {
+			t.Errorf("filterInput.Value() = %q, want %q", got, "qQ")
+		}
+		_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		if cmd == nil {
+			t.Fatal("expected quit cmd on ctrl+c during main filter")
+		}
+		msg := cmd()
+		if _, ok := msg.(tea.QuitMsg); !ok {
+			t.Fatalf("expected tea.QuitMsg on ctrl+c during main filter, got %T", msg)
+		}
+		app.isFiltering = false
+		app.filterInput.Blur()
+
+		app.isDetailSearching = true
+		app.detailSearchInput.Focus()
+		for _, r := range []rune{'q', 'Q'} {
+			_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+			if containsQuitMsg(cmd) {
+				t.Fatalf("typing %q during main detail search triggered tea.Quit", r)
+			}
+		}
+		if got := app.detailSearchInput.Value(); got != "qQ" {
+			t.Errorf("detailSearchInput.Value() = %q, want %q", got, "qQ")
+		}
+		_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		if cmd == nil {
+			t.Fatal("expected quit cmd on ctrl+c during main detail search")
+		}
+		msg = cmd()
+		if _, ok := msg.(tea.QuitMsg); !ok {
+			t.Fatalf("expected tea.QuitMsg on ctrl+c during main detail search, got %T", msg)
+		}
+	})
 }
 
 func TestAppModel_SortTreeChildren(t *testing.T) {
@@ -2506,8 +2622,8 @@ func TestAppModel_BlameHelpAndFooterKeybindings(t *testing.T) {
 			t.Errorf("footer line %d width %d > 90: %q", i, lipgloss.Width(fl), fl)
 		}
 	}
-	if len(footerLines) == 2 && (!strings.Contains(footerLines[1], "[?] Help") || !strings.Contains(footerLines[1], "[q] Quit")) {
-		t.Errorf("expected right-pinned Help/Quit on row 2: %q", footerLines[1])
+	if len(footerLines) == 2 && (!strings.Contains(footerLines[1], "[?] Help") || !strings.Contains(footerLines[1], "[Q] Quit") || strings.Contains(footerLines[1], "[q] Quit")) {
+		t.Errorf("expected right-pinned Help/Quit with [Q] Quit (not [q] Quit) on row 2: %q", footerLines[1])
 	}
 
 	// Without BlameLoader, blame bindings are omitted from footer.
@@ -2525,10 +2641,14 @@ func TestAppModel_BlameHelpAndFooterKeybindings(t *testing.T) {
 		"Toggle commit detail panel (Diff / Blame / Oneline Log)",
 		"b             Toggle full-file blame+date view (Diff / Blame ⇄ Blame+Date)",
 		"B             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)",
+		"Q, Ctrl+C",
 	} {
 		if !strings.Contains(helpView, want) {
 			t.Errorf("Help modal missing %q:\n%s", want, helpView)
 		}
+	}
+	if strings.Contains(helpView, "q, Ctrl+C") {
+		t.Errorf("Help modal unexpectedly contains stale 'q, Ctrl+C':\n%s", helpView)
 	}
 }
 
@@ -3060,8 +3180,8 @@ func TestAppModel_FooterColorWidthAndBlameLabel(t *testing.T) {
 				if w >= 90 && !strings.Contains(footer, tc.wantLabel) {
 					t.Errorf("expected footer to contain %q at width %d: %q", tc.wantLabel, w, footer)
 				}
-				if len(lines) == 2 && (!strings.Contains(lines[1], "[?] Help") || !strings.Contains(lines[1], "[q] Quit")) {
-					t.Errorf("expected Help/Quit pinned on row 2 at width %d: %q", w, lines[1])
+				if len(lines) == 2 && (!strings.Contains(lines[1], "[?] Help") || !strings.Contains(lines[1], "[Q] Quit") || strings.Contains(lines[1], "[q] Quit")) {
+					t.Errorf("expected Help/Quit pinned with [Q] Quit (not [q] Quit) on row 2 at width %d: %q", w, lines[1])
 				}
 			})
 		}
@@ -4297,7 +4417,7 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 					t.Errorf("expected omitted low-priority hint ellipsis at width %d: %q", tc.width, f)
 				}
 				if tc.wantComplete {
-					for _, want := range []string{"[l/L] Log", "[q] Quit"} {
+					for _, want := range []string{"[l/L] Log", "[Q] Quit"} {
 						if !strings.Contains(f, want) {
 							t.Errorf("wide tree footer missing %q: %q", want, f)
 						}
@@ -4356,7 +4476,7 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 					t.Errorf("expected omitted low-priority hint ellipsis at width %d: %q", tc.width, f)
 				}
 				if tc.wantFull {
-					if !strings.Contains(f, "[b/B] Blame") || !strings.Contains(f, "[q] Quit") || strings.Contains(f, "…") {
+					if !strings.Contains(f, "[b/B] Blame") || !strings.Contains(f, "[Q] Quit") || strings.Contains(f, "…") {
 						t.Errorf("expected untruncated log footer with '[b/B] Blame' at width %d: %q", tc.width, f)
 					}
 				}

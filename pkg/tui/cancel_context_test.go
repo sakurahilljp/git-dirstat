@@ -456,21 +456,33 @@ func assertAllContextsCanceled(t *testing.T, app *AppModel, blameCtx, logCtx, co
 }
 
 func TestAppModel_QuitCancelsAllActiveContextsAcrossModes(t *testing.T) {
+	nonInputModes := []struct {
+		name  string
+		setup func(*AppModel)
+	}{
+		{name: "tree focus", setup: func(app *AppModel) {}},
+		{name: "detail focus", setup: func(app *AppModel) { app.focus = focusDetail }},
+		{name: "help modal", setup: func(app *AppModel) { app.showHelp = true }},
+		{name: "summary modal", setup: func(app *AppModel) { app.showSummary = true }},
+		{name: "drill tree focus", setup: func(app *AppModel) {
+			app.drill = &commitDrillState{
+				hash:  "1111111111111111111111111111111111111111",
+				focus: focusTree,
+			}
+		}},
+		{name: "drill detail focus", setup: func(app *AppModel) {
+			app.drill = &commitDrillState{
+				hash:  "1111111111111111111111111111111111111111",
+				focus: focusDetail,
+			}
+		}},
+	}
+
 	tests := []struct {
 		name  string
 		setup func(*AppModel)
 		key   tea.KeyMsg
 	}{
-		{
-			name:  "normal mode q",
-			setup: func(app *AppModel) {},
-			key:   tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}},
-		},
-		{
-			name:  "normal mode ctrl+c",
-			setup: func(app *AppModel) {},
-			key:   tea.KeyMsg{Type: tea.KeyCtrlC},
-		},
 		{
 			name:  "isFiltering ctrl+c",
 			setup: func(app *AppModel) { app.isFiltering = true },
@@ -501,16 +513,51 @@ func TestAppModel_QuitCancelsAllActiveContextsAcrossModes(t *testing.T) {
 			},
 			key: tea.KeyMsg{Type: tea.KeyCtrlC},
 		},
-		{
-			name: "drill normal mode q",
-			setup: func(app *AppModel) {
-				app.drill = &commitDrillState{
-					hash: "1111111111111111111111111111111111111111",
-				}
-			},
-			key: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}},
-		},
 	}
+	for _, mode := range nonInputModes {
+		tests = append(tests,
+			struct {
+				name  string
+				setup func(*AppModel)
+				key   tea.KeyMsg
+			}{
+				name:  mode.name + " Q",
+				setup: mode.setup,
+				key:   tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}},
+			},
+			struct {
+				name  string
+				setup func(*AppModel)
+				key   tea.KeyMsg
+			}{
+				name:  mode.name + " ctrl+c",
+				setup: mode.setup,
+				key:   tea.KeyMsg{Type: tea.KeyCtrlC},
+			},
+		)
+	}
+
+	t.Run("lowercase q does not cancel contexts or quit across non-input modes", func(t *testing.T) {
+		for _, mode := range nonInputModes {
+			t.Run(mode.name, func(t *testing.T) {
+				app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+				mode.setup(app)
+				bCtx, lCtx, cCtx := attachActiveCancelContexts(app)
+
+				_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+				if cmd != nil {
+					t.Fatalf("expected nil cmd on lowercase 'q' in %s, got non-nil", mode.name)
+				}
+				if bCtx.Err() != nil || lCtx.Err() != nil || cCtx.Err() != nil {
+					t.Errorf("lowercase 'q' unexpectedly canceled active contexts in %s: blame=%v log=%v commit=%v", mode.name, bCtx.Err(), lCtx.Err(), cCtx.Err())
+				}
+				if !app.blameLoading || !app.logLoading || !app.commitLoading {
+					t.Errorf("lowercase 'q' unexpectedly cleared loading flags in %s: blame=%v log=%v commit=%v", mode.name, app.blameLoading, app.logLoading, app.commitLoading)
+				}
+				app.cancelAllLoads()
+			})
+		}
+	})
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -789,9 +836,9 @@ func TestAppModel_QuitCancelsActiveRiskContextAndNoCachePollution(t *testing.T) 
 			quit    tea.KeyMsg
 		}{
 			{
-				name:    "c_then_q",
+				name:    "c_then_Q",
 				trigger: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}},
-				quit:    tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}},
+				quit:    tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}},
 			},
 			{
 				name:    "S_then_ctrl+c",
@@ -1162,7 +1209,7 @@ func TestAppModel_DiffLoadCancellationAndNoCachePollution(t *testing.T) {
 			setup func(*AppModel)
 			key   tea.KeyMsg
 		}{
-			{"normal_q", func(a *AppModel) {}, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}},
+			{"normal_Q", func(a *AppModel) {}, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}}},
 			{"normal_ctrl+c", func(a *AppModel) {}, tea.KeyMsg{Type: tea.KeyCtrlC}},
 			{"filter_ctrl+c", func(a *AppModel) { a.isFiltering = true }, tea.KeyMsg{Type: tea.KeyCtrlC}},
 			{"search_ctrl+c", func(a *AppModel) { a.isDetailSearching = true }, tea.KeyMsg{Type: tea.KeyCtrlC}},
@@ -1334,7 +1381,7 @@ func TestAppModel_CommitDrillCancellationAndNoCachePollution(t *testing.T) {
 				t.Cleanup(app.cancelAllLoads)
 				_ = app.enterCommitDrilldown(hash2)
 			}},
-			{"quit_q", func(app *AppModel) { _, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}) }},
+			{"quit_Q", func(app *AppModel) { _, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}}) }},
 			{"drill_filter_ctrl+c", func(app *AppModel) {
 				app.drill.filterInput.Cursor.BlinkSpeed = time.Millisecond
 				app.drill.isFiltering = true
@@ -1470,7 +1517,7 @@ func TestAppModel_CommitDrillCancellationAndNoCachePollution(t *testing.T) {
 			_ = execTeaCmd(cmdA5)
 		}()
 		ctxA5 := <-ctxCh
-		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Q'}})
 		waitForContextDone(t, ctxA5, "drill patch on quit")
 		wg.Wait()
 	})
@@ -1611,7 +1658,7 @@ func TestRun_ExternalContextCancellation(t *testing.T) {
 			})
 		}()
 		go func() {
-			_, _ = io.WriteString(pw, "q")
+			_, _ = io.WriteString(pw, "Q")
 		}()
 		select {
 		case err := <-errCh:
@@ -1620,7 +1667,7 @@ func TestRun_ExternalContextCancellation(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			_ = pw.Close()
-			t.Fatalf("timed out waiting for Run(nil, ...) to exit on 'q'")
+			t.Fatalf("timed out waiting for Run(nil, ...) to exit on 'Q'")
 		}
 	})
 

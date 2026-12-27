@@ -1071,16 +1071,26 @@ func TestCommitDrill_GlobalQuitAndHelpModal(t *testing.T) {
 		t.Fatalf("expected Esc to close help modal without exiting drill")
 	}
 
-	// q quits globally
-	_, cmd := app.Update(keyRune('q'))
-	if cmd == nil || cmd() != tea.Quit() {
-		t.Fatalf("expected q to emit tea.Quit")
-	}
+	for _, focus := range []paneFocus{focusTree, focusDetail} {
+		app.drill.focus = focus
 
-	// ctrl+c quits globally
-	_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	if cmd == nil || cmd() != tea.Quit() {
-		t.Fatalf("expected ctrl+c to emit tea.Quit")
+		// Lowercase q does NOT quit
+		_, cmd := app.Update(keyRune('q'))
+		if cmd != nil || app.drill == nil {
+			t.Fatalf("expected lowercase q to be ignored in commit drill-down (focus=%v), cmd=%v drill=%v", focus, cmd, app.drill)
+		}
+
+		// Q quits globally
+		_, cmd = app.Update(keyRune('Q'))
+		if cmd == nil || cmd() != tea.Quit() {
+			t.Fatalf("expected Q to emit tea.Quit (focus=%v)", focus)
+		}
+
+		// ctrl+c quits globally
+		_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		if cmd == nil || cmd() != tea.Quit() {
+			t.Fatalf("expected ctrl+c to emit tea.Quit (focus=%v)", focus)
+		}
 	}
 }
 
@@ -1342,28 +1352,29 @@ func TestCommitDrill_TextInputBlocksGlobalQAndHelp(t *testing.T) {
 	app.drill.filterInput.Cursor.BlinkSpeed = time.Millisecond
 	app.drill.searchInput.Cursor.BlinkSpeed = time.Millisecond
 
-	// 1. Drill filter mode: typing 'q' and '?' inserts text; does NOT quit or open help.
+	// 1. Drill filter mode: typing 'q', 'Q', and '?' inserts text; does NOT quit or open help.
 	_, _ = app.Update(keyRune('/'))
 	if !app.drill.isFiltering {
 		t.Fatal("expected drill filtering mode")
 	}
-	if cmd := keyCmd(app, keyRune('q')); cmd != nil {
-		if msg := cmd(); msg == tea.Quit() {
-			t.Fatal("typing 'q' during drill filter triggered tea.Quit")
-		}
+	if containsQuitMsg(keyCmd(app, keyRune('q'))) {
+		t.Fatal("typing 'q' during drill filter triggered tea.Quit")
+	}
+	if containsQuitMsg(keyCmd(app, keyRune('Q'))) {
+		t.Fatal("typing 'Q' during drill filter triggered tea.Quit")
 	}
 	_, _ = app.Update(keyRune('?'))
 	if app.showHelp {
 		t.Fatal("typing '?' during drill filter opened help modal")
 	}
-	if got := app.drill.filterInput.Value(); got != "q?" {
-		t.Errorf("drill filter input = %q, want %q", got, "q?")
+	if got := app.drill.filterInput.Value(); got != "qQ?" {
+		t.Errorf("drill filter input = %q, want %q", got, "qQ?")
 	}
 	// ctrl+c during drill filter must quit.
 	if cmd := keyCmd(app, tea.KeyMsg{Type: tea.KeyCtrlC}); cmd == nil || cmd() != tea.Quit() {
 		t.Fatal("ctrl+c during drill filter did not trigger tea.Quit")
 	}
-	// Exit filter input, then clear active filter query "q?".
+	// Exit filter input, then clear active filter query "qQ?".
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
@@ -1385,17 +1396,18 @@ func TestCommitDrill_TextInputBlocksGlobalQAndHelp(t *testing.T) {
 	if !app.drill.isSearching {
 		t.Fatal("expected drill search mode")
 	}
-	if cmd := keyCmd(app, keyRune('q')); cmd != nil {
-		if msg := cmd(); msg == tea.Quit() {
-			t.Fatal("typing 'q' during drill search triggered tea.Quit")
-		}
+	if containsQuitMsg(keyCmd(app, keyRune('q'))) {
+		t.Fatal("typing 'q' during drill search triggered tea.Quit")
+	}
+	if containsQuitMsg(keyCmd(app, keyRune('Q'))) {
+		t.Fatal("typing 'Q' during drill search triggered tea.Quit")
 	}
 	_, _ = app.Update(keyRune('?'))
 	if app.showHelp {
 		t.Fatal("typing '?' during drill search opened help modal")
 	}
-	if got := app.drill.searchInput.Value(); got != "q?" {
-		t.Errorf("drill search input = %q, want %q", got, "q?")
+	if got := app.drill.searchInput.Value(); got != "qQ?" {
+		t.Errorf("drill search input = %q, want %q", got, "qQ?")
 	}
 	// ctrl+c during drill search must quit.
 	if cmd := keyCmd(app, tea.KeyMsg{Type: tea.KeyCtrlC}); cmd == nil || cmd() != tea.Quit() {

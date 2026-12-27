@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Changed the interactive TUI quit keybinding from `q` / `Ctrl+C` to `Q` (`Shift+q`) / `Ctrl+C` (disabling lowercase `q` across non-input modes to prevent accidental exits; typing `q` or `Q` in filter/search inputs inserts the character, while `Ctrl+C` remains available everywhere). Updated the footer hint (`[Q] Quit`), help modal, and documentation accordingly.
+
 ## [0.12.0] - 2026-12-27
 
 ### Removed

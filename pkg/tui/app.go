@@ -3220,7 +3220,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Global keys
 		switch msg.String() {
-		case "q", "ctrl+c":
+		case "Q", "ctrl+c":
 			m.cancelAllLoads()
 			return m, tea.Quit
 
@@ -4413,7 +4413,7 @@ func helpPageBodyLines(page int) []string {
 		"  /             Filter tree by path (Tree) / Search content (Detail)",
 		"  Esc           Clear filter / close modal",
 		"  ?             Toggle this help modal",
-		"  q, Ctrl+C     Quit application",
+		"  Q, Ctrl+C     Quit application",
 	}
 }
 
