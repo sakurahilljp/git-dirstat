@@ -41,6 +41,11 @@ All AI agents and automated tools must strictly adhere to the following Git oper
 - **Main Integration (Default: Squash & Fast-Forward)**: In principle, integrate the feature branch into `main` using squash / fast-forward (`git checkout main && git merge --ff-only <branch>`). If an alternative merge strategy is required, the user will explicitly specify it.
 - **Branch Cleanup**: Delete the merged local working branch (`git branch -d <branch>`) immediately following integration into `main`.
 
+### 1.5. Terminal Sandbox Execution
+- **Write/Remote `git` Commands**: Run `git` commands that write to `.git` or access remotes (`git add`, `git checkout`, `git commit`, `git tag` excluding `git tag -l`, `git merge`, `git branch -d`, `git push`, etc.) with `BypassSandbox: true` on the first attempt as standalone commands (do not chain them with build/test commands or shell operators such as `&&`, `;`, or `|`).
+  - Note: Using `BypassSandbox: true` does **not** waive the explicit user approval rules in Sections 1.1 and 1.2.
+- **Read-Only `git` Commands & Local Checks**: Keep read-only `git` commands (`git status`, `git diff`, `git log`, `git show`, `git tag -l`) and local builds/tests (`go test ./...`, `make test`, `make build`) inside the standard sandbox (`BypassSandbox: false`).
+
 ---
 
 ## 2. Code Quality & Build Standards
