@@ -1602,7 +1602,9 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 			{name: "nocolor_160", noColor: true, width: 160, wantTrunc: true},
 			{name: "color_160", noColor: false, width: 160, wantTrunc: true},
 			{name: "nocolor_180", noColor: true, width: 180, wantComplete: true},
-			{name: "color_180", noColor: false, width: 180, wantComplete: true},
+			{name: "color_180", noColor: false, width: 180, wantTrunc: true},
+			{name: "nocolor_200", noColor: true, width: 200, wantComplete: true},
+			{name: "color_200", noColor: false, width: 200, wantComplete: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				app := newBothLoadersApp(tc.noColor)
@@ -1627,7 +1629,7 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 					t.Errorf("expected omitted low-priority hint ellipsis at width %d: %q", tc.width, f)
 				}
 				if tc.wantComplete {
-					for _, want := range []string{"[l/L] Log", "[</>] Width", "[Q] Quit"} {
+					for _, want := range []string{"[l/L] Log", "[C] Commits", "[</>] Width", "[Q] Quit"} {
 						if !strings.Contains(f, want) {
 							t.Errorf("wide tree footer missing %q: %q", want, f)
 						}

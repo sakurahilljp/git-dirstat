@@ -175,6 +175,25 @@ type AppModel struct {
 	commitDrillCache         map[string]commitDrillCacheEntry
 	commitPatchCache         map[commitPatchKey]diffCacheEntry
 	drillLoadSeq             int
+	leftMode                 leftPaneMode
+	commitListLoading        bool
+	commitListLoaded         bool
+	commitListLoadSeq        int
+	commitListCancel         context.CancelFunc
+	commitListLog            model.PathLog
+	commitListErr            error
+	commitListCursor         int
+	commitListScroll         int
+	commitListMergeOnly      bool
+	commitListFilterInput    textinput.Model
+	commitListIsFiltering    bool
+	commitListFilterQuery    string
+	commitListFiltered       []model.LogEntry
+	commitListDetailScroll   int
+	commitListPreviewLoading bool
+	commitListPreviewHash    string
+	commitListPreviewSeq     int
+	commitListPreviewCancel  context.CancelFunc
 }
 
 var defaultSortFields = []string{
@@ -188,28 +207,6 @@ var defaultSortFields = []string{
 
 // NewAppModel creates an initialized AppModel.
 func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
-	ti := textinput.New()
-	ti.Placeholder = "filter by path..."
-	ti.Prompt = "/ "
-	if opts.NoColor {
-		ti.PromptStyle = lipgloss.NewStyle()
-		ti.TextStyle = lipgloss.NewStyle()
-		ti.PlaceholderStyle = lipgloss.NewStyle()
-		ti.Cursor.Style = lipgloss.NewStyle()
-		ti.Cursor.TextStyle = lipgloss.NewStyle()
-	}
-
-	dti := textinput.New()
-	dti.Placeholder = "search..."
-	dti.Prompt = "/ "
-	if opts.NoColor {
-		dti.PromptStyle = lipgloss.NewStyle()
-		dti.TextStyle = lipgloss.NewStyle()
-		dti.PlaceholderStyle = lipgloss.NewStyle()
-		dti.Cursor.Style = lipgloss.NewStyle()
-		dti.Cursor.TextStyle = lipgloss.NewStyle()
-	}
-
 	initialSortField := opts.SortField
 	if initialSortField == "" {
 		initialSortField = model.SortAdded
@@ -232,8 +229,6 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		cursor:              0,
 		sortIndex:           sortIdx,
 		sortFields:          defaultSortFields,
-		filterInput:         ti,
-		detailSearchInput:   dti,
 		showHelp:            false,
 		focus:               focusTree,
 		detailViewport:      newDetailViewport(30, 18),
@@ -248,6 +243,9 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		commitPatchCache:    make(map[commitPatchKey]diffCacheEntry),
 		riskMode:            riskModeOff,
 	}
+	m.filterInput = m.newTextInput("filter by path...")
+	m.detailSearchInput = m.newTextInput("search...")
+	m.commitListFilterInput = m.newTextInput("filter commits...")
 
 	m.rebuildVisibleNodes()
 	m.syncDetailLayout()
@@ -450,6 +448,7 @@ func (m *AppModel) cancelViewLoads() {
 func (m *AppModel) cancelAllLoads() {
 	m.cancelViewLoads()
 	m.invalidateRiskLoad()
+	m.cancelCommitListLoads()
 }
 
 func (m *AppModel) commitDetailPanelHeight(contentHeight int) int {
@@ -519,6 +518,10 @@ func (m *AppModel) syncDetailLayout() {
 	}
 	m.syncFilterInputWidth()
 	m.syncDetailSearchInputWidth()
+	m.syncCommitListFilterInputWidth()
+	if m.leftMode == leftPaneCommits {
+		m.adjustCommitListScroll()
+	}
 
 	contentHeight, _, _, rightInnerWidth := m.paneDimensions()
 	if rightInnerWidth <= 0 {

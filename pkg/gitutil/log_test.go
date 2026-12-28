@@ -550,11 +550,14 @@ func TestFileLogProvider_RootAndMergeCommitStats(t *testing.T) {
 	for _, e := range res.Entries {
 		byHash[(e.Hash)] = e
 	}
-	wantByHash := map[string]struct{ files, added, deleted int }{
-		cRootHash:  {files: 2, added: 5, deleted: 0},
-		cSideHash:  {files: 2, added: 4, deleted: 0},
-		cMainHash:  {files: 2, added: 3, deleted: 1},
-		cMergeHash: {files: 2, added: 4, deleted: 0},
+	wantByHash := map[string]struct {
+		files, added, deleted int
+		isMerge               bool
+	}{
+		cRootHash:  {files: 2, added: 5, deleted: 0, isMerge: false},
+		cSideHash:  {files: 2, added: 4, deleted: 0, isMerge: false},
+		cMainHash:  {files: 2, added: 3, deleted: 1, isMerge: false},
+		cMergeHash: {files: 2, added: 4, deleted: 0, isMerge: true},
 	}
 	for _, wantHash := range []string{cMergeHash, cMainHash, cSideHash, cRootHash} {
 		entry, ok := byHash[wantHash]
@@ -562,12 +565,45 @@ func TestFileLogProvider_RootAndMergeCommitStats(t *testing.T) {
 			t.Fatalf("missing commit %s in log entries", wantHash)
 		}
 		want := wantByHash[wantHash]
+		if entry.IsMerge != want.isMerge {
+			t.Errorf("commit %s: IsMerge = %v, want %v", wantHash, entry.IsMerge, want.isMerge)
+		}
 		if !entry.StatsLoaded {
 			t.Errorf("commit %s: expected StatsLoaded=true", wantHash)
 		}
 		if entry.FilesChanged != want.files || entry.Added != want.added || entry.Deleted != want.deleted {
 			t.Errorf("commit %s: got stats (%d files, +%d/-%d), want (%d files, +%d/-%d)",
 				wantHash, entry.FilesChanged, entry.Added, entry.Deleted, want.files, want.added, want.deleted)
+		}
+	}
+
+	// Verify IsMerge is still populated when includeStats is false while StatsLoaded stays false.
+	noStatsRes, err := provider.Load("", true, false)
+	if err != nil {
+		t.Fatalf("Load root without stats failed: %v", err)
+	}
+	if noStatsRes.HasStats {
+		t.Errorf("expected HasStats=false when includeStats=false")
+	}
+	noStatsByHash := make(map[string]model.LogEntry, len(noStatsRes.Entries))
+	for _, e := range noStatsRes.Entries {
+		noStatsByHash[e.Hash] = e
+	}
+	for _, wantHash := range []string{cMergeHash, cMainHash, cSideHash, cRootHash} {
+		entry, ok := noStatsByHash[wantHash]
+		if !ok {
+			t.Fatalf("missing commit %s in no-stats log entries", wantHash)
+		}
+		want := wantByHash[wantHash]
+		if entry.IsMerge != want.isMerge {
+			t.Errorf("no-stats commit %s: IsMerge = %v, want %v", wantHash, entry.IsMerge, want.isMerge)
+		}
+		if entry.StatsLoaded {
+			t.Errorf("no-stats commit %s: expected StatsLoaded=false", wantHash)
+		}
+		if entry.FilesChanged != 0 || entry.Added != 0 || entry.Deleted != 0 {
+			t.Errorf("no-stats commit %s: expected zero stats, got (%d files, +%d/-%d)",
+				wantHash, entry.FilesChanged, entry.Added, entry.Deleted)
 		}
 	}
 
@@ -1287,11 +1323,76 @@ func TestParseGitLogOutput(t *testing.T) {
 		if len(entries) != 2 {
 			t.Fatalf("got %d entries, want 2", len(entries))
 		}
+		if !entries[0].IsMerge {
+			t.Errorf("merge commit should have IsMerge=true")
+		}
 		if entries[0].StatsLoaded {
 			t.Errorf("merge commit under withDiffMerges=false should have StatsLoaded=false")
 		}
+		if entries[1].IsMerge {
+			t.Errorf("non-merge commit should have IsMerge=false")
+		}
 		if !entries[1].StatsLoaded || entries[1].FilesChanged != 1 || entries[1].Added != 2 || entries[1].Deleted != 1 {
 			t.Errorf("non-merge commit stats unexpected: %+v", entries[1])
+		}
+	})
+
+	t.Run("IsMerge populated across root, normal, merge, and octopus commits regardless of includeStats", func(t *testing.T) {
+		p1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		p2 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		p3 := "cccccccccccccccccccccccccccccccccccccccc"
+		raw := makeRec("1111111111111111111111111111111111111111", "", "Root", "r@e", "1700000001", "root", "root\n", "\n1\t0\tr.go\x00") +
+			makeRec("2222222222222222222222222222222222222222", p1, "Alice", "a@e", "1700000002", "normal", "normal\n", "\n2\t1\ta.go\x00") +
+			makeRec("3333333333333333333333333333333333333333", "  "+p1+"  ", "Bob", "b@e", "1700000003", "padded single", "padded single\n", "\n1\t1\tb.go\x00") +
+			makeRec("4444444444444444444444444444444444444444", p1+" "+p2, "Merge2", "m2@e", "1700000004", "merge2", "merge2\n", "\n3\t2\tm2.go\x00") +
+			makeRec("5555555555555555555555555555555555555555", p1+" "+p2+" "+p3, "Octopus", "o@e", "1700000005", "octopus", "octopus\n", "\n4\t0\to.go\x00")
+
+		wantIsMerge := []bool{false, false, false, true, true}
+		for _, mode := range []struct {
+			name           string
+			includeStats   bool
+			withDiffMerges bool
+			wantLoaded     []bool
+		}{
+			{
+				name:           "includeStats_false",
+				includeStats:   false,
+				withDiffMerges: true,
+				wantLoaded:     []bool{false, false, false, false, false},
+			},
+			{
+				name:           "includeStats_true_withDiffMerges_true",
+				includeStats:   true,
+				withDiffMerges: true,
+				wantLoaded:     []bool{true, true, true, true, true},
+			},
+			{
+				name:           "includeStats_true_withDiffMerges_false_fallback",
+				includeStats:   true,
+				withDiffMerges: false,
+				wantLoaded:     []bool{true, true, true, false, false},
+			},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				entries, truncated, err := parseGitLogOutput([]byte(raw), 10, mode.includeStats, mode.withDiffMerges)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if truncated {
+					t.Errorf("unexpected truncated=true")
+				}
+				if len(entries) != len(wantIsMerge) {
+					t.Fatalf("got %d entries, want %d", len(entries), len(wantIsMerge))
+				}
+				for i, e := range entries {
+					if e.IsMerge != wantIsMerge[i] {
+						t.Errorf("entry[%d] (%s): IsMerge = %v, want %v", i, e.Subject, e.IsMerge, wantIsMerge[i])
+					}
+					if e.StatsLoaded != mode.wantLoaded[i] {
+						t.Errorf("entry[%d] (%s): StatsLoaded = %v, want %v", i, e.Subject, e.StatsLoaded, mode.wantLoaded[i])
+					}
+				}
+			})
 		}
 	})
 

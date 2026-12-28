@@ -116,6 +116,9 @@ func (m *AppModel) View() string {
 	if m.drill != nil {
 		return m.renderDrillView()
 	}
+	if m.leftMode == leftPaneCommits {
+		return m.renderCommitListView()
+	}
 
 	// 1. Header
 	header := m.renderHeader()

@@ -83,6 +83,8 @@ func helpPageBodyLines(page int) []string {
 		"  B             Toggle full-file blame view (Diff / Blame+Date ⇄ Blame)",
 		"  l             Toggle one-line commit log (Normal / Blame / Detail ⇄ Log)",
 		"  L             Toggle detailed commit log (Normal / Blame / Log ⇄ Detail)",
+		"  C             Toggle Directory Tree ⇄ Commit List (left pane)",
+		"  m             Toggle merge-only filter (Commit List mode)",
 		"  s             Cycle sort (added, deleted, net, percent, files, path;",
 		"                +risk, commits when Risk is ON)",
 		"  p             Toggle percentage column",

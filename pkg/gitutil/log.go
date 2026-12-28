@@ -277,6 +277,7 @@ func parseGitLogOutput(out []byte, maxEntries int, includeStats, withDiffMerges 
 			subject = strings.TrimSpace(rawSubject)
 		}
 
+		isMerge := len(strings.Fields(parentsStr)) > 1
 		entry := model.LogEntry{
 			Hash:        fullHash,
 			ShortHash:   shortCommitHash(fullHash),
@@ -285,10 +286,10 @@ func parseGitLogOutput(out []byte, maxEntries int, includeStats, withDiffMerges 
 			Date:        date,
 			Subject:     subject,
 			Message:     rawMessage,
+			IsMerge:     isMerge,
 		}
 
 		if includeStats {
-			isMerge := len(strings.Fields(parentsStr)) > 1
 			// On Git < 2.31 fallback without --diff-merges=first-parent, git omits numstat
 			// lines for merge commits; leave StatsLoaded=false instead of reporting 0/+0/-0.
 			if withDiffMerges || !isMerge {

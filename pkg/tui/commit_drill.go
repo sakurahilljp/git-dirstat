@@ -237,6 +237,10 @@ func (m *AppModel) exitCommitDrilldownCmd() tea.Cmd {
 	}
 	m.cancelDrillLoads()
 	m.drill = nil
+	if m.leftMode == leftPaneCommits {
+		m.syncDetailLayout()
+		return m.ensureCommitListPreviewLoaded()
+	}
 	m.syncDetailLayout()
 	curr := m.currentNode()
 	var diffCmd, logCmd, blameCmd, commitCmd tea.Cmd

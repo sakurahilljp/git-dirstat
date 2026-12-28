@@ -732,13 +732,21 @@ func TestAppModel_PaneWidthFooterAndStatusBar(t *testing.T) {
 				}
 			}
 
-			// Main Tree: offset 0 -> absent; +4 -> Width: +4; -4 -> Width: -4.
-			checkFooter("main_tree_default", 180, "Sort: added", "Width:", "[</>] Width", false, false)
+			// Main Tree: with [C] Commits added, verify untruncated [</>] Width at width 200.
+			// Offset 0 -> absent; +4 -> Width: +4; -4 -> Width: -4.
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 200, Height: 30})
+			checkFooter("main_tree_default", 200, "Sort: added", "Width:", "[</>] Width", false, false)
 			pressPaneKey(app, '>')
-			checkFooter("main_tree_plus4", 180, "Width: +4", "", "[</>] Width", false, false)
+			checkFooter("main_tree_plus4", 200, "Width: +4", "", "[</>] Width", false, false)
 			pressPaneKey(app, '<')
 			pressPaneKey(app, '<')
-			checkFooter("main_tree_minus4", 180, "Width: -4", "", "[</>] Width", false, false)
+			checkFooter("main_tree_minus4", 200, "Width: -4", "", "[</>] Width", false, false)
+
+			// Color mode at width 180 truncates [</>] Width with ellipsis due to inner padding + [C] Commits.
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 180, Height: 30})
+			if !noColor {
+				checkFooter("main_tree_color_180_trunc", 180, "Width: -4", "", "[C] Commits", true, true)
+			}
 
 			// Main Detail (non-search): shows Width: -4, then absent after '='.
 			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})

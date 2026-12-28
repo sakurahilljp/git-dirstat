@@ -26,6 +26,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case commitPatchLoadedMsg:
 		return m, m.handleCommitPatchLoaded(msg)
 
+	case commitListLoadedMsg:
+		return m, m.handleCommitListLoaded(msg)
+
+	case commitListPreviewLoadedMsg:
+		return m, m.handleCommitListPreviewLoaded(msg)
+
 	case diffLoadedMsg:
 		return m, m.handleDiffLoaded(msg)
 
@@ -47,6 +53,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.isDetailSearching {
 			return m.updateDetailSearchKey(msg)
+		}
+		if m.commitListIsFiltering {
+			return m.updateCommitListFilterKey(msg)
 		}
 		if m.drill != nil && (m.drill.isFiltering || m.drill.isSearching) {
 			return m.updateDrillKey(msg)
@@ -107,6 +116,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		if m.leftMode == leftPaneCommits {
+			return m.updateCommitListKey(msg)
+		}
 		if m.focus == focusDetail {
 			return m.updateDetailFocus(msg)
 		}
@@ -441,6 +453,8 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.toggleLogOneline()
 	case "L":
 		return m, m.toggleLogDetail()
+	case "C":
+		return m, m.enterCommitListMode()
 	case "/":
 		if m.canSearchDetail() {
 			return m, m.startDetailSearch()
@@ -547,6 +561,9 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "c":
 		return m, m.cycleRiskMode()
+
+	case "C":
+		return m, m.enterCommitListMode()
 
 	case "t":
 		return m, m.cycleThresholdMode()

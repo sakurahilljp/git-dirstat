@@ -130,6 +130,8 @@ type LogEntry struct {
 	Deleted int
 	// StatsLoaded indicates whether FilesChanged/Added/Deleted were populated.
 	StatsLoaded bool
+	// IsMerge indicates whether the commit has two or more parent commits.
+	IsMerge bool
 }
 
 // PathLog holds commit history entries for a repository path (root, directory, or file).

@@ -439,7 +439,10 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 		hints = append(hints, footerHint{text: "[b/B] Blame", priority: 1})
 	}
 	if logEnabled {
-		hints = append(hints, footerHint{text: "[l/L] Log", priority: 1})
+		hints = append(hints,
+			footerHint{text: "[l/L] Log", priority: 1},
+			footerHint{text: "[C] Commits", priority: 2},
+		)
 	}
 	hints = append(hints,
 		footerHint{text: "[o/O] All", priority: 3},

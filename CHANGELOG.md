@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Added left-pane `Directory Tree ⇄ Commit List` toggle mode (`C` key) in the interactive TUI (when `LogLoader` is configured): reuses `LogLoader(".", true, true)` / `logCache` to browse commits in the active comparison range with `[merge]` badges, `m` merge-only filtering, `/` case-insensitive commit filtering, 3-step `Esc` unwinding (`filter` → `merge-only` → `Tree`), right-pane scrollable commit metadata & changed-file preview (reusing `commitDrillCache` and `[A]`/`[M]`/`[D]`/`[B]` status badges), and `Enter` commit drill-down from either pane with lossless state restoration. Added `IsMerge bool` to `model.LogEntry` (populated unconditionally in `pkg/gitutil/log.go`, including Git `< 2.31` fallback).
 - Displayed `[A]` / `[M]` / `[D]` / `[B]` change-status badges consistently across the main interactive TUI view (reusing `statusBadgeSegments` and commit drill-down styles): file rows in the left-pane `Directory Tree` (preserving `colorSelected` cursor highlight and bolding), the file summary `Diff:` header line in the right pane, `Details / Files` direct file rows, and Risk directory / `Top Risk Files` rows.
 
 ## [0.12.4] - 2026-12-28

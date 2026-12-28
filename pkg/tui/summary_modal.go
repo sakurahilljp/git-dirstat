@@ -281,10 +281,18 @@ func (m *AppModel) updateSummaryModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.authorFilterKey = sel.Key
 			m.authorFilterName = sanitizeBlameField(sel.Name)
 			m.showSummary = false
+			if m.leftMode == leftPaneCommits {
+				m.exitCommitListToTreeState()
+			}
 		}
 		m.rebuildVisibleNodes()
 		m.adjustScroll()
-		return m, m.onSelectionChanged()
+		selCmd := m.onSelectionChanged()
+		var commitCmd tea.Cmd
+		if m.showCommitDetail {
+			commitCmd = m.ensureSelectedCommitLoaded()
+		}
+		return m, batchCmds(selCmd, commitCmd)
 	case "c":
 		if m.authorFilterKey != "" {
 			m.authorFilterKey = ""
