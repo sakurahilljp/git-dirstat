@@ -251,11 +251,12 @@ flowchart TD
 - **主要機能**:
   - **ストリーミングアキュムレータ（`StreamAggregator`）**:
     - `cmd/root.go` から中間スライス `[]model.FileDiff` を確保せず直接パイプ結合され、`Consume(model.FileDiff)` によりメモリ計算量 $O(D + F)$（$D$ = ユニークディレクトリバケット数、$F$ = 重複排除セットに保持するユニーク変更ファイルパス数）で逐次集計する。
+    - `Result()` にて `passesThreshold` / `meetsMinPercent`（`big.Rat` による厳密な 10 進比較）で任意の集計後しきい値フィルタ（`MinPercent`、`MinLines`、AND 条件）を適用しつつ、フィルタ前の `Summary` 合計と各エントリの `Percent` を保持する。
     - 後方互換の `Aggregate(diffs, opts)` は内部で `StreamAggregator` へ委譲する。
   - **階層ツリーアキュムレータ（`TreeAggregator`）**:
-    - サブツリーメトリクスを集約した再帰的ディレクトリツリー（`*model.TreeNode`）を構築する。
+    - サブツリーメトリクスを集約した再帰的ディレクトリツリー（`*model.TreeNode`）を構築する。`MinPercent`/`MinLines` 指定時はリーフファイルを絞り込み、空になった非ルートディレクトリを剪定しつつ、`Summary` および親ディレクトリの元集計値を保持する（TUI `t` と整合）。
   - **コード Churn アキュムレータ（`ChurnAggregator`）**:
-    - コミット単位の変更を集計し、ディレクトリごとのコミット数、ユニークファイル数、累積変更行数を追跡する。
+    - コミット単位の変更を集計し、ディレクトリごとのコミット数、ユニークファイル数、累積変更行数を追跡する。任意の `MinPercent`（`SortCommits` 時はコミット関与率、それ以外は Churn シェア基準）と `MinLines`（`Churn` 基準）を集計後かつ `--top` 適用前に評価する。
   - **対象パス正規化・境界判定（`NormalizeTarget`）**:
     - CWD 相対の対象パスをクリーンなリポジトリルート相対パスへ変換する。シンボリックリンク経由の `cwd`/worktree パスと `git rev-parse --show-toplevel` の実パスとの差異を吸収するため、symlink フォールバック（`evalPathWithMissingTail`）を備える。
     - 集計前に対象境界外のファイルを除外する。

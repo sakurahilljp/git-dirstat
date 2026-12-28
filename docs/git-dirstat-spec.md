@@ -73,6 +73,8 @@ git-dirstat [OPTIONS] [-t <target-path>] [<commit> [<commit>] | <commit>..<commi
 | `--exclude-from` | | None | []string | Read `.gitignore`-compatible exclusion patterns from file(s) (one pattern per line). Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | bool | Suppress ANSI color escapes (auto-disabled if stdout is non-TTY) |
 | `--ignore-all-space` | `-w` | `false` | bool | Ignore whitespace changes when diffing lines (equivalent to `git diff -w`; omits whitespace-only and CRLF-only files, retains blank-line and binary changes) |
+| `--min-percent` | | `0` | float | Exclude entries below this change percentage (`0`–`100`, exact decimal comparison). Applied post-aggregation (flat: bucket level; `--tree`: leaf files with empty non-root dirs pruned); `Summary` and `Percent` remain based on the full unfiltered diff. |
+| `--min-lines` | | `0` | int | Exclude entries with fewer than this many changed lines (`Added + Deleted`, `>= 0`). Combined with `--min-percent` via AND semantics; excludes 0-line binary entries when active. |
 | `--version` | `-v` | - | - | Print version information and exit |
 | `--help` | `-h` | - | - | Print command usage instructions and exit |
 
@@ -370,6 +372,8 @@ Alias: `git-dirstat hotspot`
 | `--first-parent` | | `false` | bool | Follow only the first parent commit upon merge commits |
 | `--fast` | | `false` | bool | Skip line-level diffs; compute commit counts and modified files rapidly |
 | `--ignore-all-space` | `-w` | `false` | bool | Ignore whitespace changes when diffing lines (equivalent to `git log -w`; commits with only whitespace changes are skipped; with `--fast`, Git still inspects blob contents) |
+| `--min-percent` | | `0` | float | Exclude entries below this percentage (`0`–`100`; evaluated against commit involvement rate with `--sort commits` or churn share otherwise) before `--top`. |
+| `--min-lines` | | `0` | int | Exclude entries with churn (`Added + Deleted`) below this many lines (`>= 0`) before `--top`. |
 | `--percent` | | `false` | bool | Display percentage column (commit involvement rate or churn share) |
 | `--graph` | | `false` | bool | Display visual proportional bar graph |
 | `--stat` | | `false` | bool | Enable both `--percent` and `--graph` columns |
@@ -412,7 +416,7 @@ git-dirstat -i [OPTIONS] [<commit> [<commit>] | <range>] [-- <target-path>]
 
 #### Options
 
-`git-dirstat tui` supports the common options defined in §4 except `--format` (`-f`), `--tree`, `--interactive` (`-i`), and `--version` (`-v`).
+`git-dirstat tui` supports the common options defined in §4 except `--format` (`-f`), `--tree`, `--interactive` (`-i`), `--min-percent`, `--min-lines`, and `--version` (`-v`). Interactive threshold filtering is controlled via the `t` key inside the TUI (passing `--min-percent` / `--min-lines` alongside `git-dirstat -i` validates the flags on the root command but ignores them in TUI mode, matching `--format` / `--tree`).
 
 #### Terminal Requirement & Error Handling
 

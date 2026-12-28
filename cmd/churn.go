@@ -32,6 +32,8 @@ func NewChurnCommand() *cobra.Command {
 	var firstParentFlag bool
 	var fastFlag bool
 	var ignoreWhitespaceFlag bool
+	var minPercentFlag float64
+	var minLinesFlag int
 	var noColorFlag bool
 	var percentFlag bool
 	var graphFlag bool
@@ -98,6 +100,8 @@ Examples:
 				Since:       sinceStr,
 				Until:       untilStr,
 				CommitRange: cfg.CommitRange,
+				MinPercent:  cfg.MinPercent,
+				MinLines:    cfg.MinLines,
 			})
 			if err != nil {
 				return err
@@ -164,6 +168,8 @@ Examples:
 	flags.BoolVar(&firstParentFlag, "first-parent", false, "follow only the first parent commit upon seeing a merge commit")
 	flags.BoolVar(&fastFlag, "fast", false, "skip line diff calculations and count commit frequencies and touched files quickly")
 	flags.BoolVarP(&ignoreWhitespaceFlag, "ignore-all-space", "w", false, "ignore whitespace changes when diffing lines (equivalent to git log -w)")
+	flags.Float64Var(&minPercentFlag, "min-percent", 0, "exclude entries below this percentage (0-100; uses commit rate with --sort commits, churn share otherwise)")
+	flags.IntVar(&minLinesFlag, "min-lines", 0, "exclude entries with churn (added + deleted) below this many lines")
 	flags.BoolVar(&noColorFlag, "no-color", false, "disable colored output")
 	flags.BoolVar(&percentFlag, "percent", false, "show percent column")
 	flags.BoolVar(&graphFlag, "graph", false, "show visual bar graph")
@@ -228,6 +234,10 @@ func parseAndValidateChurn(cmd *cobra.Command, args []string) (*model.ChurnConfi
 	firstParent, _ := cmd.Flags().GetBool("first-parent")
 	fast, _ := cmd.Flags().GetBool("fast")
 	ignoreWhitespace, _ := cmd.Flags().GetBool("ignore-all-space")
+	minPercent, minLines, err := parseThresholdFlags(cmd)
+	if err != nil {
+		return nil, err
+	}
 
 	sinceStr, _ := cmd.Flags().GetString("since")
 	var sinceTime *time.Time
@@ -316,6 +326,8 @@ func parseAndValidateChurn(cmd *cobra.Command, args []string) (*model.ChurnConfi
 		FirstParent:      firstParent,
 		Fast:             fast,
 		IgnoreWhitespace: ignoreWhitespace,
+		MinPercent:       minPercent,
+		MinLines:         minLines,
 		ShowPercent:      percent,
 		ShowGraph:        graph,
 		NoColor:          noColor,

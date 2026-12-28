@@ -1,6 +1,7 @@
 package test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,4 +156,114 @@ func TestE2E_TreeView_IgnoreAllSpace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestE2E_TreeView_ThresholdFilter(t *testing.T) {
+	t.Parallel()
+	dir := setupTestRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+
+	numberedLines := func(prefix string, n int) string {
+		var b strings.Builder
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&b, "%s-%d\n", prefix, i)
+		}
+		return b.String()
+	}
+	writeBytes := func(rel string, data []byte) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	writeBytes("keep/sub/main.go", []byte(numberedLines("old-main", 20)))
+	writeBytes("mid/file.go", []byte(numberedLines("old-mid", 10)))
+	runTestGit(t, dir, "add", "-A")
+	runTestGit(t, dir, "commit", "-m", "base")
+	c1 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	writeBytes("keep/sub/main.go", []byte(numberedLines("new-main", 40)))     // +40 -20 = 60 (60.0%)
+	writeBytes("keep/sub/minor.go", []byte(numberedLines("minor", 2)))        // +2  -0  = 2  (2.0%)
+	writeBytes("prune/deep/nested/tiny.go", []byte(numberedLines("tiny", 8))) // +8  -0  = 8  (8.0%)
+	writeBytes("mid/file.go", []byte(numberedLines("new-mid", 20)))           // +20 -10 = 30 (30.0%)
+	writeBytes("bin/data.bin", []byte{0x00, 0x01, 0x02, 0x00})                // binary: +0 -0 = 0
+	runTestGit(t, dir, "add", "-A")
+	runTestGit(t, dir, "commit", "-m", "changes")
+	c2 := runTestGit(t, dir, "rev-parse", "HEAD")
+	rangeArg := c1 + ".." + c2
+	wantSummary := "Files: 5  Added: +70  Deleted: -30  Net: +40"
+
+	t.Run("tree_min_percent_prunes_empty_nested_dirs_and_preserves_summary", func(t *testing.T) {
+		out, err := runCmdInDir(dir, rangeArg, "--tree", "--no-color", "-d", "4", "--percent", "--min-percent", "10")
+		if err != nil {
+			t.Fatalf("tree --min-percent failed: %v\nOutput: %s", err, out)
+		}
+		if !strings.Contains(out, wantSummary) {
+			t.Errorf("missing preserved summary %q:\n%s", wantSummary, out)
+		}
+		for _, want := range []string{"keep/", "sub/", "main.go", "mid/", "file.go"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing surviving node %q:\n%s", want, out)
+			}
+		}
+		for _, pruned := range []string{"minor.go", "prune/", "deep/", "nested/", "tiny.go", "bin/", "data.bin"} {
+			if strings.Contains(out, pruned) {
+				t.Errorf("expected %q to be pruned:\n%s", pruned, out)
+			}
+		}
+		// Parent directory keep/ retains its original rolled-up stats (2 files, +42/-20, +22, 62.0%).
+		foundKeep := false
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "keep/") {
+				foundKeep = true
+				fields := strings.Fields(line)
+				if len(fields) < 7 || fields[2] != "2" || fields[3] != "42" || fields[4] != "20" || fields[5] != "+22" || fields[6] != "62.0%" {
+					t.Errorf("keep/ row expected Files=2 Added=42 Deleted=20 Net=+22 Percent=62.0%%, got %q (fields=%v)\n%s", line, fields, out)
+				}
+			}
+		}
+		if !foundKeep {
+			t.Errorf("missing keep/ row:\n%s", out)
+		}
+	})
+
+	t.Run("tree_min_lines_prunes_small_and_binary", func(t *testing.T) {
+		out, err := runCmdInDir(dir, rangeArg, "--tree", "--no-color", "-d", "4", "--min-lines", "20")
+		if err != nil {
+			t.Fatalf("tree --min-lines failed: %v\nOutput: %s", err, out)
+		}
+		if !strings.Contains(out, wantSummary) {
+			t.Errorf("missing preserved summary %q:\n%s", wantSummary, out)
+		}
+		for _, want := range []string{"keep/", "sub/", "main.go", "mid/", "file.go"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing surviving node %q:\n%s", want, out)
+			}
+		}
+		for _, pruned := range []string{"minor.go", "prune/", "deep/", "nested/", "tiny.go", "bin/", "data.bin"} {
+			if strings.Contains(out, pruned) {
+				t.Errorf("expected %q to be pruned:\n%s", pruned, out)
+			}
+		}
+	})
+
+	t.Run("tree_all_filtered_preserves_summary_header", func(t *testing.T) {
+		out, err := runCmdInDir(dir, rangeArg, "--tree", "--no-color", "-d", "4", "--min-percent", "90")
+		if err != nil {
+			t.Fatalf("tree all-filtered failed: %v\nOutput: %s", err, out)
+		}
+		if !strings.Contains(out, "Target: .") || !strings.Contains(out, wantSummary) {
+			t.Errorf("missing target or preserved summary:\n%s", out)
+		}
+		for _, pruned := range []string{"keep/", "mid/", "prune/", "bin/"} {
+			if strings.Contains(out, pruned) {
+				t.Errorf("expected all children pruned, found %q:\n%s", pruned, out)
+			}
+		}
+	})
 }

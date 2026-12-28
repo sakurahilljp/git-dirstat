@@ -196,8 +196,24 @@ func (t *TreeAggregator) Result() (*model.TreeReport, error) {
 func (t *TreeAggregator) convertAndSort(in *internalTreeNode, totalChanges int) *model.TreeNode {
 	percent := 0.0
 	nodeChanges := in.added + in.deleted
+	thresholdActive := t.opts.MinPercent > 0 || t.opts.MinLines > 0
+	if thresholdActive && !in.isDir {
+		if !passesThreshold(nodeChanges, totalChanges, nodeChanges, t.opts.MinPercent, t.opts.MinLines) {
+			return nil
+		}
+	}
 	if totalChanges > 0 {
 		percent = math.Round((float64(nodeChanges)/float64(totalChanges))*1000) / 10
+	}
+
+	var children []*model.TreeNode
+	for _, childIn := range in.children {
+		if child := t.convertAndSort(childIn, totalChanges); child != nil {
+			children = append(children, child)
+		}
+	}
+	if thresholdActive && in.isDir && in.depth > 0 && len(children) == 0 {
+		return nil
 	}
 
 	out := &model.TreeNode{
@@ -219,11 +235,6 @@ func (t *TreeAggregator) convertAndSort(in *internalTreeNode, totalChanges int) 
 	if in.depth == 0 {
 		// Root is always expanded
 		out.Expanded = true
-	}
-
-	var children []*model.TreeNode
-	for _, childIn := range in.children {
-		children = append(children, t.convertAndSort(childIn, totalChanges))
 	}
 
 	sortTreeNodes(children, t.opts.Sort, t.opts.Reverse)

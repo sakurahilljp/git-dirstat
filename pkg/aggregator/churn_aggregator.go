@@ -23,6 +23,8 @@ type ChurnAggregatorOptions struct {
 	Since       string
 	Until       string
 	CommitRange string
+	MinPercent  float64
+	MinLines    int
 }
 
 type churnBucketAccumulator struct {
@@ -141,15 +143,26 @@ func (c *ChurnAggregator) Result() (*model.ChurnReport, error) {
 		churn := b.added + b.deleted
 		commitsCount := len(b.commits)
 
-		var percent float64
+		var (
+			percent      float64
+			percentVal   int
+			percentTotal int
+		)
 		if c.opts.Sort == model.SortCommits {
+			percentVal = commitsCount
+			percentTotal = totalCommitsCount
 			if totalCommitsCount > 0 {
 				percent = math.Round((float64(commitsCount)/float64(totalCommitsCount)*100)*10) / 10
 			}
 		} else {
+			percentVal = churn
+			percentTotal = totalChurn
 			if totalChurn > 0 {
 				percent = math.Round((float64(churn)/float64(totalChurn)*100)*10) / 10
 			}
+		}
+		if !passesThreshold(percentVal, percentTotal, churn, c.opts.MinPercent, c.opts.MinLines) {
+			continue
 		}
 
 		entries = append(entries, model.ChurnEntry{

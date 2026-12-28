@@ -186,3 +186,37 @@ func TestTUICommand_IgnoreAllSpaceFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestTUICommand_NoThresholdFlags(t *testing.T) {
+	cmd := NewTUICommand()
+	for _, name := range []string{"min-percent", "min-lines"} {
+		if cmd.Flags().Lookup(name) != nil {
+			t.Errorf("tui command should not define --%s flag", name)
+		}
+		if err := cmd.ParseFlags([]string{"--" + name, "5"}); err == nil {
+			t.Errorf("tui ParseFlags(--%s 5) expected unknown flag error, got nil", name)
+		} else if !strings.Contains(err.Error(), "unknown flag: --"+name) {
+			t.Errorf("tui ParseFlags(--%s 5) error = %q, want unknown flag", name, err.Error())
+		}
+	}
+
+	var helpBuf bytes.Buffer
+	helpRoot := NewRootCommand()
+	helpRoot.SetOut(&helpBuf)
+	helpRoot.SetArgs([]string{"tui", "--help"})
+	if err := helpRoot.Execute(); err != nil {
+		t.Fatalf("tui --help failed: %v", err)
+	}
+	if strings.Contains(helpBuf.String(), "--min-percent") || strings.Contains(helpBuf.String(), "--min-lines") {
+		t.Errorf("tui help should not advertise threshold flags:\n%s", helpBuf.String())
+	}
+
+	fresh := NewTUICommand()
+	cfg, err := ParseAndValidate(fresh, nil)
+	if err != nil {
+		t.Fatalf("ParseAndValidate on tui failed: %v", err)
+	}
+	if cfg.MinPercent != 0 || cfg.MinLines != 0 {
+		t.Errorf("got MinPercent=%v MinLines=%d, want 0/0", cfg.MinPercent, cfg.MinLines)
+	}
+}

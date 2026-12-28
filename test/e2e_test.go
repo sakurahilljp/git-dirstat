@@ -1241,3 +1241,187 @@ func TestE2E_IgnoreAllSpace(t *testing.T) {
 		}
 	})
 }
+
+func TestE2E_ThresholdFilter(t *testing.T) {
+	t.Parallel()
+	dir := setupTestRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+
+	numberedLines := func(prefix string, n int) string {
+		var b strings.Builder
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&b, "%s-%d\n", prefix, i)
+		}
+		return b.String()
+	}
+	writeBytes := func(rel string, data []byte) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	writeBytes("large/app.go", []byte(numberedLines("old-large", 20)))
+	writeBytes("mid/lib.go", []byte(numberedLines("old-mid", 20)))
+	writeBytes("tiny/util.go", []byte(numberedLines("old-tiny", 3)))
+	runTestGit(t, dir, "add", "-A")
+	runTestGit(t, dir, "commit", "-m", "base")
+	c1 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	writeBytes("large/app.go", []byte(numberedLines("new-large", 40))) // +40 -20 = 60 (60.0%)
+	writeBytes("mid/lib.go", []byte(numberedLines("new-mid", 10)))     // +10 -20 = 30 (30.0%)
+	writeBytes("tiny/util.go", []byte(numberedLines("new-tiny", 7)))   // +7  -3  = 10 (10.0%)
+	writeBytes("bin/asset.bin", []byte{0x00, 0x01, 0x02, 0x03, 0x00})  // binary: +0 -0 = 0 (0.0%)
+	runTestGit(t, dir, "add", "-A")
+	runTestGit(t, dir, "commit", "-m", "changes")
+	c2 := runTestGit(t, dir, "rev-parse", "HEAD")
+	rangeArg := c1 + ".." + c2
+	wantSummary := model.Summary{TotalFiles: 4, TotalAdded: 57, TotalDeleted: 43, Net: 14}
+
+	runJSON := func(t *testing.T, args ...string) (string, model.Report) {
+		t.Helper()
+		out, err := runCmdInDir(dir, args...)
+		if err != nil {
+			t.Fatalf("args %v failed: %v\nOutput: %s", args, err, out)
+		}
+		var rep model.Report
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("parse json: %v\nOutput: %s", err, out)
+		}
+		return out, rep
+	}
+
+	t.Run("min_percent_json_preserves_summary_and_percent", func(t *testing.T) {
+		_, rep := runJSON(t, rangeArg, "-f", "json", "--sort", "percent", "--min-percent", "30")
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+		if len(rep.Entries) != 2 {
+			t.Fatalf("len(Entries) = %d, want 2 (%+v)", len(rep.Entries), rep.Entries)
+		}
+		if rep.Entries[0].Path != "large/" || rep.Entries[0].Percent != 60.0 {
+			t.Errorf("entry[0] = %+v, want large/ 60.0%%", rep.Entries[0])
+		}
+		if rep.Entries[1].Path != "mid/" || rep.Entries[1].Percent != 30.0 {
+			t.Errorf("entry[1] = %+v, want mid/ 30.0%%", rep.Entries[1])
+		}
+	})
+
+	t.Run("min_lines_json_uses_added_plus_deleted", func(t *testing.T) {
+		_, rep := runJSON(t, rangeArg, "-f", "json", "--sort", "percent", "--min-lines", "25")
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+		if len(rep.Entries) != 2 || rep.Entries[0].Path != "large/" || rep.Entries[1].Path != "mid/" {
+			t.Fatalf("Entries = %+v, want [large/ mid/]", rep.Entries)
+		}
+	})
+
+	t.Run("combined_min_percent_and_min_lines_and_logic", func(t *testing.T) {
+		for _, extra := range [][]string{
+			{"--min-percent", "20", "--min-lines", "50"},
+			{"--min-percent", "50", "--min-lines", "20"},
+		} {
+			args := append([]string{rangeArg, "-f", "json"}, extra...)
+			_, rep := runJSON(t, args...)
+			if rep.Summary != wantSummary {
+				t.Errorf("%v: Summary = %+v, want %+v", extra, rep.Summary, wantSummary)
+			}
+			if len(rep.Entries) != 1 || rep.Entries[0].Path != "large/" || rep.Entries[0].Percent != 60.0 {
+				t.Errorf("%v: Entries = %+v, want [large/ 60.0%%]", extra, rep.Entries)
+			}
+		}
+	})
+
+	t.Run("table_and_csv_outputs", func(t *testing.T) {
+		tableOut, err := runCmdInDir(dir, rangeArg, "--no-color", "--percent", "--min-percent", "30")
+		if err != nil {
+			t.Fatalf("table failed: %v\nOutput: %s", err, tableOut)
+		}
+		if !strings.Contains(tableOut, "large/") || !strings.Contains(tableOut, "mid/") || !strings.Contains(tableOut, "60.0%") || !strings.Contains(tableOut, "30.0%") {
+			t.Errorf("table missing surviving entries or percentages:\n%s", tableOut)
+		}
+		if strings.Contains(tableOut, "tiny/") || strings.Contains(tableOut, "bin/") {
+			t.Errorf("table unexpectedly included filtered entries:\n%s", tableOut)
+		}
+		if !strings.Contains(tableOut, "TOTAL") || !strings.Contains(tableOut, "100.0%") || !strings.Contains(tableOut, "57") || !strings.Contains(tableOut, "43") {
+			t.Errorf("table missing unfiltered TOTAL row:\n%s", tableOut)
+		}
+
+		csvOut, err := runCmdInDir(dir, rangeArg, "-f", "csv", "--percent", "--min-lines", "25")
+		if err != nil {
+			t.Fatalf("csv failed: %v\nOutput: %s", err, csvOut)
+		}
+		csvLines := strings.Split(strings.TrimSpace(csvOut), "\n")
+		wantCSV := []string{
+			"path,files,added,deleted,net,percent",
+			"large/,1,40,20,20,60.0",
+			"mid/,1,10,20,-10,30.0",
+		}
+		if strings.Join(csvLines, "\n") != strings.Join(wantCSV, "\n") {
+			t.Errorf("csv output:\n%s\nwant:\n%s", csvOut, strings.Join(wantCSV, "\n"))
+		}
+	})
+
+	t.Run("all_filtered_out_preserves_summary", func(t *testing.T) {
+		rawJSON, rep := runJSON(t, rangeArg, "-f", "json", "--min-percent", "90")
+		if !strings.Contains(rawJSON, `"entries": []`) {
+			t.Errorf("expected empty entries JSON array, got:\n%s", rawJSON)
+		}
+		if rep.Entries == nil || len(rep.Entries) != 0 {
+			t.Errorf("Entries = %#v, want empty non-nil slice", rep.Entries)
+		}
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+
+		tableOut, err := runCmdInDir(dir, rangeArg, "--no-color", "--percent", "--min-lines", "100")
+		if err != nil {
+			t.Fatalf("table all-filtered failed: %v\nOutput: %s", err, tableOut)
+		}
+		for _, excluded := range []string{"large/", "mid/", "tiny/", "bin/"} {
+			if strings.Contains(tableOut, excluded) {
+				t.Errorf("all-filtered table unexpectedly contains %s:\n%s", excluded, tableOut)
+			}
+		}
+		if !strings.Contains(tableOut, "TOTAL") || !strings.Contains(tableOut, "57") || !strings.Contains(tableOut, "43") {
+			t.Errorf("all-filtered table missing unfiltered TOTAL row:\n%s", tableOut)
+		}
+
+		csvOut, err := runCmdInDir(dir, rangeArg, "-f", "csv", "--min-percent", "90")
+		if err != nil {
+			t.Fatalf("csv all-filtered failed: %v\nOutput: %s", err, csvOut)
+		}
+		if strings.TrimSpace(csvOut) != "path,files,added,deleted,net" {
+			t.Errorf("all-filtered csv = %q, want header only", csvOut)
+		}
+	})
+
+	t.Run("invalid_flags_exit_code_2", func(t *testing.T) {
+		binPath := buildTestBinary(t)
+		cases := [][]string{
+			{"--min-percent", "-0.1"},
+			{"--min-percent", "100.1"},
+			{"--min-percent", "NaN"},
+			{"--min-percent", "+Inf"},
+			{"--min-percent", "-Inf"},
+			{"--min-lines", "-1"},
+		}
+		for _, args := range cases {
+			stdout, stderr, code := runBinaryInDir(t, binPath, dir, args...)
+			if code != 2 {
+				t.Errorf("args %v: exit code = %d, want 2 (stdout=%q stderr=%q)", args, code, stdout, stderr)
+			}
+			if stdout != "" {
+				t.Errorf("args %v: expected empty stdout, got %q", args, stdout)
+			}
+			if strings.TrimSpace(stderr) == "" {
+				t.Errorf("args %v: expected non-empty stderr", args)
+			}
+		}
+	})
+}

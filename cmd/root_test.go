@@ -499,3 +499,55 @@ func TestRootCommand_IgnoreAllSpaceFlag(t *testing.T) {
 		t.Errorf("root help missing '-w, --ignore-all-space':\n%s", outBuf.String())
 	}
 }
+
+func TestRootCommand_ThresholdFlags(t *testing.T) {
+	root := NewRootCommand()
+	for _, name := range []string{"min-percent", "min-lines"} {
+		flag := root.Flags().Lookup(name)
+		if flag == nil {
+			t.Fatalf("root command missing --%s flag", name)
+		}
+		if flag.DefValue != "0" {
+			t.Errorf("--%s default value = %q, want %q", name, flag.DefValue, "0")
+		}
+	}
+
+	var outBuf bytes.Buffer
+	root.SetOut(&outBuf)
+	root.SetArgs([]string{"--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("root --help failed: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "--min-percent") || !strings.Contains(outBuf.String(), "--min-lines") {
+		t.Errorf("root help missing threshold flags:\n%s", outBuf.String())
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "min-percent negative", args: []string{"--min-percent", "-0.1"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-percent above 100", args: []string{"--min-percent", "100.1"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-percent NaN", args: []string{"--min-percent", "NaN"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-percent +Inf", args: []string{"--min-percent", "+Inf"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-percent -Inf", args: []string{"--min-percent", "-Inf"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-lines negative", args: []string{"--min-lines", "-1"}, wantErr: "--min-lines must be greater than or equal to 0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewRootCommand()
+			c.SetOut(&bytes.Buffer{})
+			c.SetErr(&bytes.Buffer{})
+			c.SetArgs(tc.args)
+			err := c.Execute()
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+				t.Fatalf("args %v: expected ExitCodeError(2), got %v", tc.args, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("args %v: error %q missing %q", tc.args, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@ package test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -660,6 +661,144 @@ func TestE2E_Churn_IgnoreAllSpace(t *testing.T) {
 			}
 			if e := m["mixed/"]; e.Commits != 2 || e.Added != 0 || e.Deleted != 0 {
 				t.Errorf("fast %s mixed/ = %+v, want commits=2 added=0 deleted=0", flag, e)
+			}
+		}
+	})
+}
+
+func TestE2E_Churn_ThresholdFilter(t *testing.T) {
+	t.Parallel()
+	dir := setupTestRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+
+	numberedLines := func(prefix string, n int) string {
+		var b strings.Builder
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&b, "%s-%d\n", prefix, i)
+		}
+		return b.String()
+	}
+
+	// highcommit/: 3 commits (50.0% of commits), churn 3 (3.0% of churn)
+	_ = commitFile(t, dir, "highcommit/a.go", "v1\n", "hc 1")
+	_ = commitFile(t, dir, "highcommit/a.go", "v1\nv2\n", "hc 2")
+	_ = commitFile(t, dir, "highcommit/a.go", "v1\nv2\nv3\n", "hc 3")
+	// highchurn/: 1 commit (16.7% of commits), churn 90 (90.0% of churn)
+	_ = commitFile(t, dir, "highchurn/b.go", numberedLines("hc-line", 90), "high churn")
+	// mid/: 1 commit (16.7% of commits), churn 7 (7.0% of churn)
+	_ = commitFile(t, dir, "mid/c.go", numberedLines("mid-line", 7), "mid churn")
+	// bin/: 1 binary commit (16.7% of commits), churn 0 (0.0% of churn)
+	binPath := filepath.Join(dir, "bin", "d.bin")
+	if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.WriteFile(binPath, []byte{0x00, 0x01, 0x02, 0x00}, 0o644); err != nil {
+		t.Fatalf("write bin: %v", err)
+	}
+	runTestGit(t, dir, "add", "--", "bin/d.bin")
+	runTestGit(t, dir, "commit", "-m", "binary commit")
+
+	wantSummary := model.ChurnSummary{
+		TotalCommits: 6, TotalFiles: 4, TotalAdded: 100, TotalDeleted: 0, TotalChurn: 100,
+	}
+
+	runJSON := func(t *testing.T, args ...string) (string, model.ChurnReport) {
+		t.Helper()
+		full := append([]string{"churn", "-f", "json"}, args...)
+		out, err := runChurnCmdInDir(dir, full)
+		if err != nil {
+			t.Fatalf("args %v failed: %v\nOutput: %s", full, err, out)
+		}
+		var rep model.ChurnReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("parse churn JSON: %v\nOutput: %s", err, out)
+		}
+		return out, rep
+	}
+
+	t.Run("min_percent_with_sort_commits", func(t *testing.T) {
+		_, rep := runJSON(t, "--sort", "commits", "--min-percent", "40")
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+		if len(rep.Entries) != 1 || rep.Entries[0].Path != "highcommit/" || rep.Entries[0].Percent != 50.0 {
+			t.Errorf("Entries = %+v, want [highcommit/ 50.0%%]", rep.Entries)
+		}
+	})
+
+	t.Run("min_percent_with_sort_churn", func(t *testing.T) {
+		_, rep := runJSON(t, "--sort", "churn", "--min-percent", "40")
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+		if len(rep.Entries) != 1 || rep.Entries[0].Path != "highchurn/" || rep.Entries[0].Percent != 90.0 {
+			t.Errorf("Entries = %+v, want [highchurn/ 90.0%%]", rep.Entries)
+		}
+	})
+
+	t.Run("min_lines_filters_on_churn", func(t *testing.T) {
+		_, rep := runJSON(t, "--sort", "commits", "--min-lines", "5")
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+		if len(rep.Entries) != 2 || rep.Entries[0].Path != "highchurn/" || rep.Entries[1].Path != "mid/" {
+			t.Errorf("Entries = %+v, want [highchurn/ mid/]", rep.Entries)
+		}
+	})
+
+	t.Run("filter_applied_before_top", func(t *testing.T) {
+		_, rep := runJSON(t, "--sort", "commits", "--min-lines", "5", "--top", "1")
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+		if len(rep.Entries) != 1 || rep.Entries[0].Path != "highchurn/" {
+			t.Errorf("Entries = %+v, want [highchurn/]", rep.Entries)
+		}
+	})
+
+	t.Run("combined_min_percent_and_min_lines", func(t *testing.T) {
+		_, rep := runJSON(t, "--sort", "churn", "--min-percent", "5", "--min-lines", "10")
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+		if len(rep.Entries) != 1 || rep.Entries[0].Path != "highchurn/" {
+			t.Errorf("Entries = %+v, want [highchurn/]", rep.Entries)
+		}
+	})
+
+	t.Run("all_filtered_emits_empty_json_array", func(t *testing.T) {
+		raw, rep := runJSON(t, "--sort", "churn", "--min-percent", "95")
+		if !strings.Contains(raw, `"entries": []`) {
+			t.Errorf("expected empty entries array in JSON, got:\n%s", raw)
+		}
+		if rep.Entries == nil || len(rep.Entries) != 0 {
+			t.Errorf("Entries = %#v, want empty non-nil slice", rep.Entries)
+		}
+		if rep.Summary != wantSummary {
+			t.Errorf("Summary = %+v, want %+v", rep.Summary, wantSummary)
+		}
+	})
+
+	t.Run("invalid_flags_exit_code_2", func(t *testing.T) {
+		binPath := buildTestBinary(t)
+		cases := [][]string{
+			{"churn", "--min-percent", "-0.1"},
+			{"churn", "--min-percent", "100.1"},
+			{"churn", "--min-percent", "NaN"},
+			{"churn", "--min-percent", "+Inf"},
+			{"churn", "--min-percent", "-Inf"},
+			{"churn", "--min-lines", "-1"},
+		}
+		for _, args := range cases {
+			stdout, stderr, code := runBinaryInDir(t, binPath, dir, args...)
+			if code != 2 {
+				t.Errorf("args %v: exit code = %d, want 2 (stdout=%q stderr=%q)", args, code, stdout, stderr)
+			}
+			if stdout != "" {
+				t.Errorf("args %v: expected empty stdout, got %q", args, stdout)
+			}
+			if strings.TrimSpace(stderr) == "" {
+				t.Errorf("args %v: expected non-empty stderr", args)
 			}
 		}
 	})

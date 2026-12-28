@@ -296,6 +296,8 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
 | `--exclude-from` | | `[]` | Exclude paths matching `.gitignore`-compatible patterns from file(s). Repeatable. Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | Suppress ANSI color codes in table output. |
 | `--ignore-all-space` | `-w` | `false` | Ignore whitespace changes when diffing lines (equivalent to `git diff -w`). Also supported by `churn` and `tui` (sets initial right-pane Diff state; note `--fast -w` in `churn` still compares blob contents). |
+| `--min-percent` | | `0` | Exclude entries below this change percentage (`0`–`100`). Applied post-aggregation while keeping `TOTAL` and percentages based on the full diff. Supported by flat, `--tree`, and `churn` (uses commit rate with `--sort commits`, churn share otherwise). |
+| `--min-lines` | | `0` | Exclude entries with fewer than this many changed lines (`Added + Deleted`). Applied with AND semantics when combined with `--min-percent`. Supported by flat, `--tree`, and `churn`. |
 | `--version` | `-v` | | Print version information and exit. |
 | `--help` | `-h` | | Print help and usage information. |
 

@@ -1610,3 +1610,126 @@ func TestParseAndValidate_IgnoreAllSpace(t *testing.T) {
 		}
 	})
 }
+
+func TestParseAndValidate_Thresholds(t *testing.T) {
+	t.Run("root command registers flags with default 0", func(t *testing.T) {
+		c := NewRootCommand()
+		for _, name := range []string{"min-percent", "min-lines"} {
+			flag := c.Flags().Lookup(name)
+			if flag == nil {
+				t.Fatalf("root command missing --%s flag", name)
+			}
+			if flag.DefValue != "0" {
+				t.Errorf("--%s default = %q, want %q", name, flag.DefValue, "0")
+			}
+		}
+	})
+
+	t.Run("valid threshold values", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			args        []string
+			wantPercent float64
+			wantLines   int
+		}{
+			{name: "defaults", args: nil, wantPercent: 0, wantLines: 0},
+			{name: "explicit zero", args: []string{"--min-percent", "0", "--min-lines", "0"}, wantPercent: 0, wantLines: 0},
+			{name: "decimal min-percent", args: []string{"--min-percent", "1.14"}, wantPercent: 1.14, wantLines: 0},
+			{name: "max min-percent", args: []string{"--min-percent", "100"}, wantPercent: 100, wantLines: 0},
+			{name: "positive min-lines", args: []string{"--min-lines", "42"}, wantPercent: 0, wantLines: 42},
+			{name: "combined", args: []string{"--min-percent", "5.5", "--min-lines", "10"}, wantPercent: 5.5, wantLines: 10},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewRootCommand()
+				if err := c.ParseFlags(tc.args); err != nil {
+					t.Fatalf("ParseFlags(%v): %v", tc.args, err)
+				}
+				cfg, err := ParseAndValidate(c, c.Flags().Args())
+				if err != nil {
+					t.Fatalf("ParseAndValidate(%v): %v", tc.args, err)
+				}
+				if cfg.MinPercent != tc.wantPercent || cfg.MinLines != tc.wantLines {
+					t.Errorf("got MinPercent=%v MinLines=%d, want %v/%d", cfg.MinPercent, cfg.MinLines, tc.wantPercent, tc.wantLines)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid threshold values return exit code 2", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			args       []string
+			wantSubstr string
+		}{
+			{name: "negative min-percent", args: []string{"--min-percent", "-0.1"}, wantSubstr: "--min-percent must be between 0 and 100"},
+			{name: "min-percent over 100", args: []string{"--min-percent", "100.1"}, wantSubstr: "--min-percent must be between 0 and 100"},
+			{name: "min-percent NaN", args: []string{"--min-percent", "NaN"}, wantSubstr: "--min-percent must be between 0 and 100"},
+			{name: "min-percent +Inf", args: []string{"--min-percent", "+Inf"}, wantSubstr: "--min-percent must be between 0 and 100"},
+			{name: "min-percent -Inf", args: []string{"--min-percent", "-Inf"}, wantSubstr: "--min-percent must be between 0 and 100"},
+			{name: "negative min-lines", args: []string{"--min-lines", "-1"}, wantSubstr: "--min-lines must be greater than or equal to 0"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := NewRootCommand()
+				if err := c.ParseFlags(tc.args); err != nil {
+					t.Fatalf("ParseFlags(%v): %v", tc.args, err)
+				}
+				_, err := ParseAndValidate(c, c.Flags().Args())
+				if err == nil {
+					t.Fatalf("expected ExitCode 2 error for %v, got nil", tc.args)
+				}
+				var exitErr *model.ExitCodeError
+				if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+					t.Fatalf("expected ExitCodeError(2), got %v", err)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Errorf("error %q missing %q", err.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+
+	t.Run("minimal command without threshold flags defaults to 0", func(t *testing.T) {
+		minimal := &cobra.Command{Use: "minimal"}
+		minimal.Flags().IntP("depth", "d", 1, "Depth")
+		minimal.Flags().StringP("sort", "s", "added", "Sort field")
+		if minimal.Flags().Lookup("min-percent") != nil || minimal.Flags().Lookup("min-lines") != nil {
+			t.Fatal("minimal command should not define threshold flags")
+		}
+
+		cfg, err := ParseAndValidate(minimal, nil)
+		if err != nil {
+			t.Fatalf("ParseAndValidate() unexpected error: %v", err)
+		}
+		if cfg.MinPercent != 0 || cfg.MinLines != 0 {
+			t.Errorf("got MinPercent=%v MinLines=%d, want 0/0", cfg.MinPercent, cfg.MinLines)
+		}
+	})
+
+	t.Run("parseThresholdFlags rejects mismatched flag types with exit code 2", func(t *testing.T) {
+		badFloat := &cobra.Command{Use: "bad-float"}
+		badFloat.Flags().String("min-percent", "not-a-float", "")
+		if _, _, err := parseThresholdFlags(badFloat); err == nil {
+			t.Fatal("expected error for wrong min-percent type")
+		} else {
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 2 || !strings.Contains(err.Error(), "invalid --min-percent flag") {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}
+
+		badInt := &cobra.Command{Use: "bad-int"}
+		badInt.Flags().String("min-lines", "not-an-int", "")
+		if _, _, err := parseThresholdFlags(badInt); err == nil {
+			t.Fatal("expected error for wrong min-lines type")
+		} else {
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 2 || !strings.Contains(err.Error(), "invalid --min-lines flag") {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}
+	})
+}

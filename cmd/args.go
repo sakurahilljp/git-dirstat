@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,35 @@ func resolveExcludePatterns(cmd *cobra.Command, repoRoot string, exclude []strin
 	merged = append(merged, patterns...)
 	merged = append(merged, exclude...)
 	return merged, nil
+}
+
+// parseThresholdFlags reads and validates optional --min-percent and --min-lines flags.
+func parseThresholdFlags(cmd *cobra.Command) (float64, int, error) {
+	var minPercent float64
+	if cmd.Flags().Lookup("min-percent") != nil {
+		v, err := cmd.Flags().GetFloat64("min-percent")
+		if err != nil {
+			return 0, 0, model.NewInputError("invalid --min-percent flag: %w", err)
+		}
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+			return 0, 0, model.NewInputError("--min-percent must be between 0 and 100, got %v", v)
+		}
+		minPercent = v
+	}
+
+	var minLines int
+	if cmd.Flags().Lookup("min-lines") != nil {
+		v, err := cmd.Flags().GetInt("min-lines")
+		if err != nil {
+			return 0, 0, model.NewInputError("invalid --min-lines flag: %w", err)
+		}
+		if v < 0 {
+			return 0, 0, model.NewInputError("--min-lines must be greater than or equal to 0, got %d", v)
+		}
+		minLines = v
+	}
+
+	return minPercent, minLines, nil
 }
 
 // ParseAndValidate parses positional arguments and flags from a Cobra command.
@@ -84,6 +114,10 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 	tree, _ := cmd.Flags().GetBool("tree")
 	interactive, _ := cmd.Flags().GetBool("interactive")
 	ignoreWhitespace, _ := cmd.Flags().GetBool("ignore-all-space")
+	minPercent, minLines, err := parseThresholdFlags(cmd)
+	if err != nil {
+		return nil, err
+	}
 	if tree {
 		format = model.FormatTree
 	}
@@ -162,6 +196,8 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 		Tree:             tree,
 		Interactive:      interactive,
 		IgnoreWhitespace: ignoreWhitespace,
+		MinPercent:       minPercent,
+		MinLines:         minLines,
 	}, nil
 }
 

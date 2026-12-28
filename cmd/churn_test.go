@@ -255,3 +255,84 @@ func TestChurnCommand_IgnoreAllSpaceFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestChurnCommand_ThresholdFlags(t *testing.T) {
+	cmd := NewChurnCommand()
+	for _, name := range []string{"min-percent", "min-lines"} {
+		flag := cmd.Flags().Lookup(name)
+		if flag == nil {
+			t.Fatalf("churn command missing --%s flag", name)
+		}
+		if flag.DefValue != "0" {
+			t.Errorf("--%s default value = %q, want %q", name, flag.DefValue, "0")
+		}
+	}
+
+	var helpBuf bytes.Buffer
+	helpRoot := NewRootCommand()
+	helpRoot.SetOut(&helpBuf)
+	helpRoot.SetArgs([]string{"churn", "--help"})
+	if err := helpRoot.Execute(); err != nil {
+		t.Fatalf("churn --help failed: %v", err)
+	}
+	if !strings.Contains(helpBuf.String(), "--min-percent") || !strings.Contains(helpBuf.String(), "--min-lines") {
+		t.Errorf("churn help missing threshold flags:\n%s", helpBuf.String())
+	}
+
+	validCases := []struct {
+		name        string
+		args        []string
+		wantPercent float64
+		wantLines   int
+	}{
+		{name: "defaults", args: nil, wantPercent: 0, wantLines: 0},
+		{name: "explicit zero", args: []string{"--min-percent", "0", "--min-lines", "0"}, wantPercent: 0, wantLines: 0},
+		{name: "decimal min-percent", args: []string{"--min-percent", "1.14"}, wantPercent: 1.14, wantLines: 0},
+		{name: "max min-percent", args: []string{"--min-percent", "100"}, wantPercent: 100, wantLines: 0},
+		{name: "combined", args: []string{"--min-percent", "12.5", "--min-lines", "25"}, wantPercent: 12.5, wantLines: 25},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			c := NewChurnCommand()
+			if err := c.ParseFlags(tc.args); err != nil {
+				t.Fatalf("ParseFlags(%v): %v", tc.args, err)
+			}
+			cfg, err := parseAndValidateChurn(c, c.Flags().Args())
+			if err != nil {
+				t.Fatalf("parseAndValidateChurn(%v): %v", tc.args, err)
+			}
+			if cfg.MinPercent != tc.wantPercent || cfg.MinLines != tc.wantLines {
+				t.Errorf("got MinPercent=%v MinLines=%d, want %v/%d", cfg.MinPercent, cfg.MinLines, tc.wantPercent, tc.wantLines)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "min-percent negative", args: []string{"churn", "--min-percent", "-0.1"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-percent above 100", args: []string{"churn", "--min-percent", "100.1"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-percent NaN", args: []string{"churn", "--min-percent", "NaN"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-percent +Inf", args: []string{"churn", "--min-percent", "+Inf"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-percent -Inf", args: []string{"churn", "--min-percent", "-Inf"}, wantErr: "--min-percent must be between 0 and 100"},
+		{name: "min-lines negative", args: []string{"churn", "--min-lines", "-1"}, wantErr: "--min-lines must be greater than or equal to 0"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			root := NewRootCommand()
+			root.SetOut(&bytes.Buffer{})
+			root.SetErr(&bytes.Buffer{})
+			root.SetArgs(tc.args)
+			err := root.Execute()
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+				t.Fatalf("args %v: expected ExitCodeError(2), got %v", tc.args, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("args %v: error %q missing %q", tc.args, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}

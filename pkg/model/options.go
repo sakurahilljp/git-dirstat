@@ -36,6 +36,8 @@ type Config struct {
 	Tree             bool
 	Interactive      bool
 	IgnoreWhitespace bool
+	MinPercent       float64
+	MinLines         int
 }
 
 // ChurnConfig represents all resolved options for running git-dirstat churn/hotspot.
@@ -55,6 +57,8 @@ type ChurnConfig struct {
 	FirstParent      bool
 	Fast             bool
 	IgnoreWhitespace bool
+	MinPercent       float64
+	MinLines         int
 	ShowPercent      bool
 	ShowGraph        bool
 	NoColor          bool

@@ -4,9 +4,11 @@ import (
 	"errors"
 	"io/fs"
 	"math"
+	"math/big"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/filter"
@@ -22,6 +24,34 @@ type AggregatorOptions struct {
 	Sort       string
 	Reverse    bool
 	Exclude    []string
+	MinPercent float64
+	MinLines   int
+}
+
+func meetsMinPercent(value, total int, minPercent float64) bool {
+	if minPercent <= 0 {
+		return true
+	}
+	if total <= 0 || value <= 0 {
+		return false
+	}
+	var target big.Rat
+	if _, ok := target.SetString(strconv.FormatFloat(minPercent, 'f', -1, 64)); !ok {
+		return float64(value)*100 >= minPercent*float64(total)
+	}
+	target.Quo(&target, big.NewRat(100, 1))
+	lhs := big.NewRat(int64(value), int64(total))
+	return lhs.Cmp(&target) >= 0
+}
+
+func passesThreshold(percentValue, percentTotal, linesValue int, minPercent float64, minLines int) bool {
+	if minPercent > 0 && !meetsMinPercent(percentValue, percentTotal, minPercent) {
+		return false
+	}
+	if minLines > 0 && linesValue < minLines {
+		return false
+	}
+	return true
 }
 
 type bucketAccumulator struct {
@@ -123,6 +153,9 @@ func (s *StreamAggregator) Result() (*model.Report, error) {
 	for _, b := range s.buckets {
 		percent := 0.0
 		entryChanges := b.added + b.deleted
+		if !passesThreshold(entryChanges, totalChanges, entryChanges, s.opts.MinPercent, s.opts.MinLines) {
+			continue
+		}
 		if totalChanges > 0 {
 			percent = math.Round((float64(entryChanges)/float64(totalChanges))*1000) / 10
 		}

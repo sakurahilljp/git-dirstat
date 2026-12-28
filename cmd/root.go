@@ -77,6 +77,8 @@ func NewRootCommand() *cobra.Command {
 	var treeFlag bool
 	var interactiveFlag bool
 	var ignoreWhitespaceFlag bool
+	var minPercentFlag float64
+	var minLinesFlag int
 
 	rootCmd := &cobra.Command{
 		Use:           "git-dirstat [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
@@ -133,6 +135,8 @@ func NewRootCommand() *cobra.Command {
 					Sort:       cfg.Sort,
 					Reverse:    cfg.Reverse,
 					Exclude:    cfg.Exclude,
+					MinPercent: cfg.MinPercent,
+					MinLines:   cfg.MinLines,
 				})
 				if err != nil {
 					return err
@@ -174,6 +178,8 @@ func NewRootCommand() *cobra.Command {
 				Sort:       cfg.Sort,
 				Reverse:    cfg.Reverse,
 				Exclude:    cfg.Exclude,
+				MinPercent: cfg.MinPercent,
+				MinLines:   cfg.MinLines,
 			})
 			if err != nil {
 				return err
@@ -239,6 +245,8 @@ func NewRootCommand() *cobra.Command {
 	rootCmd.Flags().BoolVar(&treeFlag, "tree", false, "Output hierarchical tree view")
 	rootCmd.Flags().BoolVarP(&interactiveFlag, "interactive", "i", false, "Start interactive TUI browser")
 	rootCmd.Flags().BoolVarP(&ignoreWhitespaceFlag, "ignore-all-space", "w", false, "Ignore whitespace changes when diffing lines (equivalent to git diff -w)")
+	rootCmd.Flags().Float64Var(&minPercentFlag, "min-percent", 0, "Exclude entries below this change percentage (0-100)")
+	rootCmd.Flags().IntVar(&minLinesFlag, "min-lines", 0, "Exclude entries with fewer than this many changed lines (added + deleted)")
 
 	rootCmd.AddCommand(NewChurnCommand())
 	rootCmd.AddCommand(NewTUICommand())

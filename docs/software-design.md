@@ -251,11 +251,12 @@ flowchart TD
 - **Key Capabilities**:
   - **Streaming Accumulator (`StreamAggregator`)**:
     - Accumulates metrics on-the-fly via `Consume(model.FileDiff)` with $O(D + F)$ memory complexity ($D$ = unique directory buckets, $F$ = unique changed file paths tracked in deduplication sets), piped directly from `cmd/root.go` without materializing an intermediate `[]model.FileDiff` slice.
+    - Applies optional post-aggregation threshold filtering (`MinPercent`, `MinLines`, AND semantics) via `passesThreshold` / `meetsMinPercent` (exact `big.Rat` decimal comparison) in `Result()` while preserving unfiltered `Summary` totals and per-entry `Percent` values.
     - Backward-compatible `Aggregate(diffs, opts)` delegates to `StreamAggregator`.
   - **Hierarchical Tree Accumulator (`TreeAggregator`)**:
-    - Builds a recursive directory tree (`*model.TreeNode`) representing nested folders with aggregated subtree metrics.
+    - Builds a recursive directory tree (`*model.TreeNode`) representing nested folders with aggregated subtree metrics. When `MinPercent`/`MinLines` are set, filters leaf files and prunes empty non-root directories while preserving `Summary` and parent directory totals (matching TUI `t` behavior).
   - **Code Churn Accumulator (`ChurnAggregator`)**:
-    - Aggregates per-commit touches, tracking commit counts, unique files, and cumulative line churn per directory.
+    - Aggregates per-commit touches, tracking commit counts, unique files, and cumulative line churn per directory. Applies optional `MinPercent` (evaluated against commit rate for `SortCommits` or churn share otherwise) and `MinLines` (against `Churn`) post-aggregation and before `--top`.
   - **Target Normalization & Boundary Check (`NormalizeTarget`)**:
     - Converts CWD-relative target paths to clean repository-root-relative paths with symlink fallback (`evalPathWithMissingTail`) to reconcile symlinked `cwd`/worktree paths against `git rev-parse --show-toplevel` real paths.
     - Discards files outside the target path boundary before aggregation.
