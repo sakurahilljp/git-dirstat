@@ -80,7 +80,7 @@ var (
 	riskMetricStyle = lipgloss.NewStyle().
 			Foreground(colorSecondary)
 
-	// File Change Status Badge Styles (commit drill-down)
+	// File Change Status Badge Styles (main tree, detail pane & commit drill-down)
 	statusAddedStyle = lipgloss.NewStyle().
 				Bold(true).
 				Foreground(colorGreen)

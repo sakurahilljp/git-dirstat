@@ -252,9 +252,15 @@ func (m *AppModel) renderTreePane(width, height int) string {
 			nameStyle = dirStyle
 		}
 
-		segs := make([]styledSegment, 0, 14)
+		segs := make([]styledSegment, 0, 17)
+		segs = append(segs, styledSegment{text: fn.prefix + icon, style: neutral})
+		if !n.IsDir {
+			if badgeSegs := m.statusBadgeSegments(n.Status, n.IsBinary, hl); len(badgeSegs) > 0 {
+				segs = append(segs, badgeSegs...)
+				segs = append(segs, styledSegment{text: " ", style: neutral})
+			}
+		}
 		segs = append(segs,
-			styledSegment{text: fn.prefix + icon, style: neutral},
 			styledSegment{text: sanitizeBlameField(n.Name), style: m.styleForHighlight(nameStyle, hl)},
 			styledSegment{text: fmt.Sprintf(" (%d files, ", n.Files), style: neutral},
 		)
@@ -315,7 +321,11 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 		}
 		lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 	} else {
-		segs := make([]styledSegment, 0, 6)
+		segs := make([]styledSegment, 0, 10)
+		if badgeSegs := m.statusBadgeSegments(curr.Status, curr.IsBinary, rowHighlightNone); len(badgeSegs) > 0 {
+			segs = append(segs, badgeSegs...)
+			segs = append(segs, styledSegment{text: "  "})
+		}
 		segs = append(segs, styledSegment{text: "Diff: "})
 		segs = append(segs, m.diffStatSegments(curr.Added, curr.Deleted, " / ", lipgloss.Style{})...)
 		segs = append(segs,
@@ -375,8 +385,13 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 					r, _ := m.fileRiskByPath(f.Path)
 					lines = append(lines, m.renderDirectoryRiskFileRow(f, r, "", width))
 				} else {
-					segs := make([]styledSegment, 0, 5)
-					segs = append(segs, styledSegment{text: fmt.Sprintf("• %s (", sanitizeBlameField(f.Path))})
+					segs := make([]styledSegment, 0, 9)
+					segs = append(segs, styledSegment{text: "• "})
+					if badgeSegs := m.statusBadgeSegments(f.Status, f.IsBinary, rowHighlightNone); len(badgeSegs) > 0 {
+						segs = append(segs, badgeSegs...)
+						segs = append(segs, styledSegment{text: " "})
+					}
+					segs = append(segs, styledSegment{text: fmt.Sprintf("%s (", sanitizeBlameField(f.Path))})
 					segs = append(segs, m.diffStatSegments(f.Added, f.Deleted, " / ", lipgloss.Style{})...)
 					segs = append(segs, styledSegment{text: ")"})
 					lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))

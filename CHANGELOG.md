@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Displayed `[A]` / `[M]` / `[D]` / `[B]` change-status badges consistently across the main interactive TUI view (reusing `statusBadgeSegments` and commit drill-down styles): file rows in the left-pane `Directory Tree` (preserving `colorSelected` cursor highlight and bolding), the file summary `Diff:` header line in the right pane, `Details / Files` direct file rows, and Risk directory / `Top Risk Files` rows.
+
 ## [0.12.4] - 2026-12-28
 
 ### Added

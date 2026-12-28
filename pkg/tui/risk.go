@@ -275,9 +275,11 @@ func (m *AppModel) collectTopRiskFiles(dir *model.TreeNode) []rankedRiskFile {
 			if r, ok := m.fileRiskByPath(n.Path); ok && r.Level >= model.RiskMedium {
 				out = append(out, rankedRiskFile{
 					diff: model.FileDiff{
-						Path:    n.Path,
-						Added:   n.Added,
-						Deleted: n.Deleted,
+						Path:     n.Path,
+						Added:    n.Added,
+						Deleted:  n.Deleted,
+						IsBinary: n.IsBinary,
+						Status:   n.Status,
 					},
 					risk: r,
 				})
@@ -377,7 +379,11 @@ func (m *AppModel) renderDirectoryRiskFileRow(f model.FileDiff, r model.NodeRisk
 		prefixRendered = prefixPlain
 	}
 
-	tailSegs := make([]styledSegment, 0, 6)
+	tailSegs := make([]styledSegment, 0, 9)
+	if badgeSegs := m.statusBadgeSegments(f.Status, f.IsBinary, rowHighlightNone); len(badgeSegs) > 0 {
+		tailSegs = append(tailSegs, badgeSegs...)
+		tailSegs = append(tailSegs, styledSegment{text: " "})
+	}
 	tailSegs = append(tailSegs, styledSegment{text: displayPath + " ("})
 	tailSegs = append(tailSegs, m.diffStatSegments(f.Added, f.Deleted, " / ", lipgloss.Style{})...)
 	closeText := ")"
