@@ -401,7 +401,6 @@ All error messages are written to standard error (`stderr`).
 - [Tool Specification](docs/git-dirstat-spec.md): Detailed specification and functional requirements.
 - [Exclude Patterns Reference Guide](docs/exclude-patterns-guide.md): `.gitignore`-compatible syntax, evaluation precedence, escaping rules, and examples (Japanese).
 - [Software Design Document](docs/software-design.md) ([日本語版](docs/software-design.ja.md)): Architectural design, package structure, and data flow.
-- [TUI Colored Diff Preview](docs/tui-colored-diff.md): Design record and architecture for on-demand colored diffs in the interactive TUI.
 - [TUI Risk Scoring Guide](docs/tui-risk-guide.md): Risk scoring criteria, thresholds, history window, and directory rollup rules for the interactive TUI (Japanese).
 - [Known Issues](docs/known-issues.md): Known `git` CLI engine behaviors (e.g. binary mode-only WT preview, pre-1973 `approxidate`) and history of resolved `go-git v5` issues (`loose-*.pack`, symlinked CWD, `relativeworktrees`, `--workers`).
 - [Changelog](CHANGELOG.md): History of notable changes.
