@@ -37,6 +37,10 @@ type Options struct {
 	// LogLoader loads commit history for a repository path (root, directory, or file) on demand.
 	// When nil, log view toggling (l/L) is disabled.
 	LogLoader func(ctx context.Context, path string, isDir bool, includeStats bool) (model.PathLog, error)
+	// CommitListLoader optionally loads paginated repository-wide commit history for Commit List mode (C key).
+	// skip specifies the number of leading commits to skip; maxEntries == 0 loads all remaining commits.
+	// When nil, Commit List mode falls back to single-shot LogLoader(".", true, true).
+	CommitListLoader func(ctx context.Context, skip, maxEntries int) (model.PathLog, error)
 	// LogRangeLabel optionally describes the commit-diff log range (e.g. "abc1234..def5678")
 	// shown in the right-pane header when Log view is active.
 	LogRangeLabel string
@@ -192,11 +196,14 @@ type AppModel struct {
 	drillLoadSeq             int
 	leftMode                 leftPaneMode
 	commitListLoading        bool
+	commitListLoadingMore    bool
+	commitListLoadingAll     bool
 	commitListLoaded         bool
 	commitListLoadSeq        int
 	commitListCancel         context.CancelFunc
 	commitListLog            model.PathLog
 	commitListErr            error
+	commitListMoreErr        error
 	commitListCursor         int
 	commitListScroll         int
 	commitListMergeOnly      bool
@@ -386,6 +393,10 @@ func (m *AppModel) hasCommitLoader() bool {
 
 func (m *AppModel) hasLogLoader() bool {
 	return m.opts.LogLoader != nil
+}
+
+func (m *AppModel) hasCommitListLoader() bool {
+	return m.opts.CommitListLoader != nil || m.hasLogLoader()
 }
 
 func (m *AppModel) hasRiskLoader() bool {

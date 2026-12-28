@@ -461,6 +461,10 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 	if logEnabled {
 		hints = append(hints,
 			footerHint{text: "[l/L] Log", priority: 1},
+		)
+	}
+	if m.hasCommitListLoader() {
+		hints = append(hints,
 			footerHint{text: "[C] Commits", priority: 2},
 		)
 	}

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added on-demand pagination and load-all support to TUI Commit List mode (`C` key): initial load stays at 100 commits, and when more commits exist (`Truncated == true`), press `+` to load the next 100 commits or `a` to load all remaining commits from either pane (with inline loading/error/retry status, bottom-row and zero-match filter hints, hash deduplication, preserved cursor/filter state, and safe non-aliasing append that leaves `L` root `logCache` untouched). Added `gitutil.FileLogProvider.LoadPageContext` (with `--skip=<n>` and `maxEntries == 0` unlimited support) and optional `tui.Options.CommitListLoader` (falling back to single-shot `LogLoader(".", true, true)` when nil).
+
 ## [0.12.6] - 2026-12-28
 
 ### Added

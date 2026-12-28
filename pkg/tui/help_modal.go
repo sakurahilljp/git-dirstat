@@ -86,6 +86,7 @@ func helpPageBodyLines(page int) []string {
 		"  L             Toggle detailed commit log (Normal / Blame / Log ⇄ Detail)",
 		"  C             Toggle Directory Tree ⇄ Commit List (left pane)",
 		"  m             Toggle merge-only filter (Commit List mode)",
+		"  +, a          Load next 100 / all remaining commits (Commit List mode)",
 		"  s             Cycle sort (added, deleted, net, percent, files, path;",
 		"                +risk, commits when Risk is ON)",
 		"  p             Toggle percentage column",

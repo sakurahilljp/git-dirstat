@@ -1196,6 +1196,7 @@ func TestCommitList_HelpModalDocumentsCAndM(t *testing.T) {
 	for _, want := range []string{
 		"C             Toggle Directory Tree ⇄ Commit List (left pane)",
 		"m             Toggle merge-only filter (Commit List mode)",
+		"+, a          Load next 100 / all remaining commits (Commit List mode)",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("help modal missing %q:\n%s", want, view)
@@ -1296,6 +1297,742 @@ func TestCommitList_ExitRestartsUncachedCommitDetailLoad(t *testing.T) {
 	}
 	if _, ok := app.commitCache[commitHash]; !ok {
 		t.Errorf("expected commitCache populated for %s after exit", commitHash)
+	}
+}
+
+func TestCommitList_PaginationAndLoadAll_BothPanes(t *testing.T) {
+	all := makeManyCommitListEntries(175)
+	type loadCall struct {
+		skip, maxEntries int
+	}
+
+	t.Run("CommitListLoader-only from left pane", func(t *testing.T) {
+		var calls []loadCall
+		app := NewAppModel(createTestTreeReport(), Options{
+			NoColor: true,
+			CommitListLoader: func(_ context.Context, skip, maxEntries int) (model.PathLog, error) {
+				calls = append(calls, loadCall{skip: skip, maxEntries: maxEntries})
+				if skip >= len(all) {
+					return model.PathLog{Entries: []model.LogEntry{}, HasStats: true, Truncated: false}, nil
+				}
+				end := len(all)
+				truncated := false
+				if maxEntries > 0 && skip+maxEntries < len(all) {
+					end = skip + maxEntries
+					truncated = true
+				}
+				if skip == 100 && maxEntries == 100 {
+					end = 150
+					truncated = true
+				}
+				chunk := make([]model.LogEntry, end-skip)
+				copy(chunk, all[skip:end])
+				return model.PathLog{Entries: chunk, HasStats: true, Truncated: truncated}, nil
+			},
+		})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 180, Height: 30})
+
+		if !app.hasCommitListLoader() {
+			t.Fatalf("expected hasCommitListLoader()=true with CommitListLoader-only")
+		}
+		if f := stripANSI(app.renderFooter()); !strings.Contains(f, "[C] Commits") {
+			t.Errorf("expected [C] Commits hint when only CommitListLoader is set: %q", f)
+		}
+		if app.hasLogLoader() {
+			t.Fatalf("expected hasLogLoader()=false when LogLoader is nil")
+		}
+
+		// Enter Commit List -> initial load requests (0, 100).
+		_, initCmd := app.Update(keyRune('C'))
+		drainCmd(app, initCmd)
+		if app.leftMode != leftPaneCommits || !app.commitListLoaded || len(app.commitListLog.Entries) != 100 || !app.commitListLog.Truncated {
+			t.Fatalf("unexpected state after initial load: mode=%v loaded=%v len=%d truncated=%v",
+				app.leftMode, app.commitListLoaded, len(app.commitListLog.Entries), app.commitListLog.Truncated)
+		}
+		if len(calls) != 1 || calls[0] != (loadCall{skip: 0, maxEntries: commitListPageSize}) {
+			t.Fatalf("unexpected initial call: %+v", calls)
+		}
+		if note, _, ok := app.commitListMoreStatusLine(); !ok || note != "  ... (showing 100; [+] Load 100 more, [a] Load all)" {
+			t.Errorf("unexpected status line after page 0: ok=%v note=%q", ok, note)
+		}
+		footer0 := stripANSI(app.renderCommitListFooter())
+		for _, want := range []string{"Latest 100", "[+] +100", "[a] All"} {
+			if !strings.Contains(footer0, want) {
+				t.Errorf("footer missing %q: %q", want, footer0)
+			}
+		}
+
+		// Press '+' from left pane -> requests (100, 100), appends to 150.
+		_, moreCmd := app.Update(keyRune('+'))
+		drainCmd(app, moreCmd)
+		if len(calls) != 2 || calls[1] != (loadCall{skip: 100, maxEntries: commitListPageSize}) {
+			t.Fatalf("unexpected '+' call: %+v", calls)
+		}
+		if len(app.commitListLog.Entries) != 150 || !app.commitListLog.Truncated {
+			t.Fatalf("after '+': len=%d truncated=%v, want 150/true", len(app.commitListLog.Entries), app.commitListLog.Truncated)
+		}
+
+		// Press 'a' from left pane -> requests (150, 0), appends remaining 25, clears Truncated.
+		_, allCmd := app.Update(keyRune('a'))
+		drainCmd(app, allCmd)
+		if len(calls) != 3 || calls[2] != (loadCall{skip: 150, maxEntries: 0}) {
+			t.Fatalf("unexpected 'a' call: %+v", calls)
+		}
+		if len(app.commitListLog.Entries) != 175 || app.commitListLog.Truncated {
+			t.Fatalf("after 'a': len=%d truncated=%v, want 175/false", len(app.commitListLog.Entries), app.commitListLog.Truncated)
+		}
+		if app.canLoadMoreCommits() {
+			t.Errorf("expected canLoadMoreCommits()=false after Truncated cleared")
+		}
+		if _, _, ok := app.commitListMoreStatusLine(); ok {
+			t.Errorf("expected no more-status line after Truncated cleared")
+		}
+		footerDone := stripANSI(app.renderCommitListFooter())
+		for _, unwanted := range []string{"[+] +100", "[a] All", "Latest 175"} {
+			if strings.Contains(footerDone, unwanted) {
+				t.Errorf("footer should not contain %q after load-all: %q", unwanted, footerDone)
+			}
+		}
+
+		// Pressing '+' or 'a' after Truncated=false is a no-op.
+		if _, cmd := app.Update(keyRune('+')); cmd != nil {
+			t.Errorf("expected nil cmd pressing '+' when Truncated=false")
+		}
+		if _, cmd := app.Update(keyRune('a')); cmd != nil {
+			t.Errorf("expected nil cmd pressing 'a' when Truncated=false")
+		}
+		if len(calls) != 3 {
+			t.Errorf("expected no extra loader calls after load-all, got %+v", calls)
+		}
+
+		// Root logCache retains only the initial page 0 snapshot.
+		cached, ok := app.logCache[commitListRootLogKey]
+		if !ok || len(cached.log.Entries) != 100 || !cached.log.Truncated {
+			t.Errorf("logCache[root] unexpectedly modified: ok=%v len=%d truncated=%v",
+				ok, len(cached.log.Entries), cached.log.Truncated)
+		}
+
+		// Tree-mode per-path log ('l'/'L') stays disabled when LogLoader is nil.
+		_, _ = app.Update(keyRune('C'))
+		if _, lCmd := app.Update(keyRune('l')); lCmd != nil || app.logMode != logModeNone {
+			t.Errorf("expected 'l' disabled with LogLoader=nil, got cmd=%v logMode=%v", lCmd, app.logMode)
+		}
+	})
+
+	t.Run("from right pane (focusDetail)", func(t *testing.T) {
+		var calls []loadCall
+		app := NewAppModel(createTestTreeReport(), Options{
+			NoColor: true,
+			CommitListLoader: func(_ context.Context, skip, maxEntries int) (model.PathLog, error) {
+				calls = append(calls, loadCall{skip: skip, maxEntries: maxEntries})
+				switch skip {
+				case 0:
+					chunk := append([]model.LogEntry(nil), all[:100]...)
+					return model.PathLog{Entries: chunk, HasStats: true, Truncated: true}, nil
+				case 100:
+					if maxEntries == 100 {
+						chunk := append([]model.LogEntry(nil), all[100:150]...)
+						return model.PathLog{Entries: chunk, HasStats: true, Truncated: true}, nil
+					}
+					chunk := append([]model.LogEntry(nil), all[100:]...)
+					return model.PathLog{Entries: chunk, HasStats: true, Truncated: false}, nil
+				default:
+					chunk := append([]model.LogEntry(nil), all[skip:]...)
+					return model.PathLog{Entries: chunk, HasStats: true, Truncated: false}, nil
+				}
+			},
+		})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 180, Height: 30})
+		drainCmd(app, mustCmd(t)(app.Update(keyRune('C'))))
+
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+		if app.focus != focusDetail {
+			t.Fatalf("expected focusDetail after Tab")
+		}
+
+		// '+' from right pane.
+		_, moreCmd := app.Update(keyRune('+'))
+		drainCmd(app, moreCmd)
+		if len(calls) != 2 || calls[1] != (loadCall{skip: 100, maxEntries: 100}) {
+			t.Fatalf("unexpected '+' call from right pane: %+v", calls)
+		}
+		if len(app.commitListLog.Entries) != 150 || !app.commitListLog.Truncated {
+			t.Fatalf("after right-pane '+': len=%d truncated=%v, want 150/true", len(app.commitListLog.Entries), app.commitListLog.Truncated)
+		}
+
+		// 'a' from right pane.
+		_, allCmd := app.Update(keyRune('a'))
+		drainCmd(app, allCmd)
+		if len(calls) != 3 || calls[2] != (loadCall{skip: 150, maxEntries: 0}) {
+			t.Fatalf("unexpected 'a' call from right pane: %+v", calls)
+		}
+		if len(app.commitListLog.Entries) != 175 || app.commitListLog.Truncated {
+			t.Fatalf("after right-pane 'a': len=%d truncated=%v, want 175/false", len(app.commitListLog.Entries), app.commitListLog.Truncated)
+		}
+	})
+}
+
+func TestCommitList_LegacyLogLoaderOnlyNoPagination(t *testing.T) {
+	entries := makeCommitListSampleEntries()
+	logCalls := 0
+	app := newCommitListTestApp(
+		true, 180, 30,
+		func(_ context.Context, _ string, _ bool, _ bool) (model.PathLog, error) {
+			logCalls++
+			return model.PathLog{Entries: entries, HasStats: true, Truncated: true}, nil
+		},
+		nil,
+	)
+	drainCmd(app, mustCmd(t)(app.Update(keyRune('C'))))
+
+	if app.canLoadMoreCommits() {
+		t.Errorf("expected canLoadMoreCommits()=false for legacy LogLoader-only mode")
+	}
+	view := app.View()
+	if !strings.Contains(view, "... (showing latest 3 commits)") {
+		t.Errorf("expected legacy truncation message:\n%s", view)
+	}
+	footer := stripANSI(app.renderCommitListFooter())
+	for _, unwanted := range []string{"[+] +100", "[a] All"} {
+		if strings.Contains(footer, unwanted) {
+			t.Errorf("legacy footer must omit %q: %q", unwanted, footer)
+		}
+	}
+
+	// '+' and 'a' are no-ops in both left and right focus.
+	for _, key := range []rune{'+', 'a'} {
+		if _, cmd := app.Update(keyRune(key)); cmd != nil {
+			t.Errorf("expected nil cmd for %q in left pane without CommitListLoader", key)
+		}
+	}
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	for _, key := range []rune{'+', 'a'} {
+		if _, cmd := app.Update(keyRune(key)); cmd != nil {
+			t.Errorf("expected nil cmd for %q in right pane without CommitListLoader", key)
+		}
+	}
+	if logCalls != 1 {
+		t.Errorf("expected LogLoader called only once, got %d", logCalls)
+	}
+}
+
+func TestCommitList_AppendDedupAndNoCacheSliceAliasing(t *testing.T) {
+	sample := makeManyCommitListEntries(5)
+	// Allocate backing array with spare capacity and place a sentinel in slot 2.
+	backing := make([]model.LogEntry, 2, 8)
+	copy(backing, sample[:2])
+	sentinel := model.LogEntry{Hash: "SENTINEL_HASH", ShortHash: "SENTINE", Subject: "DO NOT OVERWRITE"}
+	backing[:cap(backing)][2] = sentinel
+
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitListLoader: func(_ context.Context, skip, maxEntries int) (model.PathLog, error) {
+			return model.PathLog{
+				Entries: []model.LogEntry{
+					sample[0], // exact duplicate
+					{
+						Hash:      "  " + sample[1].Hash + "  ", // whitespace-padded duplicate
+						ShortHash: sample[1].ShortHash,
+						Subject:   "padded dup",
+					},
+					sample[2], // new
+					{Hash: "", Subject: "empty hash 1"},
+					{Hash: "   ", Subject: "empty hash 2"},
+					sample[3], // new
+				},
+				HasStats:  true,
+				Truncated: false,
+			}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+	app.logCache[commitListRootLogKey] = logCacheEntry{
+		log: model.PathLog{
+			Path:      "",
+			IsDir:     true,
+			HasStats:  true,
+			Entries:   backing,
+			Truncated: true,
+		},
+	}
+
+	// Entering Commit List serves page 0 directly from logCache (sharing slice header initially).
+	_, enterCmd := app.Update(keyRune('C'))
+	drainCmd(app, enterCmd)
+	if len(app.commitListLog.Entries) != 2 || !app.commitListLog.Truncated {
+		t.Fatalf("unexpected cached page 0 state: len=%d truncated=%v", len(app.commitListLog.Entries), app.commitListLog.Truncated)
+	}
+
+	// Append page 1 with duplicates + new entries.
+	_, moreCmd := app.Update(keyRune('+'))
+	drainCmd(app, moreCmd)
+
+	wantSubjects := []string{
+		sample[0].Subject,
+		sample[1].Subject,
+		sample[2].Subject,
+		"empty hash 1",
+		"empty hash 2",
+		sample[3].Subject,
+	}
+	if len(app.commitListLog.Entries) != len(wantSubjects) {
+		t.Fatalf("got %d entries, want %d: %+v", len(app.commitListLog.Entries), len(wantSubjects), app.commitListLog.Entries)
+	}
+	for i, want := range wantSubjects {
+		if app.commitListLog.Entries[i].Subject != want {
+			t.Errorf("entry[%d].Subject = %q, want %q", i, app.commitListLog.Entries[i].Subject, want)
+		}
+	}
+	if app.commitListLog.Truncated {
+		t.Errorf("expected Truncated=false after append")
+	}
+
+	// Cached slice length, Truncated flag, AND spare-capacity backing array must be completely untouched.
+	cached := app.logCache[commitListRootLogKey].log
+	if len(cached.Entries) != 2 || !cached.Truncated {
+		t.Errorf("logCache[root] mutated: len=%d truncated=%v, want 2/true", len(cached.Entries), cached.Truncated)
+	}
+	if got := backing[:cap(backing)][2]; got != sentinel {
+		t.Errorf("logCache backing array spare slot mutated: got %+v, want sentinel %+v", got, sentinel)
+	}
+	if cached.Entries[0].Hash != sample[0].Hash || cached.Entries[1].Hash != sample[1].Hash {
+		t.Errorf("logCache existing entries mutated: %+v", cached.Entries)
+	}
+}
+
+func TestCommitList_AppendPreservesFilterMergeCursorAndZeroMatchHint(t *testing.T) {
+	page0 := makeManyCommitListEntries(10)
+	for i := range page0 {
+		page0[i].Subject = fmt.Sprintf("alpha commit %02d", i)
+		page0[i].Message = page0[i].Subject
+	}
+	// Merges in page0: indices 0 and 5.
+	page1 := makeManyCommitListEntries(4)
+	for i := range page1 {
+		idx := 10 + i
+		hash := fmt.Sprintf("%040x", idx+1)
+		page1[i].Hash = hash
+		page1[i].ShortHash = hash[:7]
+		page1[i].Subject = fmt.Sprintf("alpha commit %02d", idx)
+		page1[i].Message = page1[i].Subject
+		page1[i].IsMerge = i == 0 // index 10 is a merge
+	}
+	page2 := []model.LogEntry{
+		{
+			Hash:        "ffffffffffffffffffffffffffffffffffffffff",
+			ShortHash:   "fffffff",
+			AuthorName:  "Zed",
+			Subject:     "needle zzz-late-match",
+			Message:     "needle zzz-late-match",
+			StatsLoaded: true,
+			IsMerge:     true,
+		},
+	}
+
+	step := 0
+	var previewed []string
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitListLoader: func(_ context.Context, skip, maxEntries int) (model.PathLog, error) {
+			step++
+			switch step {
+			case 1:
+				return model.PathLog{Entries: page0, HasStats: true, Truncated: true}, nil
+			case 2:
+				return model.PathLog{Entries: page1, HasStats: true, Truncated: true}, nil
+			default:
+				return model.PathLog{Entries: page2, HasStats: true, Truncated: false}, nil
+			}
+		},
+		CommitFilesLoader: func(_ context.Context, hash string) (model.CommitFilesReport, error) {
+			previewed = append(previewed, hash)
+			return makeDrillReport(hash, true, 2, false), nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 200, Height: 24})
+	drainCmd(app, mustCmd(t)(app.Update(keyRune('C'))))
+
+	// Activate merge-only + filter, move cursor to second match (page0[5]), and scroll detail pane.
+	_, _ = app.Update(keyRune('m'))
+	_, _ = app.Update(keyRune('/'))
+	_ = typeRunes(app, "alpha")
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	drainCmd(app, mustCmd(t)(app.Update(keyRune('j'))))
+	app.commitListDetailScroll = 3
+
+	selectedBefore, ok := app.selectedCommitListEntry()
+	if !ok || selectedBefore.Hash != page0[5].Hash {
+		t.Fatalf("expected cursor on page0[5], got ok=%v entry=%+v", ok, selectedBefore)
+	}
+
+	// Append page 1 -> filter, merge-only, cursor (prevHash), and detail scroll preserved.
+	drainCmd(app, mustCmd(t)(app.Update(keyRune('+'))))
+	if app.commitListFilterQuery != "alpha" || !app.commitListMergeOnly {
+		t.Fatalf("filter/merge-only lost after append: filter=%q merge=%v", app.commitListFilterQuery, app.commitListMergeOnly)
+	}
+	if len(app.commitListFiltered) != 3 {
+		t.Fatalf("expected 3 filtered merge commits after append, got %d", len(app.commitListFiltered))
+	}
+	selectedAfter, ok := app.selectedCommitListEntry()
+	if !ok || selectedAfter.Hash != page0[5].Hash || app.commitListCursor != 1 {
+		t.Fatalf("cursor not preserved after append: ok=%v idx=%d hash=%s, want idx=1 hash=%s",
+			ok, app.commitListCursor, selectedAfter.Hash, page0[5].Hash)
+	}
+	if app.commitListDetailScroll != 3 {
+		t.Errorf("expected commitListDetailScroll preserved at 3, got %d", app.commitListDetailScroll)
+	}
+
+	// Zero-match filter while Truncated=true still displays load-more hint.
+	app.commitListFilterInput.SetValue("")
+	_, _ = app.Update(keyRune('/'))
+	_ = typeRunes(app, "zzz-late-match")
+	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(app.commitListFiltered) != 0 {
+		t.Fatalf("expected 0 matches before page 2")
+	}
+	zeroView := stripANSI(app.View())
+	if !strings.Contains(zeroView, "(No matching commits)") {
+		t.Errorf("expected (No matching commits):\n%s", zeroView)
+	}
+	if !strings.Contains(zeroView, "... (showing 14; [+] Load 100 more, [a] Load all)") {
+		t.Errorf("expected load-more hint even with 0 filter matches:\n%s", zeroView)
+	}
+
+	// Zero-match view also surfaces in-flight loading and load-more error hints.
+	app.commitListLoadingMore = true
+	if v := stripANSI(app.View()); !strings.Contains(v, "... (Loading more commits...)") {
+		t.Errorf("expected loading-more hint in zero-match view:\n%s", v)
+	}
+	app.commitListLoadingMore = false
+	app.commitListMoreErr = errors.New("timeout")
+	if v := stripANSI(app.View()); !strings.Contains(v, "Load failed: timeout") || !strings.Contains(v, "[+] Retry") {
+		t.Errorf("expected retry hint in zero-match view:\n%s", v)
+	}
+	app.commitListMoreErr = nil
+
+	// Pressing '+' loads page 2 containing the matching commit, selects it, and triggers preview.
+	drainCmd(app, mustCmd(t)(app.Update(keyRune('+'))))
+	if len(app.commitListFiltered) != 1 || app.commitListFiltered[0].Hash != page2[0].Hash || app.commitListCursor != 0 {
+		t.Fatalf("expected newly loaded matching commit selected: filtered=%+v cursor=%d", app.commitListFiltered, app.commitListCursor)
+	}
+	if len(previewed) == 0 || previewed[len(previewed)-1] != page2[0].Hash {
+		t.Errorf("expected preview loaded for %s, got %v", page2[0].Hash, previewed)
+	}
+}
+
+func TestCommitList_LoadMoreInFlightGuardsAndStatusStrings(t *testing.T) {
+	page0 := makeCommitListSampleEntries()
+
+	for _, tc := range []struct {
+		name       string
+		trigger    rune
+		wantAll    bool
+		wantMax    int
+		wantPane   string
+		wantFooter string
+	}{
+		{
+			name:       "load_more_page",
+			trigger:    '+',
+			wantAll:    false,
+			wantMax:    commitListPageSize,
+			wantPane:   "... (Loading more commits...)",
+			wantFooter: "Loading more...",
+		},
+		{
+			name:       "load_all",
+			trigger:    'a',
+			wantAll:    true,
+			wantMax:    0,
+			wantPane:   "... (Loading all commits...)",
+			wantFooter: "Loading all...",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			var gotMax int
+			app := NewAppModel(createTestTreeReport(), Options{
+				NoColor: true,
+				CommitListLoader: func(_ context.Context, skip, maxEntries int) (model.PathLog, error) {
+					calls++
+					gotMax = maxEntries
+					if skip == 0 {
+						return model.PathLog{Entries: page0, HasStats: true, Truncated: true}, nil
+					}
+					return model.PathLog{Entries: nil, HasStats: true, Truncated: false}, nil
+				},
+			})
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+			drainCmd(app, mustCmd(t)(app.Update(keyRune('C'))))
+
+			// Start load-more without delivering the returned msg yet.
+			_, inFlightCmd := app.Update(keyRune(tc.trigger))
+			if inFlightCmd == nil {
+				t.Fatalf("expected non-nil cmd for %q", tc.trigger)
+			}
+			if !app.commitListLoadingMore || app.commitListLoadingAll != tc.wantAll {
+				t.Fatalf("unexpected loading flags: more=%v all=%v, want true/%v",
+					app.commitListLoadingMore, app.commitListLoadingAll, tc.wantAll)
+			}
+
+			// Pane and footer status strings (left focus).
+			view := stripANSI(app.View())
+			if !strings.Contains(view, tc.wantPane) {
+				t.Errorf("pane missing %q:\n%s", tc.wantPane, view)
+			}
+			footer := stripANSI(app.renderCommitListFooter())
+			if !strings.Contains(footer, tc.wantFooter) {
+				t.Errorf("footer missing %q: %q", tc.wantFooter, footer)
+			}
+			for _, hidden := range []string{"[+] +100", "[a] All"} {
+				if strings.Contains(footer, hidden) {
+					t.Errorf("footer should hide %q while loading more: %q", hidden, footer)
+				}
+			}
+
+			// Right-pane focus footer also displays loading status.
+			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+			rightFooter := stripANSI(app.renderCommitListFooter())
+			if !strings.Contains(rightFooter, "Focus: Commit Details") || !strings.Contains(rightFooter, tc.wantFooter) {
+				t.Errorf("right footer missing expected status %q: %q", tc.wantFooter, rightFooter)
+			}
+
+			// Duplicate '+' / 'a' in BOTH focusDetail and focusTree are no-ops.
+			for _, key := range []rune{'+', 'a'} {
+				if _, dupCmd := app.Update(keyRune(key)); dupCmd != nil {
+					t.Errorf("expected duplicate %q in focusDetail to be no-op", key)
+				}
+			}
+			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+			for _, key := range []rune{'+', 'a'} {
+				if _, dupCmd := app.Update(keyRune(key)); dupCmd != nil {
+					t.Errorf("expected duplicate %q in focusTree to be no-op", key)
+				}
+			}
+
+			// Deliver original in-flight cmd and verify exactly 1 follow-up call.
+			drainCmd(app, inFlightCmd)
+			if calls != 2 || gotMax != tc.wantMax {
+				t.Errorf("calls=%d gotMax=%d, want 2/%d", calls, gotMax, tc.wantMax)
+			}
+			if app.commitListLoadingMore || app.commitListLoadingAll {
+				t.Errorf("expected loading flags cleared after completion")
+			}
+		})
+	}
+}
+
+func TestCommitList_LoadMoreErrorAndRetry(t *testing.T) {
+	all := makeManyCommitListEntries(4)
+	page0 := all[:2]
+
+	t.Run("fail then retry with + and with a", func(t *testing.T) {
+		for _, retryKey := range []rune{'+', 'a'} {
+			t.Run(fmt.Sprintf("retry_%q", retryKey), func(t *testing.T) {
+				attempt := 0
+				var lastMax int
+				app := NewAppModel(createTestTreeReport(), Options{
+					NoColor: true,
+					CommitListLoader: func(_ context.Context, skip, maxEntries int) (model.PathLog, error) {
+						attempt++
+						lastMax = maxEntries
+						if skip == 0 {
+							return model.PathLog{Entries: append([]model.LogEntry(nil), page0...), HasStats: true, Truncated: true}, nil
+						}
+						if attempt == 2 {
+							return model.PathLog{}, errors.New("network boom")
+						}
+						return model.PathLog{Entries: append([]model.LogEntry(nil), all[2:]...), HasStats: true, Truncated: false}, nil
+					},
+				})
+				_, _ = app.Update(tea.WindowSizeMsg{Width: 200, Height: 30})
+				drainCmd(app, mustCmd(t)(app.Update(keyRune('C'))))
+
+				// First '+' fails.
+				drainCmd(app, mustCmd(t)(app.Update(keyRune('+'))))
+				if app.commitListMoreErr == nil || app.commitListLoadingMore || app.commitListLoadingAll {
+					t.Fatalf("expected commitListMoreErr set and loading cleared: err=%v more=%v all=%v",
+						app.commitListMoreErr, app.commitListLoadingMore, app.commitListLoadingAll)
+				}
+				if len(app.commitListLog.Entries) != 2 || !app.commitListLog.Truncated {
+					t.Fatalf("existing list must be preserved on error: len=%d truncated=%v",
+						len(app.commitListLog.Entries), app.commitListLog.Truncated)
+				}
+				if cached := app.logCache[commitListRootLogKey]; cached.err != nil || len(cached.log.Entries) != 2 {
+					t.Errorf("logCache[root] must not be overwritten on load-more error: %+v", cached)
+				}
+
+				view := stripANSI(app.View())
+				for _, want := range []string{"network boom", "[+] Retry", "[a] Load all"} {
+					if !strings.Contains(view, want) {
+						t.Errorf("pane missing retry wording %q:\n%s", want, view)
+					}
+				}
+				footer := stripANSI(app.renderCommitListFooter())
+				for _, want := range []string{"Load more: error", "[+] Retry", "[a] All"} {
+					if !strings.Contains(footer, want) {
+						t.Errorf("footer missing %q: %q", want, footer)
+					}
+				}
+
+				// Retry with '+' or 'a' clears error and appends remaining entries.
+				drainCmd(app, mustCmd(t)(app.Update(keyRune(retryKey))))
+				wantMax := commitListPageSize
+				if retryKey == 'a' {
+					wantMax = 0
+				}
+				if lastMax != wantMax {
+					t.Errorf("retry maxEntries = %d, want %d", lastMax, wantMax)
+				}
+				if app.commitListMoreErr != nil {
+					t.Errorf("expected commitListMoreErr cleared after retry, got %v", app.commitListMoreErr)
+				}
+				if len(app.commitListLog.Entries) != 4 || app.commitListLog.Truncated {
+					t.Errorf("expected 4 entries and Truncated=false after retry, got len=%d truncated=%v",
+						len(app.commitListLog.Entries), app.commitListLog.Truncated)
+				}
+			})
+		}
+	})
+}
+
+func TestCommitList_LoadMoreCanceledAndStaleSeqGuards(t *testing.T) {
+	all := makeManyCommitListEntries(4)
+	page0 := all[:2]
+	priorMoreErr := errors.New("previous error")
+
+	t.Run("canceled and deadline exceeded preserve list, cache, and commitListMoreErr", func(t *testing.T) {
+		for _, cancelErr := range []error{context.Canceled, context.DeadlineExceeded} {
+			app := newCommitListTestApp(true, 160, 30, nil, nil)
+			app.leftMode = leftPaneCommits
+			app.commitListLoaded = true
+			app.commitListLog = model.PathLog{Entries: append([]model.LogEntry(nil), page0...), HasStats: true, Truncated: true}
+			app.logCache[commitListRootLogKey] = logCacheEntry{log: app.commitListLog}
+			app.commitListLoadingMore = true
+			app.commitListLoadingAll = true
+			app.commitListMoreErr = priorMoreErr
+			app.commitListLoadSeq = 7
+
+			cmd := app.handleCommitListLoaded(commitListLoadedMsg{
+				seq:        7,
+				appendMode: true,
+				log:        model.PathLog{Entries: all[2:], Truncated: false},
+				err:        cancelErr,
+			})
+			if cmd != nil {
+				t.Errorf("%v: expected nil cmd", cancelErr)
+			}
+			if app.commitListLoadingMore || app.commitListLoadingAll {
+				t.Errorf("%v: expected loadingMore/loadingAll cleared", cancelErr)
+			}
+			if !errors.Is(app.commitListMoreErr, priorMoreErr) {
+				t.Errorf("%v: commitListMoreErr overwritten: got %v, want %v", cancelErr, app.commitListMoreErr, priorMoreErr)
+			}
+			if len(app.commitListLog.Entries) != 2 || !app.commitListLog.Truncated {
+				t.Errorf("%v: existing list modified: len=%d truncated=%v",
+					cancelErr, len(app.commitListLog.Entries), app.commitListLog.Truncated)
+			}
+			if cached := app.logCache[commitListRootLogKey]; cached.err != nil || len(cached.log.Entries) != 2 {
+				t.Errorf("%v: logCache[root] modified: %+v", cancelErr, cached)
+			}
+		}
+	})
+
+	t.Run("stale seq appendMsg leaves all state and cache untouched", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "stale_success", err: nil},
+			{name: "stale_error", err: errors.New("stale boom")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app := newCommitListTestApp(true, 160, 30, nil, nil)
+				app.leftMode = leftPaneCommits
+				app.commitListLoaded = true
+				app.commitListLog = model.PathLog{Entries: append([]model.LogEntry(nil), page0...), HasStats: true, Truncated: true}
+				app.logCache[commitListRootLogKey] = logCacheEntry{log: app.commitListLog}
+				app.commitListLoadingMore = true
+				app.commitListLoadingAll = true
+				app.commitListMoreErr = priorMoreErr
+				app.commitListLoadSeq = 10
+
+				cmd := app.handleCommitListLoaded(commitListLoadedMsg{
+					seq:        9,
+					appendMode: true,
+					log:        model.PathLog{Entries: all[2:], Truncated: false},
+					err:        tc.err,
+				})
+				if cmd != nil {
+					t.Errorf("expected nil cmd for stale seq")
+				}
+				if !app.commitListLoadingMore || !app.commitListLoadingAll {
+					t.Errorf("stale seq must not clear active loadingMore/loadingAll")
+				}
+				if !errors.Is(app.commitListMoreErr, priorMoreErr) {
+					t.Errorf("stale seq overwrote commitListMoreErr: got %v, want %v", app.commitListMoreErr, priorMoreErr)
+				}
+				if len(app.commitListLog.Entries) != 2 || !app.commitListLog.Truncated {
+					t.Errorf("stale seq modified commitListLog: len=%d truncated=%v",
+						len(app.commitListLog.Entries), app.commitListLog.Truncated)
+				}
+				if cached := app.logCache[commitListRootLogKey]; cached.err != nil || len(cached.log.Entries) != 2 {
+					t.Errorf("stale seq modified logCache[root]: %+v", cached)
+				}
+			})
+		}
+	})
+}
+
+func TestCommitList_ExitDuringLoadMoreCancelsContext(t *testing.T) {
+	all := makeManyCommitListEntries(4)
+	var (
+		called         bool
+		errInsideLoad  error
+		loadMoreCalled int
+	)
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitListLoader: func(ctx context.Context, skip, maxEntries int) (model.PathLog, error) {
+			if skip == 0 {
+				return model.PathLog{Entries: append([]model.LogEntry(nil), all[:2]...), HasStats: true, Truncated: true}, nil
+			}
+			called = true
+			loadMoreCalled++
+			errInsideLoad = ctx.Err()
+			return model.PathLog{Entries: append([]model.LogEntry(nil), all[2:]...), HasStats: true, Truncated: false}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+	drainCmd(app, mustCmd(t)(app.Update(keyRune('C'))))
+
+	// Start load-more without delivering its result.
+	_, loadMoreCmd := app.Update(keyRune('+'))
+	if loadMoreCmd == nil || !app.commitListLoadingMore {
+		t.Fatalf("expected load-more in flight")
+	}
+
+	// Exit Commit List with 'C' while load-more is still running.
+	_, _ = app.Update(keyRune('C'))
+	if app.leftMode != leftPaneTree {
+		t.Fatalf("expected leftMode=leftPaneTree after pressing C, got %v", app.leftMode)
+	}
+	if app.commitListLoadingMore || app.commitListLoadingAll {
+		t.Errorf("expected commitListLoadingMore/All cleared on exit, got more=%v all=%v",
+			app.commitListLoadingMore, app.commitListLoadingAll)
+	}
+	if len(app.commitListLog.Entries) != 2 || !app.commitListLog.Truncated {
+		t.Errorf("expected previously loaded entries preserved on exit: len=%d truncated=%v",
+			len(app.commitListLog.Entries), app.commitListLog.Truncated)
+	}
+
+	// Execute the in-flight cmd and capture ctx.Err() inside the loader (before defer cancel() runs).
+	_ = loadMoreCmd()
+	if !called || loadMoreCalled != 1 {
+		t.Fatalf("expected loadMoreCmd to invoke loader once, called=%v count=%d", called, loadMoreCalled)
+	}
+	if !errors.Is(errInsideLoad, context.Canceled) {
+		t.Errorf("expected in-flight load-more context already canceled when loader ran after exit, got %v", errInsideLoad)
 	}
 }
 

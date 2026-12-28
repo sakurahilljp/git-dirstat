@@ -20,10 +20,13 @@ const (
 	leftPaneCommits
 )
 
+const commitListPageSize = 100
+
 type commitListLoadedMsg struct {
-	seq int
-	log model.PathLog
-	err error
+	seq        int
+	appendMode bool
+	log        model.PathLog
+	err        error
 }
 
 type commitListPreviewLoadedMsg struct {
@@ -47,6 +50,8 @@ func (m *AppModel) invalidateCommitListLoad() {
 	m.cancelCommitListLoad()
 	m.commitListLoadSeq++
 	m.commitListLoading = false
+	m.commitListLoadingMore = false
+	m.commitListLoadingAll = false
 }
 
 func (m *AppModel) invalidateCommitListPreviewLoad() {
@@ -62,7 +67,7 @@ func (m *AppModel) cancelCommitListLoads() {
 }
 
 func (m *AppModel) enterCommitListMode() tea.Cmd {
-	if !m.hasLogLoader() {
+	if !m.hasCommitListLoader() {
 		return nil
 	}
 	m.cancelViewLoads()
@@ -81,6 +86,7 @@ func (m *AppModel) enterCommitListMode() tea.Cmd {
 		m.commitListLoaded = true
 		m.commitListLog = entry.log
 		m.commitListErr = entry.err
+		m.commitListMoreErr = nil
 		m.rebuildCommitList()
 		return m.ensureCommitListPreviewLoaded()
 	}
@@ -89,22 +95,75 @@ func (m *AppModel) enterCommitListMode() tea.Cmd {
 	m.commitListLoadSeq++
 	seq := m.commitListLoadSeq
 	m.commitListLoading = true
+	m.commitListLoadingMore = false
+	m.commitListLoadingAll = false
 	m.commitListErr = nil
-	loader := m.opts.LogLoader
+	m.commitListMoreErr = nil
+	pageLoader := m.opts.CommitListLoader
+	logLoader := m.opts.LogLoader
 	ctx, cancel := context.WithCancel(m.loaderBaseContext())
 	m.commitListCancel = cancel
 	return func() tea.Msg {
 		defer cancel()
-		logRes, err := loader(ctx, commitListRootLogKey.path, commitListRootLogKey.isDir, commitListRootLogKey.includeStats)
+		var logRes model.PathLog
+		var err error
+		if pageLoader != nil {
+			logRes, err = pageLoader(ctx, 0, commitListPageSize)
+		} else {
+			logRes, err = logLoader(ctx, commitListRootLogKey.path, commitListRootLogKey.isDir, commitListRootLogKey.includeStats)
+		}
 		return commitListLoadedMsg{
-			seq: seq,
-			log: logRes,
-			err: err,
+			seq:        seq,
+			appendMode: false,
+			log:        logRes,
+			err:        err,
+		}
+	}
+}
+
+func (m *AppModel) canLoadMoreCommits() bool {
+	return m.opts.CommitListLoader != nil &&
+		m.commitListLoaded &&
+		m.commitListErr == nil &&
+		m.commitListLog.Truncated &&
+		!m.commitListLoading &&
+		!m.commitListLoadingMore
+}
+
+func (m *AppModel) startCommitListLoadMore(loadAll bool) tea.Cmd {
+	if !m.canLoadMoreCommits() {
+		return nil
+	}
+	skip := len(m.commitListLog.Entries)
+	maxEntries := commitListPageSize
+	if loadAll {
+		maxEntries = 0
+	}
+	m.cancelCommitListLoad()
+	m.commitListLoadSeq++
+	seq := m.commitListLoadSeq
+	m.commitListLoadingMore = true
+	m.commitListLoadingAll = loadAll
+	m.commitListMoreErr = nil
+	loader := m.opts.CommitListLoader
+	ctx, cancel := context.WithCancel(m.loaderBaseContext())
+	m.commitListCancel = cancel
+	return func() tea.Msg {
+		defer cancel()
+		logRes, err := loader(ctx, skip, maxEntries)
+		return commitListLoadedMsg{
+			seq:        seq,
+			appendMode: true,
+			log:        logRes,
+			err:        err,
 		}
 	}
 }
 
 func (m *AppModel) exitCommitListToTreeState() {
+	if m.commitListLoadingMore {
+		m.invalidateCommitListLoad()
+	}
 	m.invalidateCommitListPreviewLoad()
 	m.commitListIsFiltering = false
 	m.commitListFilterInput.Blur()
@@ -128,7 +187,7 @@ func (m *AppModel) exitCommitListMode() tea.Cmd {
 
 func (m *AppModel) handleCommitListLoaded(msg commitListLoadedMsg) tea.Cmd {
 	isCanceled := errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded)
-	if !isCanceled {
+	if !msg.appendMode && !isCanceled {
 		m.logCache[commitListRootLogKey] = logCacheEntry{
 			log: msg.log,
 			err: msg.err,
@@ -139,12 +198,48 @@ func (m *AppModel) handleCommitListLoaded(msg commitListLoadedMsg) tea.Cmd {
 	}
 	m.cancelCommitListLoad()
 	m.commitListLoading = false
+	m.commitListLoadingMore = false
+	m.commitListLoadingAll = false
 	if isCanceled {
+		return nil
+	}
+	if msg.appendMode {
+		if msg.err != nil {
+			m.commitListMoreErr = msg.err
+			return nil
+		}
+		m.commitListMoreErr = nil
+		// Allocate a fresh slice so appending never mutates logCache[commitListRootLogKey].
+		merged := make([]model.LogEntry, len(m.commitListLog.Entries), len(m.commitListLog.Entries)+len(msg.log.Entries))
+		copy(merged, m.commitListLog.Entries)
+		seen := make(map[string]struct{}, len(merged))
+		for _, e := range merged {
+			if h := strings.TrimSpace(e.Hash); h != "" {
+				seen[h] = struct{}{}
+			}
+		}
+		for _, e := range msg.log.Entries {
+			h := strings.TrimSpace(e.Hash)
+			if h != "" {
+				if _, dup := seen[h]; dup {
+					continue
+				}
+				seen[h] = struct{}{}
+			}
+			merged = append(merged, e)
+		}
+		m.commitListLog.Entries = merged
+		m.commitListLog.Truncated = msg.log.Truncated
+		m.rebuildCommitList()
+		if m.leftMode == leftPaneCommits {
+			return m.ensureCommitListPreviewLoaded()
+		}
 		return nil
 	}
 	m.commitListLoaded = true
 	m.commitListLog = msg.log
 	m.commitListErr = msg.err
+	m.commitListMoreErr = nil
 	m.rebuildCommitList()
 	if m.leftMode == leftPaneCommits {
 		return m.ensureCommitListPreviewLoaded()
@@ -400,6 +495,12 @@ func (m *AppModel) updateCommitListLeftFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd
 		m.rebuildCommitList()
 		return m, m.ensureCommitListPreviewLoaded()
 
+	case "+":
+		return m, m.startCommitListLoadMore(false)
+
+	case "a":
+		return m, m.startCommitListLoadMore(true)
+
 	case "/":
 		m.commitListIsFiltering = true
 		m.syncCommitListFilterInputWidth()
@@ -457,6 +558,10 @@ func (m *AppModel) updateCommitListDetailFocus(msg tea.KeyMsg) (tea.Model, tea.C
 		m.commitListMergeOnly = !m.commitListMergeOnly
 		m.rebuildCommitList()
 		return m, m.ensureCommitListPreviewLoaded()
+	case "+":
+		return m, m.startCommitListLoadMore(false)
+	case "a":
+		return m, m.startCommitListLoadMore(true)
 	case "/":
 		m.focus = focusTree
 		m.commitListIsFiltering = true
@@ -554,6 +659,9 @@ func (m *AppModel) renderCommitListPane(width, height int) string {
 			msg = "  " + sanitizeBlameField(m.commitListLog.Message)
 		}
 		lines = append(lines, m.styled(diffMetaStyle, truncateToWidth(msg, width)))
+		if note, st, ok := m.commitListMoreStatusLine(); ok && len(lines) < height {
+			lines = append(lines, m.styled(st, truncateToWidth(note, width)))
+		}
 		return strings.Join(lines, "\n")
 	}
 
@@ -568,11 +676,30 @@ func (m *AppModel) renderCommitListPane(width, height int) string {
 	for i := m.commitListScroll; i < endIdx; i++ {
 		lines = append(lines, m.renderCommitListRow(m.commitListFiltered[i], width, i == m.commitListCursor))
 	}
-	if m.commitListLog.Truncated && endIdx == len(m.commitListFiltered) && len(lines) < height {
-		note := fmt.Sprintf("  ... (showing latest %d commits)", len(m.commitListLog.Entries))
-		lines = append(lines, m.styled(diffMetaStyle, truncateToWidth(note, width)))
+	if note, st, ok := m.commitListMoreStatusLine(); ok && endIdx == len(m.commitListFiltered) && len(lines) < height {
+		lines = append(lines, m.styled(st, truncateToWidth(note, width)))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (m *AppModel) commitListMoreStatusLine() (string, lipgloss.Style, bool) {
+	if m.commitListLoadingMore {
+		if m.commitListLoadingAll {
+			return "  ... (Loading all commits...)", diffMetaStyle, true
+		}
+		return "  ... (Loading more commits...)", diffMetaStyle, true
+	}
+	if m.commitListMoreErr != nil {
+		msg := sanitizeBlameField(m.commitListMoreErr.Error())
+		return fmt.Sprintf("  ... ([+] Retry, [a] Load all — Load failed: %s)", msg), diffDeletedStyle, true
+	}
+	if !m.commitListLog.Truncated {
+		return "", lipgloss.Style{}, false
+	}
+	if m.opts.CommitListLoader != nil {
+		return fmt.Sprintf("  ... (showing %d; [+] Load %d more, [a] Load all)", len(m.commitListLog.Entries), commitListPageSize), diffMetaStyle, true
+	}
+	return fmt.Sprintf("  ... (showing latest %d commits)", len(m.commitListLog.Entries)), diffMetaStyle, true
 }
 
 func (m *AppModel) renderCommitListRow(c model.LogEntry, width int, isCursor bool) string {
@@ -842,7 +969,15 @@ func (m *AppModel) renderCommitListFooter() string {
 		}
 		statusParts = append(statusParts, countText)
 	}
-	if m.commitListLog.Truncated {
+	if m.commitListLoadingMore {
+		if m.commitListLoadingAll {
+			statusParts = append(statusParts, "Loading all...")
+		} else {
+			statusParts = append(statusParts, "Loading more...")
+		}
+	} else if m.commitListMoreErr != nil {
+		statusParts = append(statusParts, "Load more: error")
+	} else if m.commitListLog.Truncated {
 		statusParts = append(statusParts, fmt.Sprintf("Latest %d", len(m.commitListLog.Entries)))
 	}
 	if m.commitListMergeOnly {
@@ -881,6 +1016,20 @@ func (m *AppModel) renderCommitListFooter() string {
 	hints = append(hints,
 		footerHint{text: mergeHint, priority: 2},
 		footerHint{text: "[/] Filter", priority: 1},
+	)
+	if m.canLoadMoreCommits() {
+		moreLabel := fmt.Sprintf("[+] +%d", commitListPageSize)
+		morePriority := 2
+		if m.commitListMoreErr != nil {
+			moreLabel = "[+] Retry"
+			morePriority = 1
+		}
+		hints = append(hints,
+			footerHint{text: moreLabel, priority: morePriority},
+			footerHint{text: "[a] All", priority: 2},
+		)
+	}
+	hints = append(hints,
 		footerHint{text: "[Tab] Focus", priority: 1},
 		footerHint{text: "[C] Tree", priority: 1},
 		footerHint{text: "[S] Summary", priority: 2},

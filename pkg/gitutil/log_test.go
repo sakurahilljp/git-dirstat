@@ -1646,3 +1646,496 @@ func TestFileLogProvider_RangeSameCommitAndUnicodePaths(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildGitLogArgs_PaginationAndLimit(t *testing.T) {
+	t.Parallel()
+	const (
+		fromHash = "1111111111111111111111111111111111111111"
+		toHash   = "2222222222222222222222222222222222222222"
+	)
+
+	containsArg := func(args []string, want string) bool {
+		for _, a := range args {
+			if a == want {
+				return true
+			}
+		}
+		return false
+	}
+	hasPrefixArg := func(args []string, prefix string) bool {
+		for _, a := range args {
+			if strings.HasPrefix(a, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	argAfter := func(args []string, flag string) (string, bool) {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == flag {
+				return args[i+1], true
+			}
+		}
+		return "", false
+	}
+
+	tests := []struct {
+		name       string
+		isRange    bool
+		normPath   string
+		skip       int
+		maxEntries int
+		wantSkip   string // empty means --skip= must be absent
+		wantLimit  string // empty means -n must be absent
+		wantRev    string
+	}{
+		{
+			name:       "skip zero positive limit",
+			isRange:    false,
+			skip:       0,
+			maxEntries: 10,
+			wantSkip:   "",
+			wantLimit:  "11",
+			wantRev:    toHash,
+		},
+		{
+			name:       "positive skip positive limit",
+			isRange:    false,
+			skip:       20,
+			maxEntries: 10,
+			wantSkip:   "--skip=20",
+			wantLimit:  "11",
+			wantRev:    toHash,
+		},
+		{
+			name:       "zero maxEntries omits limit with skip zero",
+			isRange:    false,
+			skip:       0,
+			maxEntries: 0,
+			wantSkip:   "",
+			wantLimit:  "",
+			wantRev:    toHash,
+		},
+		{
+			name:       "zero maxEntries omits limit with positive skip and range",
+			isRange:    true,
+			normPath:   "pkg/a.go",
+			skip:       15,
+			maxEntries: 0,
+			wantSkip:   "--skip=15",
+			wantLimit:  "",
+			wantRev:    fromHash + ".." + toHash,
+		},
+		{
+			name:       "negative maxEntries uses DefaultMaxLogEntries+1",
+			isRange:    false,
+			skip:       0,
+			maxEntries: -1,
+			wantSkip:   "",
+			wantLimit:  fmt.Sprintf("%d", DefaultMaxLogEntries+1),
+			wantRev:    toHash,
+		},
+		{
+			name:       "negative skip omitted and negative maxEntries falls back to default",
+			isRange:    true,
+			skip:       -3,
+			maxEntries: -5,
+			wantSkip:   "",
+			wantLimit:  fmt.Sprintf("%d", DefaultMaxLogEntries+1),
+			wantRev:    fromHash + ".." + toHash,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args := buildGitLogArgs(toHash, fromHash, tc.isRange, tc.normPath, tc.skip, tc.maxEntries, true, true)
+			if tc.wantSkip == "" {
+				if hasPrefixArg(args, "--skip=") {
+					t.Errorf("expected no --skip= arg in %v", args)
+				}
+			} else if !containsArg(args, tc.wantSkip) {
+				t.Errorf("expected %q in args %v", tc.wantSkip, args)
+			}
+
+			gotLimit, hasLimit := argAfter(args, "-n")
+			if tc.wantLimit == "" {
+				if hasLimit {
+					t.Errorf("expected no -n arg when maxEntries=0, got -n %s in %v", gotLimit, args)
+				}
+			} else if !hasLimit || gotLimit != tc.wantLimit {
+				t.Errorf("got -n (%v, %q), want (true, %q) in %v", hasLimit, gotLimit, tc.wantLimit, args)
+			}
+
+			if !containsArg(args, tc.wantRev) {
+				t.Errorf("expected revision %q in args %v", tc.wantRev, args)
+			}
+			if tc.normPath != "" && !containsArg(args, ":(literal)"+tc.normPath) {
+				t.Errorf("expected literal pathspec for %q in args %v", tc.normPath, args)
+			}
+		})
+	}
+
+	t.Run("parseGitLogOutput with maxEntries zero never truncates", func(t *testing.T) {
+		makeRec := func(h, subj string) string {
+			return "\x1e" + strings.Join([]string{h, "", "A", "a@e", "1", subj, subj + "\n", ""}, "\x1f") + "\x00"
+		}
+		raw := makeRec("1111111111111111111111111111111111111111", "s1") +
+			makeRec("2222222222222222222222222222222222222222", "s2") +
+			makeRec("3333333333333333333333333333333333333333", "s3")
+		entries, truncated, err := parseGitLogOutput([]byte(raw), 0, false, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if truncated {
+			t.Errorf("expected truncated=false when maxEntries=0")
+		}
+		if len(entries) != 3 {
+			t.Errorf("got %d entries, want 3", len(entries))
+		}
+	})
+}
+
+func TestFileLogProvider_LoadPageContext_WorkingTree(t *testing.T) {
+	t.Parallel()
+	dir, _ := initTempRepoForFileDiff(t)
+	base := time.Date(2026, 1, 10, 9, 0, 0, 0, time.UTC)
+
+	var hashes []string
+	for i := 1; i <= 5; i++ {
+		h := addCommitWithAuthor(
+			t, dir, "seq.txt",
+			[]byte(fmt.Sprintf("line %d\n", i)),
+			fmt.Sprintf("commit %d", i),
+			"Dev", "dev@example.com",
+			base.Add(time.Duration(i)*time.Minute),
+		)
+		hashes = append(hashes, h)
+	}
+	// Newest first: h5, h4, h3, h2, h1.
+	allDesc := []string{hashes[4], hashes[3], hashes[2], hashes[1], hashes[0]}
+
+	p, err := NewFileLogProvider(&ResolvedCommits{
+		IsWorkingTree: true,
+		HeadHash:      hashes[4],
+	}, testRepoContext(dir), FileLogOptions{MaxEntries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+
+	t.Run("paginates across multiple pages and past end", func(t *testing.T) {
+		p0, err := p.LoadPageContext(ctx, ".", true, true, 0, 2)
+		if err != nil {
+			t.Fatalf("page 0 failed: %v", err)
+		}
+		assertHashes(t, p0.Entries, allDesc[0:2], "page0")
+		if !p0.Truncated || !p0.HasStats {
+			t.Errorf("page0: Truncated=%v HasStats=%v, want true/true", p0.Truncated, p0.HasStats)
+		}
+
+		p1, err := p.LoadPageContext(ctx, ".", true, true, 2, 2)
+		if err != nil {
+			t.Fatalf("page 1 failed: %v", err)
+		}
+		assertHashes(t, p1.Entries, allDesc[2:4], "page1")
+		if !p1.Truncated || !p1.HasStats {
+			t.Errorf("page1: Truncated=%v HasStats=%v, want true/true", p1.Truncated, p1.HasStats)
+		}
+
+		p2, err := p.LoadPageContext(ctx, ".", true, true, 4, 2)
+		if err != nil {
+			t.Fatalf("page 2 failed: %v", err)
+		}
+		assertHashes(t, p2.Entries, allDesc[4:5], "page2")
+		if p2.Truncated || !p2.HasStats {
+			t.Errorf("page2: Truncated=%v HasStats=%v, want false/true", p2.Truncated, p2.HasStats)
+		}
+		if !p2.Entries[0].StatsLoaded || p2.Entries[0].FilesChanged != 1 || p2.Entries[0].Added != 1 || p2.Entries[0].Deleted != 0 {
+			t.Errorf("page2 root commit stats unexpected: %+v", p2.Entries[0])
+		}
+
+		for _, tc := range []struct {
+			name string
+			skip int
+		}{
+			{name: "exact_boundary_skip_eq_total", skip: 5},
+			{name: "skip_gt_total", skip: 8},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				emptyRes, err := p.LoadPageContext(ctx, ".", true, true, tc.skip, 2)
+				if err != nil {
+					t.Fatalf("skip=%d failed: %v", tc.skip, err)
+				}
+				if emptyRes.Entries == nil || len(emptyRes.Entries) != 0 {
+					t.Errorf("expected non-nil empty Entries, got %#v", emptyRes.Entries)
+				}
+				if emptyRes.Truncated {
+					t.Errorf("expected Truncated=false for skip=%d", tc.skip)
+				}
+				if emptyRes.Message != "No commits found for this path" {
+					t.Errorf("Message = %q, want %q", emptyRes.Message, "No commits found for this path")
+				}
+			})
+		}
+	})
+
+	t.Run("maxEntries zero loads all remaining commits overriding provider default", func(t *testing.T) {
+		allRes, err := p.LoadPageContext(ctx, ".", true, true, 0, 0)
+		if err != nil {
+			t.Fatalf("skip=0 maxEntries=0 failed: %v", err)
+		}
+		assertHashes(t, allRes.Entries, allDesc, "all-from-0")
+		if allRes.Truncated {
+			t.Errorf("expected Truncated=false when maxEntries=0")
+		}
+
+		remRes, err := p.LoadPageContext(ctx, ".", true, false, 2, 0)
+		if err != nil {
+			t.Fatalf("skip=2 maxEntries=0 failed: %v", err)
+		}
+		assertHashes(t, remRes.Entries, allDesc[2:], "all-from-2")
+		if remRes.Truncated || remRes.HasStats {
+			t.Errorf("remRes: Truncated=%v HasStats=%v, want false/false", remRes.Truncated, remRes.HasStats)
+		}
+
+		emptyAll, err := p.LoadPageContext(ctx, ".", true, true, 5, 0)
+		if err != nil {
+			t.Fatalf("skip=5 maxEntries=0 failed: %v", err)
+		}
+		if emptyAll.Entries == nil || len(emptyAll.Entries) != 0 || emptyAll.Truncated {
+			t.Errorf("unexpected emptyAll: %#v", emptyAll)
+		}
+	})
+
+	t.Run("negative maxEntries falls back to provider opts.MaxEntries", func(t *testing.T) {
+		res0, err := p.LoadPageContext(ctx, ".", true, false, 0, -1)
+		if err != nil {
+			t.Fatalf("skip=0 maxEntries=-1 failed: %v", err)
+		}
+		assertHashes(t, res0.Entries, allDesc[0:2], "fallback-from-0")
+		if !res0.Truncated {
+			t.Errorf("expected Truncated=true when 5 commits exist and opts.MaxEntries=2")
+		}
+
+		res3, err := p.LoadPageContext(ctx, ".", true, false, 3, -99)
+		if err != nil {
+			t.Fatalf("skip=3 maxEntries=-99 failed: %v", err)
+		}
+		assertHashes(t, res3.Entries, allDesc[3:5], "fallback-from-3")
+		if res3.Truncated {
+			t.Errorf("expected Truncated=false when exactly 2 commits remain and opts.MaxEntries=2")
+		}
+	})
+
+	t.Run("negative skip returns InputError", func(t *testing.T) {
+		for _, badSkip := range []int{-1, -10} {
+			_, err := p.LoadPageContext(ctx, ".", true, true, badSkip, 2)
+			if err == nil {
+				t.Fatalf("expected InputError for skip=%d, got nil", badSkip)
+			}
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+				t.Errorf("skip=%d: expected ExitCodeError(2), got %T (%v)", badSkip, err, err)
+			}
+			if !strings.Contains(err.Error(), "skip must be non-negative") {
+				t.Errorf("skip=%d: error %q missing expected message", badSkip, err.Error())
+			}
+		}
+	})
+
+	t.Run("canceled context returns context.Canceled", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := p.LoadPageContext(canceledCtx, ".", true, true, 1, 2); !errors.Is(err, context.Canceled) {
+			t.Errorf("LoadPageContext(canceled) = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestFileLogProvider_LoadPageContext_RangeAndMergeStats(t *testing.T) {
+	t.Parallel()
+	dir, _ := initTempRepoForFileDiff(t)
+	base := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+
+	baseBlob := storeBlob(t, dir, []byte("base\n"))
+	mainBlob := storeBlob(t, dir, []byte("main line\n"))
+	mainModBlob := storeBlob(t, dir, []byte("main updated\nline 2\n"))
+	sideBlob := storeBlob(t, dir, []byte("side 1\nside 2\n"))
+
+	tBase := storeTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseBlob},
+	})
+	hBase := createCommitObject(t, dir, tBase, nil, "base", "Dev", "d@example.com", base)
+
+	tSide := storeTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseBlob},
+		{Name: "side.txt", Mode: "100644", Type: "blob", Hash: sideBlob},
+	})
+	hSide := createCommitObject(t, dir, tSide, []string{hBase}, "side add", "Bob", "b@example.com", base.Add(time.Minute))
+
+	tMain := storeTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseBlob},
+		{Name: "main.txt", Mode: "100644", Type: "blob", Hash: mainBlob},
+	})
+	hMain := createCommitObject(t, dir, tMain, []string{hBase}, "main add", "Alice", "a@example.com", base.Add(2*time.Minute))
+
+	tMerge := storeTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseBlob},
+		{Name: "main.txt", Mode: "100644", Type: "blob", Hash: mainBlob},
+		{Name: "side.txt", Mode: "100644", Type: "blob", Hash: sideBlob},
+	})
+	hMerge := createCommitObject(t, dir, tMerge, []string{hMain, hSide}, "merge side", "Carol", "c@example.com", base.Add(3*time.Minute))
+
+	tTop := storeTree(t, dir, []testTreeEntry{
+		{Name: "base.txt", Mode: "100644", Type: "blob", Hash: baseBlob},
+		{Name: "main.txt", Mode: "100644", Type: "blob", Hash: mainModBlob},
+		{Name: "side.txt", Mode: "100644", Type: "blob", Hash: sideBlob},
+	})
+	hTop := createCommitObject(t, dir, tTop, []string{hMerge}, "update main", "Alice", "a@example.com", base.Add(4*time.Minute))
+	setMasterHead(t, dir, hTop)
+
+	wantAll := []string{hTop, hMerge, hMain, hSide}
+
+	p, err := NewFileLogProvider(&ResolvedCommits{
+		IsWorkingTree: false,
+		FromHash:      hBase,
+		ToHash:        hTop,
+	}, testRepoContext(dir), FileLogOptions{MaxEntries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+
+	t.Run("includeStats_true pagination and load-all", func(t *testing.T) {
+		p0, err := p.LoadPageContext(ctx, ".", true, true, 0, 2)
+		if err != nil {
+			t.Fatalf("range page 0 failed: %v", err)
+		}
+		assertHashes(t, p0.Entries, wantAll[0:2], "range-page0")
+		if !p0.Truncated || !p0.HasStats {
+			t.Errorf("range-page0: Truncated=%v HasStats=%v, want true/true", p0.Truncated, p0.HasStats)
+		}
+		if !p0.Entries[0].StatsLoaded || p0.Entries[0].FilesChanged != 1 || p0.Entries[0].Added != 2 || p0.Entries[0].Deleted != 1 {
+			t.Errorf("hTop stats unexpected: %+v", p0.Entries[0])
+		}
+		if !p0.Entries[1].IsMerge || !p0.Entries[1].StatsLoaded || p0.Entries[1].FilesChanged != 1 || p0.Entries[1].Added != 2 || p0.Entries[1].Deleted != 0 {
+			t.Errorf("hMerge stats unexpected: %+v", p0.Entries[1])
+		}
+
+		p1, err := p.LoadPageContext(ctx, ".", true, true, 2, 2)
+		if err != nil {
+			t.Fatalf("range page 1 failed: %v", err)
+		}
+		assertHashes(t, p1.Entries, wantAll[2:4], "range-page1")
+		if p1.Truncated || !p1.HasStats {
+			t.Errorf("range-page1: Truncated=%v HasStats=%v, want false/true", p1.Truncated, p1.HasStats)
+		}
+		if !p1.Entries[0].StatsLoaded || p1.Entries[0].FilesChanged != 1 || p1.Entries[0].Added != 1 || p1.Entries[0].Deleted != 0 {
+			t.Errorf("hMain stats unexpected: %+v", p1.Entries[0])
+		}
+		if !p1.Entries[1].StatsLoaded || p1.Entries[1].FilesChanged != 1 || p1.Entries[1].Added != 2 || p1.Entries[1].Deleted != 0 {
+			t.Errorf("hSide stats unexpected: %+v", p1.Entries[1])
+		}
+
+		emptyRes, err := p.LoadPageContext(ctx, ".", true, true, 4, 2)
+		if err != nil {
+			t.Fatalf("range skip=4 failed: %v", err)
+		}
+		if emptyRes.Entries == nil || len(emptyRes.Entries) != 0 || emptyRes.Truncated {
+			t.Errorf("unexpected empty range page: %#v", emptyRes)
+		}
+		if emptyRes.Message != "No commits in this range for this path" {
+			t.Errorf("Message = %q, want range-empty message", emptyRes.Message)
+		}
+
+		allRes, err := p.LoadPageContext(ctx, ".", true, true, 0, 0)
+		if err != nil {
+			t.Fatalf("range maxEntries=0 failed: %v", err)
+		}
+		assertHashes(t, allRes.Entries, wantAll, "range-all")
+		if allRes.Truncated || !allRes.HasStats {
+			t.Errorf("range-all: Truncated=%v HasStats=%v, want false/true", allRes.Truncated, allRes.HasStats)
+		}
+		if !allRes.Entries[1].IsMerge || !allRes.Entries[1].StatsLoaded || allRes.Entries[1].Added != 2 {
+			t.Errorf("range-all merge stats unexpected: %+v", allRes.Entries[1])
+		}
+
+		remRes, err := p.LoadPageContext(ctx, ".", true, true, 1, 0)
+		if err != nil {
+			t.Fatalf("range skip=1 maxEntries=0 failed: %v", err)
+		}
+		assertHashes(t, remRes.Entries, wantAll[1:], "range-rem")
+		if remRes.Truncated || !remRes.HasStats {
+			t.Errorf("range-rem: Truncated=%v HasStats=%v, want false/true", remRes.Truncated, remRes.HasStats)
+		}
+		if !remRes.Entries[0].IsMerge || !remRes.Entries[0].StatsLoaded || remRes.Entries[0].Added != 2 {
+			t.Errorf("range-rem merge stats unexpected: %+v", remRes.Entries[0])
+		}
+	})
+
+	t.Run("includeStats_false pagination and load-all", func(t *testing.T) {
+		p0, err := p.LoadPageContext(ctx, ".", true, false, 0, 2)
+		if err != nil {
+			t.Fatalf("range no-stats page 0 failed: %v", err)
+		}
+		assertHashes(t, p0.Entries, wantAll[0:2], "range-nostats-page0")
+		if !p0.Truncated || p0.HasStats {
+			t.Errorf("range-nostats-page0: Truncated=%v HasStats=%v, want true/false", p0.Truncated, p0.HasStats)
+		}
+		if !p0.Entries[1].IsMerge || p0.Entries[1].StatsLoaded || p0.Entries[1].Added != 0 || p0.Entries[1].FilesChanged != 0 {
+			t.Errorf("range-nostats-page0 merge entry unexpected: %+v", p0.Entries[1])
+		}
+
+		allRes, err := p.LoadPageContext(ctx, ".", true, false, 0, 0)
+		if err != nil {
+			t.Fatalf("range no-stats load-all failed: %v", err)
+		}
+		assertHashes(t, allRes.Entries, wantAll, "range-nostats-all")
+		if allRes.Truncated || allRes.HasStats {
+			t.Errorf("range-nostats-all: Truncated=%v HasStats=%v, want false/false", allRes.Truncated, allRes.HasStats)
+		}
+		for i, e := range allRes.Entries {
+			if e.StatsLoaded {
+				t.Errorf("entry[%d].StatsLoaded = true when includeStats=false", i)
+			}
+		}
+	})
+
+	t.Run("same-commit range and canceled context", func(t *testing.T) {
+		sameP, err := NewFileLogProvider(&ResolvedCommits{
+			IsWorkingTree: false,
+			FromHash:      hBase,
+			ToHash:        hBase,
+		}, testRepoContext(dir), FileLogOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sameP.Close() }()
+
+		res, err := sameP.LoadPageContext(ctx, ".", true, true, 0, 0)
+		if err != nil {
+			t.Fatalf("same-commit range failed: %v", err)
+		}
+		if res.Entries == nil || len(res.Entries) != 0 || res.Truncated || res.Message != "No commits in this range for this path" {
+			t.Errorf("unexpected same-commit range result: %#v", res)
+		}
+		if _, err := sameP.LoadPageContext(ctx, ".", true, true, -1, 0); err == nil {
+			t.Fatalf("expected InputError for negative skip even on same-commit range")
+		} else {
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+				t.Errorf("expected ExitCodeError(2), got %T (%v)", err, err)
+			}
+		}
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := p.LoadPageContext(canceledCtx, ".", true, true, 0, 0); !errors.Is(err, context.Canceled) {
+			t.Errorf("range LoadPageContext(canceled) = %v, want context.Canceled", err)
+		}
+	})
+}

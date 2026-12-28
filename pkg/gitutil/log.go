@@ -45,7 +45,7 @@ type FileLogProvider struct {
 // NewFileLogProvider creates a FileLogProvider bound to the resolved comparison target:
 // HEAD in working-tree mode, or FromHash..ToHash in commit-diff mode.
 // It performs only in-memory validation without spawning git subprocesses; repository and
-// object errors are surfaced on Load / LoadContext calls.
+// object errors are surfaced on Load / LoadContext / LoadPageContext calls.
 func NewFileLogProvider(resolved *ResolvedCommits, repoCtx *RepositoryContext, opts FileLogOptions) (*FileLogProvider, error) {
 	if resolved == nil {
 		return nil, model.NewRuntimeError("resolved commits must not be nil")
@@ -118,11 +118,28 @@ func (p *FileLogProvider) Load(targetPath string, isDir bool, includeStats bool)
 // If ctx is canceled (or Close is called), the underlying git subprocess is terminated immediately
 // and the context error is returned.
 func (p *FileLogProvider) LoadContext(ctx context.Context, targetPath string, isDir bool, includeStats bool) (model.PathLog, error) {
+	return p.LoadPageContext(ctx, targetPath, isDir, includeStats, 0, p.opts.MaxEntries)
+}
+
+// LoadPageContext loads a page of commit history for targetPath with cancellation support via ctx.
+// skip specifies the number of leading commits to skip (>= 0).
+// maxEntries controls the page size: >0 caps the page (setting Truncated when more commits exist),
+// 0 disables the limit (loads all remaining commits), and <0 falls back to p.opts.MaxEntries.
+// If ctx is canceled (or Close is called), the underlying git subprocess is terminated immediately
+// and the context error is returned.
+func (p *FileLogProvider) LoadPageContext(ctx context.Context, targetPath string, isDir bool, includeStats bool, skip int, maxEntries int) (model.PathLog, error) {
 	reqCtx, cancel, err := p.requestContext(ctx)
 	if err != nil {
 		return model.PathLog{}, err
 	}
 	defer cancel()
+
+	if skip < 0 {
+		return model.PathLog{}, model.NewInputError("skip must be non-negative")
+	}
+	if maxEntries < 0 {
+		maxEntries = p.opts.MaxEntries
+	}
 
 	normPath, err := normalizeLogPath(targetPath)
 	if err != nil {
@@ -135,12 +152,12 @@ func (p *FileLogProvider) LoadContext(ctx context.Context, targetPath string, is
 	}
 
 	withDiffMerges := true
-	args := buildGitLogArgs(p.targetHash, p.fromHash, isRange, normPath, p.opts.MaxEntries, includeStats, withDiffMerges)
+	args := buildGitLogArgs(p.targetHash, p.fromHash, isRange, normPath, skip, maxEntries, includeStats, withDiffMerges)
 	out, err := runGitCommandWithGitDir(reqCtx, p.gitDir, nil, args...)
 	if err != nil && includeStats && isUnsupportedDiffMergesError(err) {
 		// Fallback for Git < 2.31 which does not recognize --diff-merges=first-parent.
 		withDiffMerges = false
-		args = buildGitLogArgs(p.targetHash, p.fromHash, isRange, normPath, p.opts.MaxEntries, includeStats, withDiffMerges)
+		args = buildGitLogArgs(p.targetHash, p.fromHash, isRange, normPath, skip, maxEntries, includeStats, withDiffMerges)
 		out, err = runGitCommandWithGitDir(reqCtx, p.gitDir, nil, args...)
 	}
 	if err != nil {
@@ -154,7 +171,7 @@ func (p *FileLogProvider) LoadContext(ctx context.Context, targetPath string, is
 		return model.PathLog{}, model.NewRuntimeError("failed to read git log for %q: %w", displayLogPath(normPath), err)
 	}
 
-	entries, truncated, err := parseGitLogOutput(out, p.opts.MaxEntries, includeStats, withDiffMerges)
+	entries, truncated, err := parseGitLogOutput(out, maxEntries, includeStats, withDiffMerges)
 	if err != nil {
 		return model.PathLog{}, model.NewRuntimeError("failed to parse git log for %q: %w", displayLogPath(normPath), err)
 	}
@@ -189,23 +206,27 @@ func buildGitLogArgs(
 	targetHash, fromHash string,
 	isRange bool,
 	normPath string,
+	skip int,
 	maxEntries int,
 	includeStats bool,
 	withDiffMerges bool,
 ) []string {
-	limit := maxEntries + 1
-	if maxEntries <= 0 {
-		limit = DefaultMaxLogEntries + 1
-	}
 	args := []string{
 		"log",
 		"--no-color",
 		"--no-decorate",
 		"--no-use-mailmap",
 		"-z",
-		"-n", strconv.Itoa(limit),
-		gitLogFormat,
 	}
+	if skip > 0 {
+		args = append(args, "--skip="+strconv.Itoa(skip))
+	}
+	if maxEntries > 0 {
+		args = append(args, "-n", strconv.Itoa(maxEntries+1))
+	} else if maxEntries < 0 {
+		args = append(args, "-n", strconv.Itoa(DefaultMaxLogEntries+1))
+	}
+	args = append(args, gitLogFormat)
 	if includeStats {
 		if withDiffMerges {
 			args = append(args, "--diff-merges=first-parent")
@@ -244,7 +265,11 @@ func parseGitLogOutput(out []byte, maxEntries int, includeStats, withDiffMerges 
 	}
 
 	rawRecords := bytes.Split(out, []byte{0x1e})
-	entries := make([]model.LogEntry, 0, min(len(rawRecords), max(maxEntries, 1)))
+	initCap := len(rawRecords)
+	if maxEntries > 0 && initCap > maxEntries {
+		initCap = maxEntries
+	}
+	entries := make([]model.LogEntry, 0, max(initCap, 1))
 	skippedRecords := 0
 
 	for _, rec := range rawRecords {

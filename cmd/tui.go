@@ -173,16 +173,19 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 	defer func() { _ = commitDiffProvider.Close() }()
 
 	return tui.Run(ctx, report, tui.Options{
-		ShowPercent:       cfg.ShowPercent,
-		ShowGraph:         cfg.ShowGraph,
-		NoColor:           cfg.NoColor,
-		SortField:         cfg.Sort,
-		Reverse:           cfg.Reverse,
-		IgnoreWhitespace:  cfg.IgnoreWhitespace,
-		DiffLoader:        diffProvider.LoadContext,
-		BlameLoader:       blameProvider.LoadContext,
-		CommitLoader:      blameProvider.LoadCommitContext,
-		LogLoader:         logProvider.LoadContext,
+		ShowPercent:      cfg.ShowPercent,
+		ShowGraph:        cfg.ShowGraph,
+		NoColor:          cfg.NoColor,
+		SortField:        cfg.Sort,
+		Reverse:          cfg.Reverse,
+		IgnoreWhitespace: cfg.IgnoreWhitespace,
+		DiffLoader:       diffProvider.LoadContext,
+		BlameLoader:      blameProvider.LoadContext,
+		CommitLoader:     blameProvider.LoadCommitContext,
+		LogLoader:        logProvider.LoadContext,
+		CommitListLoader: func(ctx context.Context, skip, maxEntries int) (model.PathLog, error) {
+			return logProvider.LoadPageContext(ctx, ".", true, true, skip, maxEntries)
+		},
 		LogRangeLabel:     logProvider.RangeLabel(),
 		RangeLabel:        rangeLabel,
 		RiskLoader:        riskLoader,
