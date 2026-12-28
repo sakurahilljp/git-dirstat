@@ -1666,7 +1666,7 @@ func TestBuildGitRiskLogArgs(t *testing.T) {
 			t.Errorf("must NOT contain --no-mailmap, got %v", args)
 		}
 		if containsArg(args, "--no-renames") {
-			t.Errorf("must NOT contain --no-renames (Git >= 1.9.0 compat), got %v", args)
+			t.Errorf("must NOT contain --no-renames (Git >= 2.0.0 compat), got %v", args)
 		}
 		if !containsArg(args, "diff.renames=false") || !containsArg(args, "--ignore-submodules=none") {
 			t.Errorf("expected diff.renames=false and --ignore-submodules=none, got %v", args)

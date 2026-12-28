@@ -146,7 +146,7 @@ func hasDotDotSegment(slashPath string) bool {
 }
 
 // gitTargetPathspec returns a literal directory pathspec derived from pf.TargetPrefix()
-// when it is safe to push down to Git (>= 1.9.0) without pathspec magic or glob interpretation.
+// when it is safe to push down to Git (>= 2.0.0) without pathspec magic or glob interpretation.
 // Any prefix containing Git pathspec magic/glob metacharacters (`:`, `*`, `?`, `[`, `]`, `\`),
 // a leading slash, or a `..` segment falls back to full traversal (`--` only) + Go-side PathFilter.
 func gitTargetPathspec(pf *filter.PathFilter) (string, bool) {

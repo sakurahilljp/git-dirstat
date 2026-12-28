@@ -85,7 +85,7 @@ func DiffCommits(ctx context.Context, repoCtx *RepositoryContext, fromHash, toHa
 // DiffCommitsStream streams file diffs between two commits via `git diff-tree`
 // through the consumer callback without buffering all entries in memory.
 // Relies on `-c diff.renames=false` (via withGitDiffConfigArgs) rather than `--no-renames`
-// to maintain compatibility with Git >= 1.9.0.
+// to maintain compatibility with Git >= 2.0.0.
 func DiffCommitsStream(
 	ctx context.Context,
 	repoCtx *RepositoryContext,
@@ -159,7 +159,7 @@ func DiffWorkingTree(ctx context.Context, repoCtx *RepositoryContext, headHash s
 // and streams them to consumer. Untracked files are excluded and staged/unstaged changes
 // are combined against HEAD. Requires repoCtx.HasWorkTree == true.
 // Relies on `-c diff.renames=false` (via withGitDiffConfigArgs) rather than `--no-renames`
-// to maintain compatibility with Git >= 1.9.0.
+// to maintain compatibility with Git >= 2.0.0.
 func DiffWorkingTreeStream(
 	ctx context.Context,
 	repoCtx *RepositoryContext,

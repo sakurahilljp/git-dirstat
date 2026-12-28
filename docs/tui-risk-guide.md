@@ -42,7 +42,7 @@ TUI 操作中に `?` を押してヘルプモーダルを開き、`Tab` / `Shift
 
 ## 3. 集計対象の履歴
 
-リスク判定は外部 `git` CLI（`git -c diff.renames=false ... log --no-merges --ignore-submodules=none --root -z --name-only`、`Git >= 1.9.0`）をストリーミング走査（パッチ生成なし・`context.Context` キャンセル対応）して行い、**マージコミット（親が 2 つ以上）は二重計上防止のため除外**します。
+リスク判定は外部 `git` CLI（`git -c diff.renames=false ... log --no-merges --ignore-submodules=none --root -z --name-only`、`Git >= 2.0.0`）をストリーミング走査（パッチ生成なし・`context.Context` キャンセル対応）して行い、**マージコミット（親が 2 つ以上）は二重計上防止のため除外**します。
 
 | 実行モード | 対象コミット範囲 | 右ペイン表示 |
 | :--- | :--- | :--- |

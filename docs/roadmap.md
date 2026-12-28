@@ -2,7 +2,7 @@
 
 本ドキュメントは、`git-dirstat` の**未着手の機能拡張アイデア**を CLI・TUI 横断で一元管理する内部メモです。
 
-- **前提方針**: 外部 `git` CLI エンジン（`>= 1.9.0` 必須、`>= 2.31.0` 推奨）、`context.Context` キャンセル対応、`go-git` / `go-billy` / `sergi/go-diff` / `golang.org/x/sync` 依存ゼロ（詳細は [AGENTS.md](../AGENTS.md)）
+- **前提方針**: 外部 `git` CLI エンジン（`>= 2.0.0` 必須、`>= 2.31.0` 推奨）、`context.Context` キャンセル対応、`go-git` / `go-billy` / `sergi/go-diff` / `golang.org/x/sync` 依存ゼロ（詳細は [AGENTS.md](../AGENTS.md)）
 - **実装済み機能**: [CHANGELOG.md](../CHANGELOG.md)、[git-dirstat-spec.md](git-dirstat-spec.md)、[software-design.md](software-design.md)（[日本語版](software-design.ja.md)）を参照
 
 ---
@@ -30,7 +30,7 @@ SW チームリーダーによるリリース前確認・リスク洗い出し�
 
 ### 2.2 TUI 内での比較範囲・タグ切替
 - **概要**: 上部ヘッダの `Range: ...` を TUI を終了せずに切り替えられるピッカー（タグ・ブランチ・`Working Tree`）。
-- **技術メモ**: Git `>= 1.9.0` 互換の ref 一覧取得、`ResolveCommits` / ストリーミング diff / `FormatComparisonRange` の再実行、`tui.Options` 全 7 ローダーの再生成、`RangeLabel` / `LogRangeLabel` と `RiskLoader` 用 `collectTreeFileChanges` スナップショットの更新、全キャッシュと進行中ロードの世代管理付きリセットが必要。
+- **技術メモ**: Git `>= 2.0.0` 互換の ref 一覧取得、`ResolveCommits` / ストリーミング diff / `FormatComparisonRange` の再実行、`tui.Options` 全 7 ローダーの再生成、`RangeLabel` / `LogRangeLabel` と `RiskLoader` 用 `collectTreeFileChanges` スナップショットの更新、全キャッシュと進行中ロードの世代管理付きリセットが必要。
 
 ### 2.3 リスク分析 Phase 2
 - **概要**: 実装済みのリスク指標（`c` キー、[tui-risk-guide.md](tui-risk-guide.md)）の拡張。
