@@ -17,8 +17,11 @@ type Options struct {
 	NoColor     bool
 	SortField   string
 	Reverse     bool
-	Stdin       io.Reader
-	Stdout      io.Writer
+	// IgnoreWhitespace initializes the right-pane Diff view in ignore-whitespace mode
+	// when DiffLoader is configured (does not affect tree re-aggregation on toggle).
+	IgnoreWhitespace bool
+	Stdin            io.Reader
+	Stdout           io.Writer
 	// DiffLoader loads a unified diff for a single repository-relative file path on demand,
 	// with optional whitespace-ignore support. When nil, the detail pane falls back to
 	// displaying line-count summaries only and ignore-whitespace toggling (w) is disabled.
@@ -234,6 +237,7 @@ func NewAppModel(report *model.TreeReport, opts Options) *AppModel {
 		detailViewport:      newDetailViewport(30, 18),
 		diffCache:           make(map[string]diffCacheEntry),
 		diffCacheIgnoreWS:   make(map[string]diffCacheEntry),
+		ignoreWhitespace:    opts.IgnoreWhitespace && opts.DiffLoader != nil,
 		showBlame:           opts.ShowBlameDate && opts.BlameLoader != nil && opts.DiffLoader != nil,
 		highlightSameCommit: true,
 		blameCache:          make(map[string]blameCacheEntry),

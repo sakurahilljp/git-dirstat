@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1995,4 +1996,453 @@ func TestWalkCommitHistoryStream_DiffMergesFallbackPathspec(t *testing.T) {
 	if got[oursMerge] {
 		t.Errorf("fallback unexpectedly emitted ours merge %s", oursMerge)
 	}
+}
+
+func TestBuildChurnWalkLogArgs_IgnoreWhitespace(t *testing.T) {
+	t.Parallel()
+	rev := strings.Repeat("a", 40)
+
+	tests := []struct {
+		name           string
+		opts           ChurnWalkOptions
+		useDiffMerges  bool
+		includeParents bool
+		wantW          bool
+	}{
+		{
+			name:  "default numstat without IgnoreWhitespace",
+			opts:  ChurnWalkOptions{IgnoreWhitespace: false},
+			wantW: false,
+		},
+		{
+			name:  "default numstat with IgnoreWhitespace",
+			opts:  ChurnWalkOptions{IgnoreWhitespace: true},
+			wantW: true,
+		},
+		{
+			name:  "fast name-only without IgnoreWhitespace",
+			opts:  ChurnWalkOptions{Fast: true, IgnoreWhitespace: false},
+			wantW: false,
+		},
+		{
+			name:  "fast name-only with IgnoreWhitespace",
+			opts:  ChurnWalkOptions{Fast: true, IgnoreWhitespace: true},
+			wantW: true,
+		},
+		{
+			name:          "diff-merges with IgnoreWhitespace",
+			opts:          ChurnWalkOptions{NoMerges: false, IgnoreWhitespace: true},
+			useDiffMerges: true,
+			wantW:         true,
+		},
+		{
+			name:           "first-parent with IgnoreWhitespace",
+			opts:           ChurnWalkOptions{FirstParent: true, IgnoreWhitespace: true},
+			includeParents: false,
+			wantW:          true,
+		},
+		{
+			name:           "fallback includeParents with IgnoreWhitespace",
+			opts:           ChurnWalkOptions{NoMerges: false, IgnoreWhitespace: true},
+			useDiffMerges:  false,
+			includeParents: true,
+			wantW:          true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			args := buildChurnWalkLogArgs(rev, tc.opts, tc.useDiffMerges, tc.includeParents, nil)
+			wIdx := slices.Index(args, "-w")
+			sepIdx := slices.Index(args, "--")
+			if (wIdx >= 0) != tc.wantW {
+				t.Fatalf("has -w = %v, want %v (args=%v)", wIdx >= 0, tc.wantW, args)
+			}
+			if tc.wantW && wIdx >= sepIdx {
+				t.Errorf("-w (idx %d) must appear before '--' (idx %d): %v", wIdx, sepIdx, args)
+			}
+		})
+	}
+}
+
+func TestWalkCommitHistoryStream_IgnoreWhitespace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("linear history normal and fast modes", func(t *testing.T) {
+		dir := initTestGitRepo(t)
+		runTestGit(t, dir, "config", "core.autocrlf", "false")
+		t0 := time.Date(2025, 10, 1, 10, 0, 0, 0, time.UTC)
+
+		cBase := commitFilesAtCLI(t, dir, map[string][]byte{
+			"ws.txt":    []byte("alpha\nbeta\n"),
+			"crlf.txt":  []byte("l1\nl2\n"),
+			"mixed.txt": []byte("keep\n\tval := 1\nold := 2\n"),
+		}, nil, "base", t0)
+		cWSOnly := commitFilesAtCLI(t, dir, map[string][]byte{
+			"ws.txt": []byte("alpha   \n\tbeta\n"),
+		}, nil, "ws only", t0.Add(time.Minute))
+		cCRLFOnly := commitFilesAtCLI(t, dir, map[string][]byte{
+			"crlf.txt": []byte("l1\r\nl2\r\n"),
+		}, nil, "crlf only", t0.Add(2*time.Minute))
+		cMixed := commitFilesAtCLI(t, dir, map[string][]byte{
+			"mixed.txt": []byte("keep\n    val := 1\nnew := 3\n"),
+		}, nil, "mixed", t0.Add(3*time.Minute))
+		cBlank := commitFilesAtCLI(t, dir, map[string][]byte{
+			"ws.txt": []byte("alpha   \n\n\tbeta\n"),
+		}, nil, "blank line", t0.Add(4*time.Minute))
+
+		repoCtx := testRepoContext(dir)
+		collect := func(t *testing.T, opts ChurnWalkOptions) ([]string, map[string][]model.FileDiff) {
+			t.Helper()
+			var visited []string
+			byCommit := make(map[string][]model.FileDiff)
+			if err := WalkCommitHistoryStream(context.Background(), repoCtx, opts, nil, func(h string, ds []model.FileDiff) error {
+				visited = append(visited, h)
+				byCommit[h] = normalizeDiffs(ds)
+				return nil
+			}); err != nil {
+				t.Fatalf("WalkCommitHistoryStream(%+v): %v", opts, err)
+			}
+			return visited, byCommit
+		}
+
+		// Normal numstat without -w
+		visited, byCommit := collect(t, ChurnWalkOptions{NoMerges: true, IgnoreWhitespace: false})
+		if want := []string{cBlank, cMixed, cCRLFOnly, cWSOnly, cBase}; !reflect.DeepEqual(visited, want) {
+			t.Fatalf("normal visited = %v, want %v", visited, want)
+		}
+		if want := []model.FileDiff{{Path: "mixed.txt", Added: 2, Deleted: 2}}; !reflect.DeepEqual(byCommit[cMixed], want) {
+			t.Errorf("normal cMixed = %+v, want %+v", byCommit[cMixed], want)
+		}
+
+		// Normal numstat with -w
+		visitedW, byCommitW := collect(t, ChurnWalkOptions{NoMerges: true, IgnoreWhitespace: true})
+		if want := []string{cBlank, cMixed, cBase}; !reflect.DeepEqual(visitedW, want) {
+			t.Fatalf("-w visited = %v, want %v", visitedW, want)
+		}
+		if want := []model.FileDiff{{Path: "mixed.txt", Added: 1, Deleted: 1}}; !reflect.DeepEqual(byCommitW[cMixed], want) {
+			t.Errorf("-w cMixed = %+v, want %+v", byCommitW[cMixed], want)
+		}
+		if want := []model.FileDiff{{Path: "ws.txt", Added: 1, Deleted: 0}}; !reflect.DeepEqual(byCommitW[cBlank], want) {
+			t.Errorf("-w cBlank = %+v, want %+v", byCommitW[cBlank], want)
+		}
+
+		// Fast mode without -w
+		visitedFast, _ := collect(t, ChurnWalkOptions{NoMerges: true, Fast: true, IgnoreWhitespace: false})
+		if want := []string{cBlank, cMixed, cCRLFOnly, cWSOnly, cBase}; !reflect.DeepEqual(visitedFast, want) {
+			t.Fatalf("fast visited = %v, want %v", visitedFast, want)
+		}
+
+		// Fast mode with -w omits ws-only and crlf-only commits and keeps zero counts
+		visitedFastW, byCommitFastW := collect(t, ChurnWalkOptions{NoMerges: true, Fast: true, IgnoreWhitespace: true})
+		if want := []string{cBlank, cMixed, cBase}; !reflect.DeepEqual(visitedFastW, want) {
+			t.Fatalf("fast -w visited = %v, want %v", visitedFastW, want)
+		}
+		for _, h := range visitedFastW {
+			for _, d := range byCommitFastW[h] {
+				if d.Added != 0 || d.Deleted != 0 {
+					t.Errorf("fast -w commit %s had non-zero counts: %+v", h, d)
+				}
+			}
+		}
+	})
+
+	t.Run("merge commits whitespace-only vs real diff against parent 1", func(t *testing.T) {
+		dir := initTestGitRepo(t)
+		runTestGit(t, dir, "config", "core.autocrlf", "false")
+		t0 := time.Date(2025, 10, 2, 10, 0, 0, 0, time.UTC)
+
+		base := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("line1\nline2\n")}, nil, "base", t0)
+		mainBr := runTestGit(t, dir, "symbolic-ref", "--short", "HEAD")
+
+		setBranchRefCLI(t, dir, "ws-branch", base)
+		checkoutBranchCLI(t, dir, "ws-branch")
+		p2WS := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("line1   \n\tline2\n")}, nil, "p2 ws", t0.Add(time.Hour))
+
+		checkoutBranchCLI(t, dir, mainBr)
+		mWS := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("line1   \n\tline2\n")}, nil, "merge ws only", t0.Add(2*time.Hour), base, p2WS)
+
+		setBranchRefCLI(t, dir, "real-branch", mWS)
+		checkoutBranchCLI(t, dir, "real-branch")
+		p2Real := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("  line1\nline2-mod\n")}, nil, "p2 real", t0.Add(3*time.Hour))
+
+		checkoutBranchCLI(t, dir, mainBr)
+		mReal := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("  line1\nline2-mod\n")}, nil, "merge real", t0.Add(4*time.Hour), mWS, p2Real)
+
+		repoCtx := testRepoContext(dir)
+		collect := func(ignWS bool) map[string][]model.FileDiff {
+			t.Helper()
+			out := make(map[string][]model.FileDiff)
+			err := WalkCommitHistoryStream(context.Background(), repoCtx, ChurnWalkOptions{
+				NoMerges:         false,
+				IgnoreWhitespace: ignWS,
+			}, nil, func(h string, ds []model.FileDiff) error {
+				out[h] = normalizeDiffs(ds)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("WalkCommitHistoryStream(ignWS=%v): %v", ignWS, err)
+			}
+			return out
+		}
+
+		normal := collect(false)
+		if want := []model.FileDiff{{Path: "a.txt", Added: 2, Deleted: 2}}; !reflect.DeepEqual(normal[mWS], want) {
+			t.Errorf("normal mWS = %+v, want %+v", normal[mWS], want)
+		}
+		if want := []model.FileDiff{{Path: "a.txt", Added: 2, Deleted: 2}}; !reflect.DeepEqual(normal[mReal], want) {
+			t.Errorf("normal mReal = %+v, want %+v", normal[mReal], want)
+		}
+
+		ign := collect(true)
+		if _, exists := ign[mWS]; exists {
+			t.Errorf("expected whitespace-only merge %s to be omitted under -w, got %+v", mWS, ign[mWS])
+		}
+		if _, exists := ign[p2WS]; exists {
+			t.Errorf("expected whitespace-only branch commit %s to be omitted under -w, got %+v", p2WS, ign[p2WS])
+		}
+		if want := []model.FileDiff{{Path: "a.txt", Added: 1, Deleted: 1}}; !reflect.DeepEqual(ign[mReal], want) {
+			t.Errorf("-w mReal = %+v, want %+v", ign[mReal], want)
+		}
+	})
+}
+
+// Serial test: mutates PATH via installFakeGitScript.
+func TestWalkCommitHistoryStream_GitPre231FallbackIgnoreWhitespace(t *testing.T) {
+	dir := initTestGitRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+	t0 := time.Date(2025, 10, 3, 10, 0, 0, 0, time.UTC)
+
+	base := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("line1\nline2\n")}, nil, "base", t0)
+	mainBr := runTestGit(t, dir, "symbolic-ref", "--short", "HEAD")
+
+	setBranchRefCLI(t, dir, "ws-side", base)
+	checkoutBranchCLI(t, dir, "ws-side")
+	p2WS := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("line1   \n\tline2\n")}, nil, "p2 ws", t0.Add(time.Hour))
+
+	checkoutBranchCLI(t, dir, mainBr)
+	mWS := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("line1   \n\tline2\n")}, nil, "merge ws", t0.Add(2*time.Hour), base, p2WS)
+
+	setBranchRefCLI(t, dir, "real-side", mWS)
+	checkoutBranchCLI(t, dir, "real-side")
+	p2Real := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("  line1\nline2-mod\n")}, nil, "p2 real", t0.Add(3*time.Hour))
+
+	checkoutBranchCLI(t, dir, mainBr)
+	mReal := commitFilesAtCLI(t, dir, map[string][]byte{"a.txt": []byte("  line1\nline2-mod\n")}, nil, "merge real", t0.Add(4*time.Hour), mWS, p2Real)
+
+	logFile := filepath.Join(t.TempDir(), "diff-tree.log")
+	quotedLog := "'" + strings.ReplaceAll(logFile, "'", "'\\''") + "'"
+	installFakeGitScript(t, fmt.Sprintf(`
+for arg in "$@"; do
+  if [ "$arg" = "--diff-merges=first-parent" ]; then
+    echo "fatal: unrecognized argument: --diff-merges=first-parent" >&2
+    exit 128
+  fi
+done
+for arg in "$@"; do
+  if [ "$arg" = "diff-tree" ]; then
+    printf '%%s\n' "$*" >> %s
+    break
+  fi
+done
+exec "$REAL_GIT" "$@"
+`, quotedLog))
+
+	repoCtx := testRepoContext(dir)
+	runCase := func(opts ChurnWalkOptions) (map[string][]model.FileDiff, []string) {
+		t.Helper()
+		if err := os.WriteFile(logFile, nil, 0o600); err != nil {
+			t.Fatalf("truncate log: %v", err)
+		}
+		got := make(map[string][]model.FileDiff)
+		if err := WalkCommitHistoryStream(context.Background(), repoCtx, opts, nil, func(h string, ds []model.FileDiff) error {
+			got[h] = normalizeDiffs(ds)
+			return nil
+		}); err != nil {
+			t.Fatalf("WalkCommitHistoryStream fallback(%+v): %v", opts, err)
+		}
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read log: %v", err)
+		}
+		raw := strings.TrimSpace(string(data))
+		var lines []string
+		if raw != "" {
+			lines = strings.Split(raw, "\n")
+		}
+		return got, lines
+	}
+
+	gotW, linesW := runCase(ChurnWalkOptions{IgnoreWhitespace: true})
+	if len(linesW) == 0 {
+		t.Fatal("expected fallback diff-tree invocations to be logged")
+	}
+	for _, line := range linesW {
+		fields := strings.Fields(line)
+		wIdx := slices.Index(fields, "-w")
+		sepIdx := slices.Index(fields, "--")
+		if wIdx < 0 || wIdx >= sepIdx {
+			t.Errorf("expected diff-tree args to emit -w before '--', got: %q", line)
+		}
+	}
+	if _, exists := gotW[mWS]; exists {
+		t.Errorf("fallback -w should omit whitespace-only merge %s, got %+v", mWS, gotW[mWS])
+	}
+	if want := []model.FileDiff{{Path: "a.txt", Added: 1, Deleted: 1}}; !reflect.DeepEqual(gotW[mReal], want) {
+		t.Errorf("fallback -w mReal = %+v, want %+v", gotW[mReal], want)
+	}
+
+	gotFastW, linesFastW := runCase(ChurnWalkOptions{Fast: true, IgnoreWhitespace: true})
+	if len(linesFastW) == 0 {
+		t.Fatal("expected fallback fast diff-tree invocations to be logged")
+	}
+	for _, line := range linesFastW {
+		if !slices.Contains(strings.Fields(line), "-w") {
+			t.Errorf("expected fast fallback diff-tree args to include -w, got: %q", line)
+		}
+	}
+	if _, exists := gotFastW[mWS]; exists {
+		t.Errorf("fallback fast -w should omit whitespace-only merge %s, got %+v", mWS, gotFastW[mWS])
+	}
+	if want := []model.FileDiff{{Path: "a.txt", Added: 0, Deleted: 0}}; !reflect.DeepEqual(gotFastW[mReal], want) {
+		t.Errorf("fallback fast -w mReal = %+v, want %+v", gotFastW[mReal], want)
+	}
+
+	gotNormal, linesNormal := runCase(ChurnWalkOptions{IgnoreWhitespace: false})
+	if len(linesNormal) == 0 {
+		t.Fatal("expected fallback normal diff-tree invocations to be logged")
+	}
+	for _, line := range linesNormal {
+		if slices.Contains(strings.Fields(line), "-w") {
+			t.Errorf("expected normal fallback diff-tree args NOT to include -w, got: %q", line)
+		}
+	}
+	if want := []model.FileDiff{{Path: "a.txt", Added: 2, Deleted: 2}}; !reflect.DeepEqual(gotNormal[mWS], want) {
+		t.Errorf("fallback normal mWS = %+v, want %+v", gotNormal[mWS], want)
+	}
+}
+
+func TestWalkCommitHistoryStream_IgnoreWhitespace_SingleWSCommitEOF(t *testing.T) {
+	t.Parallel()
+	dir := initTestGitRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+	baseTime := time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	c1 := commitFilesAtCLI(t, dir, map[string][]byte{
+		"a.txt": []byte("hello world\n"),
+	}, nil, "base", baseTime)
+	wsHead := commitFilesAtCLI(t, dir, map[string][]byte{
+		"a.txt": []byte("hello   world\n"),
+	}, nil, "ws-only head", baseTime.Add(time.Minute))
+
+	repoCtx := testRepoContext(dir)
+	for _, tc := range []struct {
+		name string
+		opts ChurnWalkOptions
+	}{
+		{name: "max-count 1 normal", opts: ChurnWalkOptions{MaxCount: 1, IgnoreWhitespace: true}},
+		{name: "max-count 1 fast", opts: ChurnWalkOptions{MaxCount: 1, Fast: true, IgnoreWhitespace: true}},
+		{name: "range normal", opts: ChurnWalkOptions{CommitRange: c1 + ".." + wsHead, IgnoreWhitespace: true}},
+		{name: "range fast", opts: ChurnWalkOptions{CommitRange: c1 + ".." + wsHead, Fast: true, IgnoreWhitespace: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count int
+			err := WalkCommitHistoryStream(context.Background(), repoCtx, tc.opts, nil, func(commitHash string, ds []model.FileDiff) error {
+				count++
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("WalkCommitHistoryStream(%+v) failed: %v", tc.opts, err)
+			}
+			if count != 0 {
+				t.Fatalf("expected 0 emitted commits for ws-only head, got %d", count)
+			}
+		})
+	}
+}
+
+func TestConsumeChurnLogStream_EdgeCases(t *testing.T) {
+	t.Parallel()
+	h1 := strings.Repeat("1", 40)
+	h2 := strings.Repeat("2", 40)
+	h3 := strings.Repeat("3", 40)
+
+	t.Run("unterminated trailing newline at EOF after ws-only commit", func(t *testing.T) {
+		stream := "\x1e" + h1 + "\x1f\x00\n"
+		var calls int
+		err := consumeChurnLogStream(strings.NewReader(stream), false, false, nil, nil, func(string, []model.FileDiff) error {
+			calls++
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 0 {
+			t.Fatalf("expected 0 commits, got %d", calls)
+		}
+	})
+
+	t.Run("literal leading newline filename preserved in fast mode", func(t *testing.T) {
+		stream := "\x1e" + h1 + "\x1f\x00\n\nfirst.txt\x00\nsecond.txt\x00"
+		got := make(map[string][]model.FileDiff)
+		err := consumeChurnLogStream(strings.NewReader(stream), true, false, nil, nil, func(h string, ds []model.FileDiff) error {
+			got[h] = ds
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []model.FileDiff{
+			{Path: "\nfirst.txt"},
+			{Path: "\nsecond.txt"},
+		}
+		if !reflect.DeepEqual(got[h1], want) {
+			t.Fatalf("got %+v, want %+v", got[h1], want)
+		}
+	})
+
+	t.Run("consecutive ws-only commits followed by real commit and empty token", func(t *testing.T) {
+		stream := "\x1e" + h1 + "\x1f\x00\n\x1e" + h2 + "\x1f\x00\n\x1e" + h3 + "\x1f\x00\n2\t1\tapp.go\x00\x00"
+		got := make(map[string][]model.FileDiff)
+		var order []string
+		err := consumeChurnLogStream(strings.NewReader(stream), false, false, nil, nil, func(h string, ds []model.FileDiff) error {
+			order = append(order, h)
+			got[h] = ds
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(order, []string{h3}) {
+			t.Fatalf("order = %v, want [%s]", order, h3)
+		}
+		if want := []model.FileDiff{{Path: "app.go", Added: 2, Deleted: 1}}; !reflect.DeepEqual(got[h3], want) {
+			t.Fatalf("got %+v, want %+v", got[h3], want)
+		}
+	})
+
+	t.Run("standalone empty token after separator newline before EOF", func(t *testing.T) {
+		stream := "\x1e" + h1 + "\x1f\x00\n\x00"
+		var calls int
+		err := consumeChurnLogStream(strings.NewReader(stream), false, false, nil, nil, func(string, []model.FileDiff) error {
+			calls++
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 0 {
+			t.Fatalf("expected 0 commits, got %d", calls)
+		}
+	})
+
+	t.Run("truncated diff token after separator newline returns ErrUnexpectedEOF", func(t *testing.T) {
+		stream := "\x1e" + h1 + "\x1f\x00\n1\t0\ttrunc"
+		err := consumeChurnLogStream(strings.NewReader(stream), false, false, nil, nil, func(string, []model.FileDiff) error {
+			return nil
+		})
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF, got %v", err)
+		}
+	})
 }

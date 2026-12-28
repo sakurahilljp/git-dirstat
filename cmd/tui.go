@@ -22,6 +22,7 @@ func NewTUICommand() *cobra.Command {
 	var percentFlag bool
 	var graphFlag bool
 	var statFlag bool
+	var ignoreWhitespaceFlag bool
 
 	tuiCmd := &cobra.Command{
 		Use:           "tui [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
@@ -45,6 +46,7 @@ func NewTUICommand() *cobra.Command {
 	tuiCmd.Flags().BoolVar(&percentFlag, "percent", false, "Show change percentage column")
 	tuiCmd.Flags().BoolVar(&graphFlag, "graph", false, "Show inline change bar graph")
 	tuiCmd.Flags().BoolVar(&statFlag, "stat", false, "Show both percentage and inline bar graph")
+	tuiCmd.Flags().BoolVarP(&ignoreWhitespaceFlag, "ignore-all-space", "w", false, "Ignore whitespace changes when diffing lines (equivalent to git diff -w)")
 
 	return tuiCmd
 }
@@ -103,11 +105,15 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 	}
 
 	pathFilter := treeAgg.PathFilter()
+	diffOpts := gitutil.DiffOptions{
+		PathFilter:       pathFilter,
+		IgnoreWhitespace: cfg.IgnoreWhitespace,
+	}
 
 	if resolved.IsWorkingTree {
-		err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, gitutil.DiffOptions{PathFilter: pathFilter}, treeAgg.Consume)
+		err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, diffOpts, treeAgg.Consume)
 	} else {
-		err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, gitutil.DiffOptions{PathFilter: pathFilter}, treeAgg.Consume)
+		err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, diffOpts, treeAgg.Consume)
 	}
 	if err != nil {
 		return err
@@ -163,6 +169,7 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		NoColor:           cfg.NoColor,
 		SortField:         cfg.Sort,
 		Reverse:           cfg.Reverse,
+		IgnoreWhitespace:  cfg.IgnoreWhitespace,
 		DiffLoader:        diffProvider.LoadContext,
 		BlameLoader:       blameProvider.LoadContext,
 		CommitLoader:      blameProvider.LoadCommitContext,

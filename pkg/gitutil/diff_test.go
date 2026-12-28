@@ -517,3 +517,118 @@ func TestDiffCommitsStream_PathspecArgsVerification(t *testing.T) {
 		t.Errorf("expected metacharacter target to omit pathspec after '--', got args: %q", metaLine)
 	}
 }
+
+func TestDiffCommitsStream_IgnoreWhitespace(t *testing.T) {
+	t.Parallel()
+	dir := initTestGitRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+
+	writeAndAdd := func(rel string, data []byte) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+		runTestGit(t, dir, "add", "--", rel)
+	}
+
+	writeAndAdd("ws_only.txt", []byte("alpha\nbeta\n"))
+	writeAndAdd("crlf_only.txt", []byte("line1\nline2\n"))
+	writeAndAdd("mixed.txt", []byte("keep\n\tval := 1\nold := 2\n"))
+	writeAndAdd("blank_only.txt", []byte("a\nb\n"))
+	writeAndAdd("bin.dat", []byte{0x00, 0x01, 0x02, 0x03})
+	writeAndAdd("src/ws_filtered.txt", []byte("foo\nbar\n"))
+	writeAndAdd("src/mixed_filtered.txt", []byte("\tone\ntwo\n"))
+	runTestGit(t, dir, "commit", "-m", "base")
+	c1 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	writeAndAdd("ws_only.txt", []byte("alpha   \n\tbeta\n"))
+	writeAndAdd("crlf_only.txt", []byte("line1\r\nline2\r\n"))
+	writeAndAdd("mixed.txt", []byte("keep\n    val := 1\nnew := 3\n"))
+	writeAndAdd("blank_only.txt", []byte("a\n\nb\n"))
+	writeAndAdd("bin.dat", []byte{0x00, 0x01, 0xFF, 0xFE})
+	writeAndAdd("empty.txt", []byte{})
+	writeAndAdd("src/ws_filtered.txt", []byte("foo\t\n  bar  \n"))
+	writeAndAdd("src/mixed_filtered.txt", []byte("    one\ntwo modified\n"))
+	runTestGit(t, dir, "commit", "-m", "mixed changes")
+	c2 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	writeAndAdd("ws_only.txt", []byte("  alpha\nbeta  \n"))
+	runTestGit(t, dir, "commit", "-m", "ws only commit")
+	c3 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	repoCtx, err := OpenRepository(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("OpenRepository: %v", err)
+	}
+
+	collect := func(t *testing.T, from, to string, opts DiffOptions) map[string]model.FileDiff {
+		t.Helper()
+		out := make(map[string]model.FileDiff)
+		if err := DiffCommitsStream(context.Background(), repoCtx, from, to, opts, func(d model.FileDiff) error {
+			out[d.Path] = d
+			return nil
+		}); err != nil {
+			t.Fatalf("DiffCommitsStream(%+v): %v", opts, err)
+		}
+		return out
+	}
+
+	t.Run("IgnoreWhitespace false keeps whitespace and CRLF changes", func(t *testing.T) {
+		got := collect(t, c1, c2, DiffOptions{IgnoreWhitespace: false})
+		want := map[string]model.FileDiff{
+			"ws_only.txt":            {Path: "ws_only.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"crlf_only.txt":          {Path: "crlf_only.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"mixed.txt":              {Path: "mixed.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"blank_only.txt":         {Path: "blank_only.txt", Added: 1, Deleted: 0, Status: model.FileStatusModified},
+			"bin.dat":                {Path: "bin.dat", Added: 0, Deleted: 0, IsBinary: true, Status: model.FileStatusModified},
+			"empty.txt":              {Path: "empty.txt", Added: 0, Deleted: 0, Status: model.FileStatusAdded},
+			"src/ws_filtered.txt":    {Path: "src/ws_filtered.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"src/mixed_filtered.txt": {Path: "src/mixed_filtered.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got:\n%+v\nwant:\n%+v", got, want)
+		}
+	})
+
+	t.Run("IgnoreWhitespace true omits ws and CRLF only and retains blank binary empty and real counts", func(t *testing.T) {
+		got := collect(t, c1, c2, DiffOptions{IgnoreWhitespace: true})
+		want := map[string]model.FileDiff{
+			"mixed.txt":              {Path: "mixed.txt", Added: 1, Deleted: 1, Status: model.FileStatusModified},
+			"blank_only.txt":         {Path: "blank_only.txt", Added: 1, Deleted: 0, Status: model.FileStatusModified},
+			"bin.dat":                {Path: "bin.dat", Added: 0, Deleted: 0, IsBinary: true, Status: model.FileStatusModified},
+			"empty.txt":              {Path: "empty.txt", Added: 0, Deleted: 0, Status: model.FileStatusAdded},
+			"src/mixed_filtered.txt": {Path: "src/mixed_filtered.txt", Added: 1, Deleted: 1, Status: model.FileStatusModified},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got:\n%+v\nwant:\n%+v", got, want)
+		}
+	})
+
+	t.Run("IgnoreWhitespace true combined with PathFilter", func(t *testing.T) {
+		pf := filter.NewPathFilter("src/", nil)
+		got := collect(t, c1, c2, DiffOptions{PathFilter: pf, IgnoreWhitespace: true})
+		want := map[string]model.FileDiff{
+			"src/mixed_filtered.txt": {Path: "src/mixed_filtered.txt", Added: 1, Deleted: 1, Status: model.FileStatusModified},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got:\n%+v\nwant:\n%+v", got, want)
+		}
+	})
+
+	t.Run("whitespace-only commit diff yields empty stream when IgnoreWhitespace true", func(t *testing.T) {
+		if got := collect(t, c2, c3, DiffOptions{IgnoreWhitespace: true}); len(got) != 0 {
+			t.Fatalf("expected empty diff map, got %+v", got)
+		}
+		gotNormal := collect(t, c2, c3, DiffOptions{IgnoreWhitespace: false})
+		wantNormal := map[string]model.FileDiff{
+			"ws_only.txt": {Path: "ws_only.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+		}
+		if !reflect.DeepEqual(gotNormal, wantNormal) {
+			t.Fatalf("got:\n%+v\nwant:\n%+v", gotNormal, wantNormal)
+		}
+	})
+}

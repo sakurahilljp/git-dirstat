@@ -475,3 +475,27 @@ func TestRootCommand_CanceledContext(t *testing.T) {
 		}
 	})
 }
+
+func TestRootCommand_IgnoreAllSpaceFlag(t *testing.T) {
+	root := NewRootCommand()
+	flag := root.Flags().Lookup("ignore-all-space")
+	if flag == nil {
+		t.Fatal("root command missing --ignore-all-space flag")
+	}
+	if flag.DefValue != "false" {
+		t.Errorf("default value = %q, want %q", flag.DefValue, "false")
+	}
+	if sh := root.Flags().ShorthandLookup("w"); sh == nil || sh.Name != "ignore-all-space" {
+		t.Fatalf("shorthand -w = %+v, want ignore-all-space", sh)
+	}
+
+	var outBuf bytes.Buffer
+	root.SetOut(&outBuf)
+	root.SetArgs([]string{"--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("root --help failed: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "-w, --ignore-all-space") {
+		t.Errorf("root help missing '-w, --ignore-all-space':\n%s", outBuf.String())
+	}
+}

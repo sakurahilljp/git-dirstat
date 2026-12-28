@@ -578,3 +578,89 @@ func TestE2E_ChurnTargetPathspecAndMaxCount(t *testing.T) {
 	}
 	assertChurnEntries(map[string][2]int{"dir[1]/": {1, 1}}, repMeta.Entries, "-t dir[1]")
 }
+
+func TestE2E_Churn_IgnoreAllSpace(t *testing.T) {
+	t.Parallel()
+	dir := setupTestRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+
+	_ = commitFile(t, dir, "ws/only.txt", "alpha\nbeta\n", "add ws file")
+	_ = commitFile(t, dir, "mixed/app.go", "package mixed\n\tx := 1\ny := 2\n", "add mixed file")
+	_ = commitFile(t, dir, "ws/only.txt", "alpha   \n\tbeta\n", "ws only edit")
+	_ = commitFile(t, dir, "mixed/app.go", "package mixed\n    x := 1\ny := 3\n", "mixed edit")
+
+	runJSON := func(t *testing.T, args ...string) model.ChurnReport {
+		t.Helper()
+		full := append([]string{"churn", "-f", "json"}, args...)
+		out, err := runChurnCmdInDir(dir, full)
+		if err != nil {
+			t.Fatalf("args %v failed: %v\nOutput: %s", full, err, out)
+		}
+		var rep model.ChurnReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("parse churn JSON: %v\nOutput: %s", err, out)
+		}
+		return rep
+	}
+
+	byPath := func(rep model.ChurnReport) map[string]model.ChurnEntry {
+		m := make(map[string]model.ChurnEntry, len(rep.Entries))
+		for _, e := range rep.Entries {
+			m[e.Path] = e
+		}
+		return m
+	}
+
+	t.Run("default churn without -w vs -w and --ignore-all-space", func(t *testing.T) {
+		defRep := runJSON(t)
+		if defRep.Summary.TotalCommits != 4 {
+			t.Fatalf("default TotalCommits = %d, want 4", defRep.Summary.TotalCommits)
+		}
+		defMap := byPath(defRep)
+		if e := defMap["ws/"]; e.Commits != 2 || e.Added != 4 || e.Deleted != 2 {
+			t.Errorf("default ws/ = %+v, want commits=2 added=4 deleted=2", e)
+		}
+		if e := defMap["mixed/"]; e.Commits != 2 || e.Added != 5 || e.Deleted != 2 {
+			t.Errorf("default mixed/ = %+v, want commits=2 added=5 deleted=2", e)
+		}
+
+		for _, flag := range []string{"-w", "--ignore-all-space"} {
+			rep := runJSON(t, flag)
+			if rep.Summary.TotalCommits != 3 {
+				t.Fatalf("%s TotalCommits = %d, want 3 (entries=%+v)", flag, rep.Summary.TotalCommits, rep.Entries)
+			}
+			m := byPath(rep)
+			if e := m["ws/"]; e.Commits != 1 || e.Added != 2 || e.Deleted != 0 {
+				t.Errorf("%s ws/ = %+v, want commits=1 added=2 deleted=0", flag, e)
+			}
+			if e := m["mixed/"]; e.Commits != 2 || e.Added != 4 || e.Deleted != 1 {
+				t.Errorf("%s mixed/ = %+v, want commits=2 added=4 deleted=1", flag, e)
+			}
+		}
+	})
+
+	t.Run("churn --fast without -w vs -w and --ignore-all-space", func(t *testing.T) {
+		defRep := runJSON(t, "--fast")
+		if defRep.Summary.TotalCommits != 4 {
+			t.Fatalf("fast default TotalCommits = %d, want 4", defRep.Summary.TotalCommits)
+		}
+		defMap := byPath(defRep)
+		if e := defMap["ws/"]; e.Commits != 2 || e.Added != 0 || e.Deleted != 0 {
+			t.Errorf("fast default ws/ = %+v, want commits=2 added=0 deleted=0", e)
+		}
+
+		for _, flag := range []string{"-w", "--ignore-all-space"} {
+			rep := runJSON(t, "--fast", flag)
+			if rep.Summary.TotalCommits != 3 {
+				t.Fatalf("fast %s TotalCommits = %d, want 3 (entries=%+v)", flag, rep.Summary.TotalCommits, rep.Entries)
+			}
+			m := byPath(rep)
+			if e := m["ws/"]; e.Commits != 1 || e.Added != 0 || e.Deleted != 0 {
+				t.Errorf("fast %s ws/ = %+v, want commits=1 added=0 deleted=0", flag, e)
+			}
+			if e := m["mixed/"]; e.Commits != 2 || e.Added != 0 || e.Deleted != 0 {
+				t.Errorf("fast %s mixed/ = %+v, want commits=2 added=0 deleted=0", flag, e)
+			}
+		}
+	})
+}

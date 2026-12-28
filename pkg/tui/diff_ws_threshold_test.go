@@ -1230,3 +1230,167 @@ func TestThresholdFilter_EdgeCasesAndHelpDocs(t *testing.T) {
 		}
 	})
 }
+
+func TestIgnoreWhitespace_InitFromOptions(t *testing.T) {
+	t.Run("Options.IgnoreWhitespace true with DiffLoader initializes enabled and loads ignore-ws on Init", func(t *testing.T) {
+		normalCalls := 0
+		ignCalls := 0
+		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
+			NoColor:          true,
+			IgnoreWhitespace: true,
+			DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					ignCalls++
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+ign-init\n"}, nil
+				}
+				normalCalls++
+				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+normal-init\n"}, nil
+			},
+		})
+
+		if !app.ignoreWhitespace || !app.effectiveIgnoreWhitespace() {
+			t.Fatalf("expected ignoreWhitespace and effectiveIgnoreWhitespace true, got %v/%v", app.ignoreWhitespace, app.effectiveIgnoreWhitespace())
+		}
+
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+		// Position cursor on file a.go so Init() dispatches DiffLoader directly.
+		app.cursor = 1
+		cmd := app.Init()
+		if cmd == nil {
+			t.Fatal("expected Init() to return async diff load command for selected file")
+		}
+		_, _ = app.Update(cmd())
+
+		if ignCalls != 1 || normalCalls != 0 {
+			t.Fatalf("expected Init() to request ignoreWhitespace=true once, got ign=%d normal=%d", ignCalls, normalCalls)
+		}
+
+		view := app.View()
+		if !strings.Contains(view, "Details / Diff [ignore-ws]") || !strings.Contains(view, "+ign-init") {
+			t.Errorf("expected ignore-ws header and diff body:\n%s", view)
+		}
+
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+		if footer := app.renderFooter(); !strings.Contains(footer, "[w] IgnoreWS:on") {
+			t.Errorf("expected footer to contain [w] IgnoreWS:on, got %q", footer)
+		}
+
+		// Toggling w turns ignore-ws off and loads normal patch.
+		_, cmd = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}})
+		if app.ignoreWhitespace || app.effectiveIgnoreWhitespace() {
+			t.Fatalf("expected ignoreWhitespace disabled after pressing w")
+		}
+		if cmd == nil {
+			t.Fatal("expected async load command for normal diff after toggling off")
+		}
+		_, _ = app.Update(cmd())
+		if normalCalls != 1 {
+			t.Fatalf("expected normalCalls=1, got %d", normalCalls)
+		}
+		if strings.Contains(app.View(), "[ignore-ws]") || !strings.Contains(app.detailViewport.View(), "+normal-init") {
+			t.Errorf("expected normal diff view after toggle off:\n%s", app.View())
+		}
+		if footer := app.renderFooter(); !strings.Contains(footer, "[w] IgnoreWS") || strings.Contains(footer, "IgnoreWS:on") {
+			t.Errorf("expected footer to show [w] IgnoreWS without :on, got %q", footer)
+		}
+	})
+
+	t.Run("Options.IgnoreWhitespace true with nil DiffLoader stays disabled", func(t *testing.T) {
+		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
+			NoColor:          true,
+			IgnoreWhitespace: true,
+		})
+		if app.ignoreWhitespace || app.effectiveIgnoreWhitespace() {
+			t.Fatalf("expected ignoreWhitespace and effectiveIgnoreWhitespace false when DiffLoader is nil, got %v/%v", app.ignoreWhitespace, app.effectiveIgnoreWhitespace())
+		}
+
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+		app.cursor = 1
+		if cmd := app.Init(); cmd != nil {
+			t.Fatalf("expected nil Init() cmd when DiffLoader is nil")
+		}
+		if strings.Contains(app.View(), "[ignore-ws]") {
+			t.Errorf("unexpected [ignore-ws] header when DiffLoader is nil:\n%s", app.View())
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+		if strings.Contains(app.renderFooter(), "IgnoreWS") {
+			t.Errorf("unexpected IgnoreWS hint in footer when DiffLoader is nil: %q", app.renderFooter())
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}})
+		if app.ignoreWhitespace || app.effectiveIgnoreWhitespace() {
+			t.Errorf("expected pressing w to remain a no-op when DiffLoader is nil")
+		}
+	})
+
+	t.Run("Options.IgnoreWhitespace false defaults to normal diff on Init", func(t *testing.T) {
+		normalCalls := 0
+		ignCalls := 0
+		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
+			NoColor:          true,
+			IgnoreWhitespace: false,
+			DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					ignCalls++
+				} else {
+					normalCalls++
+				}
+				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-old\n+normal\n"}, nil
+			},
+		})
+		if app.ignoreWhitespace || app.effectiveIgnoreWhitespace() {
+			t.Fatalf("expected ignoreWhitespace false")
+		}
+		app.cursor = 1
+		cmd := app.Init()
+		if cmd == nil {
+			t.Fatal("expected Init() load cmd")
+		}
+		_, _ = app.Update(cmd())
+		if normalCalls != 1 || ignCalls != 0 {
+			t.Errorf("got normal=%d ign=%d, want 1/0", normalCalls, ignCalls)
+		}
+	})
+
+	t.Run("Options.IgnoreWhitespace true inherited by commit drill-down", func(t *testing.T) {
+		hash := "abcdef1234567890abcdef1234567890abcdef12"
+		drillRoot := &model.TreeNode{
+			Name: ".", Path: ".", IsDir: true, Depth: 0, Expanded: true, Files: 1, Added: 1, Deleted: 1,
+			Children: []*model.TreeNode{
+				{Name: "x.go", Path: "x.go", Depth: 1, Files: 1, Added: 1, Deleted: 1, Status: model.FileStatusModified},
+			},
+		}
+		app := NewAppModel(buildSimpleFileReport("a.go"), Options{
+			NoColor:          true,
+			IgnoreWhitespace: true,
+			DiffLoader: func(ctx context.Context, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
+			},
+			CommitFilesLoader: func(ctx context.Context, h string) (model.CommitFilesReport, error) {
+				return model.CommitFilesReport{
+					Commit: model.CommitInfo{Hash: hash, ShortHash: hash[:7], Message: "drill"},
+					Tree:   &model.TreeReport{Target: ".", Root: cloneTreeNode(drillRoot)},
+				}, nil
+			},
+			CommitPatchLoader: func(ctx context.Context, h, path string, ignoreWhitespace bool) (model.FilePatch, error) {
+				if ignoreWhitespace {
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-x\n+ign-drill\n"}, nil
+				}
+				return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-x\n+norm-drill\n"}, nil
+			},
+		})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+		if cmd := app.enterCommitDrilldown(hash); cmd != nil {
+			_, _ = app.Update(cmd())
+		}
+		if app.drill == nil || !app.drill.ignoreWhitespace {
+			t.Fatalf("expected drill-down to inherit initial IgnoreWhitespace=true")
+		}
+		_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		if cmd != nil {
+			_, _ = app.Update(cmd())
+		}
+		if !strings.Contains(app.View(), "Commit / Diff [ignore-ws]") || !strings.Contains(app.View(), "+ign-drill") {
+			t.Errorf("expected drill ignore-ws view:\n%s", app.View())
+		}
+	})
+}

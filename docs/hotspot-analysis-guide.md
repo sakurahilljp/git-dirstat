@@ -173,6 +173,7 @@ GitHub / GitLab PR や Issue、`$GITHUB_STEP_SUMMARY` にそのまま貼り付�
 | `--no-merges` | - | `true` | マージコミット（親が2つ以上）をスキップ |
 | `--first-parent` | - | `false` | マージコミット時に第1親のみを辿る |
 | `--fast` | - | `false` | パッチ計算を省略し、コミット回数とファイル数のみ高速集計 |
+| `--ignore-all-space` | `-w` | `false` | 空白・CRLF のみの変更を無視（`git log -w` 相当。`--fast` 併用時は空白判定のため内容比較が走る） |
 | `--percent` | - | `false` | 全体に占める比率列を表示 |
 | `--graph` | - | `false` | インライン変更バーグラフを表示 |
 | `--stat` | - | `false` | `--percent` と `--graph` を同時に有効化 |

@@ -83,6 +83,7 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 
 	tree, _ := cmd.Flags().GetBool("tree")
 	interactive, _ := cmd.Flags().GetBool("interactive")
+	ignoreWhitespace, _ := cmd.Flags().GetBool("ignore-all-space")
 	if tree {
 		format = model.FormatTree
 	}
@@ -148,18 +149,19 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 	}
 
 	return &model.Config{
-		CommitOpts:  *commitOpts,
-		TargetPath:  targetPath,
-		Depth:       depth,
-		Sort:        sortField,
-		Reverse:     reverse,
-		Format:      format,
-		Exclude:     exclude,
-		NoColor:     noColor,
-		ShowPercent: percent,
-		ShowGraph:   graph,
-		Tree:        tree,
-		Interactive: interactive,
+		CommitOpts:       *commitOpts,
+		TargetPath:       targetPath,
+		Depth:            depth,
+		Sort:             sortField,
+		Reverse:          reverse,
+		Format:           format,
+		Exclude:          exclude,
+		NoColor:          noColor,
+		ShowPercent:      percent,
+		ShowGraph:        graph,
+		Tree:             tree,
+		Interactive:      interactive,
+		IgnoreWhitespace: ignoreWhitespace,
 	}, nil
 }
 

@@ -13,7 +13,8 @@ import (
 
 // DiffOptions configures diff computation behavior.
 type DiffOptions struct {
-	PathFilter *filter.PathFilter
+	PathFilter       *filter.PathFilter
+	IgnoreWhitespace bool
 }
 
 // DiffConsumer is a callback that receives individual file diffs as they are computed.
@@ -122,6 +123,11 @@ func DiffCommitsStream(
 		"--raw",
 		"--numstat",
 		"-z",
+	}
+	if opts.IgnoreWhitespace {
+		rawArgs = append(rawArgs, "-w")
+	}
+	rawArgs = append(rawArgs,
 		"--no-ext-diff",
 		"--no-textconv",
 		"--no-color",
@@ -129,7 +135,7 @@ func DiffCommitsStream(
 		fromNorm,
 		toNorm,
 		"--",
-	}
+	)
 	if ps, ok := gitTargetPathspec(opts.PathFilter); ok {
 		rawArgs = append(rawArgs, ps)
 	}
@@ -190,13 +196,18 @@ func DiffWorkingTreeStream(
 		"--raw",
 		"--numstat",
 		"-z",
+	}
+	if opts.IgnoreWhitespace {
+		rawArgs = append(rawArgs, "-w")
+	}
+	rawArgs = append(rawArgs,
 		"--no-ext-diff",
 		"--no-textconv",
 		"--no-color",
 		"--ignore-submodules=none",
 		headNorm,
 		"--",
-	}
+	)
 	if ps, ok := gitTargetPathspec(opts.PathFilter); ok {
 		rawArgs = append(rawArgs, ps)
 	}

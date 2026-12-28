@@ -31,6 +31,7 @@ func NewChurnCommand() *cobra.Command {
 	var noMergesFlag bool
 	var firstParentFlag bool
 	var fastFlag bool
+	var ignoreWhitespaceFlag bool
 	var noColorFlag bool
 	var percentFlag bool
 	var graphFlag bool
@@ -105,13 +106,14 @@ Examples:
 			pathFilter := agg.PathFilter()
 
 			err = gitutil.WalkCommitHistoryStream(ctx, repoCtx, gitutil.ChurnWalkOptions{
-				CommitRange: cfg.CommitRange,
-				Since:       cfg.Since,
-				Until:       cfg.Until,
-				MaxCount:    cfg.MaxCount,
-				NoMerges:    cfg.NoMerges,
-				FirstParent: cfg.FirstParent,
-				Fast:        cfg.Fast,
+				CommitRange:      cfg.CommitRange,
+				Since:            cfg.Since,
+				Until:            cfg.Until,
+				MaxCount:         cfg.MaxCount,
+				NoMerges:         cfg.NoMerges,
+				FirstParent:      cfg.FirstParent,
+				Fast:             cfg.Fast,
+				IgnoreWhitespace: cfg.IgnoreWhitespace,
 			}, pathFilter, func(commitHash string, diffs []model.FileDiff) error {
 				return agg.ConsumeCommit(commitHash, diffs)
 			})
@@ -161,6 +163,7 @@ Examples:
 	flags.BoolVar(&noMergesFlag, "no-merges", true, "do not analyze merge commits with multiple parents")
 	flags.BoolVar(&firstParentFlag, "first-parent", false, "follow only the first parent commit upon seeing a merge commit")
 	flags.BoolVar(&fastFlag, "fast", false, "skip line diff calculations and count commit frequencies and touched files quickly")
+	flags.BoolVarP(&ignoreWhitespaceFlag, "ignore-all-space", "w", false, "ignore whitespace changes when diffing lines (equivalent to git log -w)")
 	flags.BoolVar(&noColorFlag, "no-color", false, "disable colored output")
 	flags.BoolVar(&percentFlag, "percent", false, "show percent column")
 	flags.BoolVar(&graphFlag, "graph", false, "show visual bar graph")
@@ -224,6 +227,7 @@ func parseAndValidateChurn(cmd *cobra.Command, args []string) (*model.ChurnConfi
 	noMerges, _ := cmd.Flags().GetBool("no-merges")
 	firstParent, _ := cmd.Flags().GetBool("first-parent")
 	fast, _ := cmd.Flags().GetBool("fast")
+	ignoreWhitespace, _ := cmd.Flags().GetBool("ignore-all-space")
 
 	sinceStr, _ := cmd.Flags().GetString("since")
 	var sinceTime *time.Time
@@ -297,23 +301,24 @@ func parseAndValidateChurn(cmd *cobra.Command, args []string) (*model.ChurnConfi
 	}
 
 	return &model.ChurnConfig{
-		CommitRange: commitRange,
-		TargetPath:  targetPath,
-		Depth:       depth,
-		Since:       sinceTime,
-		Until:       untilTime,
-		MaxCount:    maxCount,
-		Sort:        sortField,
-		Reverse:     reverse,
-		Top:         top,
-		Format:      format,
-		Exclude:     exclude,
-		NoMerges:    noMerges,
-		FirstParent: firstParent,
-		Fast:        fast,
-		ShowPercent: percent,
-		ShowGraph:   graph,
-		NoColor:     noColor,
+		CommitRange:      commitRange,
+		TargetPath:       targetPath,
+		Depth:            depth,
+		Since:            sinceTime,
+		Until:            untilTime,
+		MaxCount:         maxCount,
+		Sort:             sortField,
+		Reverse:          reverse,
+		Top:              top,
+		Format:           format,
+		Exclude:          exclude,
+		NoMerges:         noMerges,
+		FirstParent:      firstParent,
+		Fast:             fast,
+		IgnoreWhitespace: ignoreWhitespace,
+		ShowPercent:      percent,
+		ShowGraph:        graph,
+		NoColor:          noColor,
 	}, nil
 }
 

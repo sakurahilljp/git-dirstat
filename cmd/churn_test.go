@@ -202,3 +202,56 @@ func TestChurnCommand_CanceledContext(t *testing.T) {
 		}
 	})
 }
+
+func TestChurnCommand_IgnoreAllSpaceFlag(t *testing.T) {
+	cmd := NewChurnCommand()
+	flag := cmd.Flags().Lookup("ignore-all-space")
+	if flag == nil {
+		t.Fatal("churn command missing --ignore-all-space flag")
+	}
+	if flag.DefValue != "false" {
+		t.Errorf("default value = %q, want %q", flag.DefValue, "false")
+	}
+	if sh := cmd.Flags().ShorthandLookup("w"); sh == nil || sh.Name != "ignore-all-space" {
+		t.Fatalf("shorthand -w = %+v, want ignore-all-space", sh)
+	}
+
+	var helpBuf bytes.Buffer
+	helpRoot := NewRootCommand()
+	helpRoot.SetOut(&helpBuf)
+	helpRoot.SetArgs([]string{"churn", "--help"})
+	if err := helpRoot.Execute(); err != nil {
+		t.Fatalf("churn --help failed: %v", err)
+	}
+	if !strings.Contains(helpBuf.String(), "-w, --ignore-all-space") {
+		t.Errorf("churn help missing '-w, --ignore-all-space':\n%s", helpBuf.String())
+	}
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantWS   bool
+		wantFast bool
+	}{
+		{name: "default false", args: nil, wantWS: false, wantFast: false},
+		{name: "short -w", args: []string{"-w"}, wantWS: true, wantFast: false},
+		{name: "long --ignore-all-space", args: []string{"--ignore-all-space"}, wantWS: true, wantFast: false},
+		{name: "explicit --ignore-all-space=false", args: []string{"--ignore-all-space=false"}, wantWS: false, wantFast: false},
+		{name: "combined --fast -w", args: []string{"--fast", "-w"}, wantWS: true, wantFast: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewChurnCommand()
+			if err := c.ParseFlags(tc.args); err != nil {
+				t.Fatalf("ParseFlags(%v): %v", tc.args, err)
+			}
+			cfg, err := parseAndValidateChurn(c, c.Flags().Args())
+			if err != nil {
+				t.Fatalf("parseAndValidateChurn(%v): %v", tc.args, err)
+			}
+			if cfg.IgnoreWhitespace != tc.wantWS || cfg.Fast != tc.wantFast {
+				t.Errorf("got IgnoreWhitespace=%v Fast=%v, want %v/%v", cfg.IgnoreWhitespace, cfg.Fast, tc.wantWS, tc.wantFast)
+			}
+		})
+	}
+}

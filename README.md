@@ -236,6 +236,9 @@ git-dirstat tui
 
 # Compare commits in TUI
 git-dirstat tui main..feature
+
+# Ignore whitespace changes in aggregation and initial right-pane Diff view
+git-dirstat tui -w main..feature
 ```
 - **Navigation**: `↑`/`↓` (`k`/`j`) to move cursor, `Space`/`Enter`/`→` to toggle/expand directories, `←`/`h` to collapse or step to parent, `Tab` to switch focus between Tree and Diff/Blame/Log (on `80–159`-col terminals, toggles `60:40` ↔ `30:70`; on wide terminals `>=160` cols, keeps pane widths fixed with `32%` left capped at `68` cols and the remainder right). In 2-pane mode (`>=80` cols), press `<`/`>` to narrow/widen the left pane by `4` columns (clamped to min `20` left / `10` right, shown as `Width: ±N` in the status bar while non-zero) and `=` to reset to the default width.
 - **Diff / Blame Pane**: When a file is selected, its unified diff is loaded on demand with syntax colors (respecting `--no-color`) and wrapped to pane width. The top header shows the active comparison range (`Working Tree (main)`, `v0.9.0..v0.10.0`, `main...feature`, etc. with branch/tag annotations). When focused (`Tab`), move the logical line cursor (bold active line, or `>` under `--no-color`, starting at line 1) with `j`/`k`/`↑`/`↓`, `u`/`d`/`PgUp`/`PgDn`, and `g`/`G`, and jump between Diff hunks (`@@`) with `]`/`[` (wrapping around). Press `/` to run incremental case-insensitive search (highlighting matches and jumping across `Diff`, `Blame`/`Blame+Date`, and `Log` views; falls back to tree filter on directory `Details / Files`), `n`/`N` to jump to the next/previous match (wrapping around), and `Esc` to clear active search first or return focus to the tree.
@@ -265,6 +268,9 @@ git-dirstat churn --sort churn --top 5
 # Super-fast mode for large repos (skips Myers line diff)
 git-dirstat churn --fast --since="1 year ago"
 
+# Ignore whitespace changes when diffing lines
+git-dirstat churn -w --sort churn
+
 # Generate GitHub PR / CI summary in Markdown
 git-dirstat churn -n 50 -f markdown --stat
 ```
@@ -289,6 +295,7 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
 | `--exclude` | `-e` | `[]` | Exclude paths matching `.gitignore`-compatible patterns (evaluated after file-based patterns). Repeatable. |
 | `--exclude-from` | | `[]` | Exclude paths matching `.gitignore`-compatible patterns from file(s). Repeatable. Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
 | `--no-color` | | `false` | Suppress ANSI color codes in table output. |
+| `--ignore-all-space` | `-w` | `false` | Ignore whitespace changes when diffing lines (equivalent to `git diff -w`). Also supported by `churn` and `tui` (sets initial right-pane Diff state; note `--fast -w` in `churn` still compares blob contents). |
 | `--version` | `-v` | | Print version information and exit. |
 | `--help` | `-h` | | Print help and usage information. |
 

@@ -1524,3 +1524,89 @@ func TestExcludeFileFlagRemoved(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAndValidate_IgnoreAllSpace(t *testing.T) {
+	t.Run("root and tui commands", func(t *testing.T) {
+		commands := []struct {
+			name string
+			new  func() *cobra.Command
+		}{
+			{name: "root", new: NewRootCommand},
+			{name: "tui", new: NewTUICommand},
+		}
+		cases := []struct {
+			name string
+			args []string
+			want bool
+		}{
+			{name: "default false", args: nil, want: false},
+			{name: "short -w", args: []string{"-w"}, want: true},
+			{name: "long --ignore-all-space", args: []string{"--ignore-all-space"}, want: true},
+			{name: "explicit --ignore-all-space=false", args: []string{"--ignore-all-space=false"}, want: false},
+			{name: "combined with -d 2 and -r", args: []string{"-d", "2", "-w", "-r"}, want: true},
+		}
+
+		for _, cmdInfo := range commands {
+			t.Run(cmdInfo.name, func(t *testing.T) {
+				defCmd := cmdInfo.new()
+				flag := defCmd.Flags().Lookup("ignore-all-space")
+				if flag == nil {
+					t.Fatalf("%s missing --ignore-all-space flag", cmdInfo.name)
+				}
+				if flag.DefValue != "false" {
+					t.Errorf("%s --ignore-all-space default = %q, want %q", cmdInfo.name, flag.DefValue, "false")
+				}
+				if sh := defCmd.Flags().ShorthandLookup("w"); sh == nil || sh.Name != "ignore-all-space" {
+					t.Fatalf("%s shorthand -w = %+v, want ignore-all-space", cmdInfo.name, sh)
+				}
+
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						c := cmdInfo.new()
+						if err := c.ParseFlags(tc.args); err != nil {
+							t.Fatalf("ParseFlags(%v): %v", tc.args, err)
+						}
+						cfg, err := ParseAndValidate(c, c.Flags().Args())
+						if err != nil {
+							t.Fatalf("ParseAndValidate(%v): %v", tc.args, err)
+						}
+						if cfg.IgnoreWhitespace != tc.want {
+							t.Errorf("IgnoreWhitespace = %v, want %v", cfg.IgnoreWhitespace, tc.want)
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("minimal command without ignore-all-space safely defaults false", func(t *testing.T) {
+		minimal := &cobra.Command{Use: "minimal"}
+		minimal.Flags().IntP("depth", "d", 1, "Depth")
+		minimal.Flags().StringP("sort", "s", "added", "Sort field")
+		if minimal.Flags().Lookup("ignore-all-space") != nil {
+			t.Fatalf("minimal command should not define ignore-all-space flag")
+		}
+
+		cfg, err := ParseAndValidate(minimal, nil)
+		if err != nil {
+			t.Fatalf("ParseAndValidate() unexpected error: %v", err)
+		}
+		if cfg.IgnoreWhitespace {
+			t.Errorf("IgnoreWhitespace = true, want false")
+		}
+	})
+
+	t.Run("root --tree -w sets both Tree and IgnoreWhitespace", func(t *testing.T) {
+		c := NewRootCommand()
+		if err := c.ParseFlags([]string{"--tree", "-w"}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		cfg, err := ParseAndValidate(c, c.Flags().Args())
+		if err != nil {
+			t.Fatalf("ParseAndValidate: %v", err)
+		}
+		if !cfg.Tree || !cfg.IgnoreWhitespace || cfg.Format != model.FormatTree {
+			t.Errorf("got Tree=%v IgnoreWhitespace=%v Format=%q, want true/true/tree", cfg.Tree, cfg.IgnoreWhitespace, cfg.Format)
+		}
+	})
+}

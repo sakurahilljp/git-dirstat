@@ -1107,3 +1107,137 @@ func TestE2E_TargetPathspecAndExcludes(t *testing.T) {
 	}
 	assertEntryFiles(map[string]int{"dir[1]/": 1}, wtMeta.Entries, "WT diff -t dir[1]")
 }
+
+func TestE2E_IgnoreAllSpace(t *testing.T) {
+	t.Parallel()
+	dir := setupTestRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	writeFile("ws/only.txt", "alpha\nbeta\n")
+	writeFile("crlf/only.txt", "one\ntwo\n")
+	writeFile("mixed/code.go", "package mixed\n\tx := 1\ny := 2\n")
+	writeFile("blank/file.txt", "a\nb\n")
+	runTestGit(t, dir, "add", "-A")
+	runTestGit(t, dir, "commit", "-m", "base")
+	c1 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	writeFile("ws/only.txt", "alpha   \n\tbeta\n")
+	writeFile("crlf/only.txt", "one\r\ntwo\r\n")
+	writeFile("mixed/code.go", "package mixed\n    x := 1\ny := 3\n")
+	writeFile("blank/file.txt", "a\n\nb\n")
+	runTestGit(t, dir, "add", "-A")
+	runTestGit(t, dir, "commit", "-m", "ws and real changes")
+	c2 := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	runJSON := func(t *testing.T, args ...string) model.Report {
+		t.Helper()
+		out, err := runCmdInDir(dir, args...)
+		if err != nil {
+			t.Fatalf("args %v failed: %v\nOutput: %s", args, err, out)
+		}
+		var rep model.Report
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("parse json: %v\nOutput: %s", err, out)
+		}
+		return rep
+	}
+
+	entryByPath := func(rep model.Report) map[string]model.Entry {
+		m := make(map[string]model.Entry, len(rep.Entries))
+		for _, e := range rep.Entries {
+			m[e.Path] = e
+		}
+		return m
+	}
+
+	t.Run("commit diff json default vs -w and --ignore-all-space", func(t *testing.T) {
+		defRep := runJSON(t, c1+".."+c2, "-f", "json")
+		if defRep.Summary.TotalFiles != 4 {
+			t.Fatalf("default TotalFiles = %d, want 4 (entries=%+v)", defRep.Summary.TotalFiles, defRep.Entries)
+		}
+		defMap := entryByPath(defRep)
+		if e := defMap["mixed/"]; e.Added != 2 || e.Deleted != 2 {
+			t.Errorf("default mixed/ = +%d/-%d, want +2/-2", e.Added, e.Deleted)
+		}
+
+		for _, flag := range []string{"-w", "--ignore-all-space"} {
+			rep := runJSON(t, c1+".."+c2, "-f", "json", flag)
+			if rep.Summary.TotalFiles != 2 {
+				t.Fatalf("%s TotalFiles = %d, want 2 (entries=%+v)", flag, rep.Summary.TotalFiles, rep.Entries)
+			}
+			m := entryByPath(rep)
+			if _, ok := m["ws/"]; ok {
+				t.Errorf("%s unexpectedly retained ws/", flag)
+			}
+			if _, ok := m["crlf/"]; ok {
+				t.Errorf("%s unexpectedly retained crlf/", flag)
+			}
+			if e, ok := m["mixed/"]; !ok || e.Added != 1 || e.Deleted != 1 {
+				t.Errorf("%s mixed/ = %+v (ok=%v), want +1/-1", flag, e, ok)
+			}
+			if e, ok := m["blank/"]; !ok || e.Added != 1 || e.Deleted != 0 {
+				t.Errorf("%s blank/ = %+v (ok=%v), want +1/-0", flag, e, ok)
+			}
+		}
+	})
+
+	t.Run("commit diff table with -w and --ignore-all-space", func(t *testing.T) {
+		for _, flag := range []string{"-w", "--ignore-all-space"} {
+			out, err := runCmdInDir(dir, c1+".."+c2, "--no-color", flag)
+			if err != nil {
+				t.Fatalf("table %s failed: %v\nOutput: %s", flag, err, out)
+			}
+			if !strings.Contains(out, "mixed/") || !strings.Contains(out, "blank/") {
+				t.Errorf("table %s missing mixed/ or blank/:\n%s", flag, out)
+			}
+			if strings.Contains(out, "ws/") || strings.Contains(out, "crlf/") {
+				t.Errorf("table %s unexpectedly included ws/ or crlf/:\n%s", flag, out)
+			}
+		}
+	})
+
+	t.Run("working tree diff json default vs -w and --ignore-all-space", func(t *testing.T) {
+		// Apply staged CRLF-only and unstaged whitespace-only, mixed, and blank-line changes relative to c2.
+		writeFile("ws/only.txt", "  alpha\nbeta  \n")
+		writeFile("crlf/only.txt", "one\ntwo\n")
+		runTestGit(t, dir, "add", "crlf/only.txt")
+		writeFile("mixed/code.go", "package mixed\n\tx := 1\ny := 4\n")
+		writeFile("blank/file.txt", "a\n\n\nb\n")
+
+		defRep := runJSON(t, "-f", "json")
+		if defRep.Summary.TotalFiles != 4 {
+			t.Fatalf("WT default TotalFiles = %d, want 4 (entries=%+v)", defRep.Summary.TotalFiles, defRep.Entries)
+		}
+
+		for _, flag := range []string{"-w", "--ignore-all-space"} {
+			rep := runJSON(t, "-f", "json", flag)
+			if rep.Summary.TotalFiles != 2 {
+				t.Fatalf("WT %s TotalFiles = %d, want 2 (entries=%+v)", flag, rep.Summary.TotalFiles, rep.Entries)
+			}
+			m := entryByPath(rep)
+			if _, ok := m["ws/"]; ok {
+				t.Errorf("WT %s unexpectedly retained ws/", flag)
+			}
+			if _, ok := m["crlf/"]; ok {
+				t.Errorf("WT %s unexpectedly retained crlf/", flag)
+			}
+			if e, ok := m["mixed/"]; !ok || e.Added != 1 || e.Deleted != 1 {
+				t.Errorf("WT %s mixed/ = %+v (ok=%v), want +1/-1", flag, e, ok)
+			}
+			if e, ok := m["blank/"]; !ok || e.Added != 1 || e.Deleted != 0 {
+				t.Errorf("WT %s blank/ = %+v (ok=%v), want +1/-0", flag, e, ok)
+			}
+		}
+	})
+}

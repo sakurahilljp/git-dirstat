@@ -784,3 +784,100 @@ func TestDiffWorkingTreeStream_PathspecArgsVerification(t *testing.T) {
 		t.Errorf("expected metacharacter target to omit pathspec after '--', got args: %q", metaLine)
 	}
 }
+
+func TestDiffWorkingTreeStream_IgnoreWhitespace(t *testing.T) {
+	t.Parallel()
+	dir := initTestGitRepo(t)
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+
+	writeFile := func(rel string, data []byte) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	writeAndAdd := func(rel string, data []byte) {
+		t.Helper()
+		writeFile(rel, data)
+		runTestGit(t, dir, "add", "--", rel)
+	}
+
+	writeAndAdd("staged_ws.txt", []byte("a\nb\n"))
+	writeAndAdd("unstaged_ws.txt", []byte("x\ny\n"))
+	writeAndAdd("staged_crlf.txt", []byte("l1\nl2\n"))
+	writeAndAdd("unstaged_crlf.txt", []byte("r1\nr2\n"))
+	writeAndAdd("mixed_staged.txt", []byte("keep\n\tfoo := 1\nbar := 2\n"))
+	writeAndAdd("mixed_unstaged.txt", []byte("keep\n\tval := 1\nold := 2\n"))
+	writeAndAdd("staged_real_unstaged_ws.txt", []byte("hello\nworld\n"))
+	writeAndAdd("blank_only.txt", []byte("p\nq\n"))
+	writeAndAdd("src/ws_only.txt", []byte("s1\ns2\n"))
+	writeAndAdd("src/mixed.txt", []byte("\tm1\nm2\n"))
+	runTestGit(t, dir, "commit", "-m", "initial")
+	headHash := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	// Staged changes
+	stageTestFile(t, dir, "staged_ws.txt", []byte("a   \n\tb\n"))
+	stageTestFile(t, dir, "staged_crlf.txt", []byte("l1\r\nl2\r\n"))
+	stageTestFile(t, dir, "mixed_staged.txt", []byte("keep\n    foo := 1\nbaz := 3\n"))
+	stageTestFile(t, dir, "src/mixed.txt", []byte("    m1\nm2-mod\n"))
+	// Stage a real edit then overwrite in working tree with only whitespace diff relative to HEAD.
+	stageTestFile(t, dir, "staged_real_unstaged_ws.txt", []byte("goodbye\nworld\n"))
+	writeFile("staged_real_unstaged_ws.txt", []byte("  hello\nworld\t\n"))
+
+	// Unstaged changes
+	writeFile("unstaged_ws.txt", []byte("  x\ny\t\n"))
+	writeFile("unstaged_crlf.txt", []byte("r1\r\nr2\r\n"))
+	writeFile("mixed_unstaged.txt", []byte("keep\n    val := 1\nnew := 3\n"))
+	writeFile("blank_only.txt", []byte("p\n\nq\n"))
+	writeFile("src/ws_only.txt", []byte("  s1\ns2  \n"))
+
+	repoCtx := testRepoContext(dir)
+
+	t.Run("IgnoreWhitespace false includes staged and unstaged whitespace and CRLF changes", func(t *testing.T) {
+		got := collectWorkingTreeDiffsMap(t, repoCtx, headHash, DiffOptions{IgnoreWhitespace: false})
+		want := map[string]model.FileDiff{
+			"staged_ws.txt":               {Path: "staged_ws.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"unstaged_ws.txt":             {Path: "unstaged_ws.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"staged_crlf.txt":             {Path: "staged_crlf.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"unstaged_crlf.txt":           {Path: "unstaged_crlf.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"mixed_staged.txt":            {Path: "mixed_staged.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"mixed_unstaged.txt":          {Path: "mixed_unstaged.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"staged_real_unstaged_ws.txt": {Path: "staged_real_unstaged_ws.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"blank_only.txt":              {Path: "blank_only.txt", Added: 1, Deleted: 0, Status: model.FileStatusModified},
+			"src/ws_only.txt":             {Path: "src/ws_only.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+			"src/mixed.txt":               {Path: "src/mixed.txt", Added: 2, Deleted: 2, Status: model.FileStatusModified},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got:\n%+v\nwant:\n%+v", got, want)
+		}
+	})
+
+	t.Run("IgnoreWhitespace true omits ws and CRLF only and retains blank and real line counts", func(t *testing.T) {
+		got := collectWorkingTreeDiffsMap(t, repoCtx, headHash, DiffOptions{IgnoreWhitespace: true})
+		want := map[string]model.FileDiff{
+			"mixed_staged.txt":   {Path: "mixed_staged.txt", Added: 1, Deleted: 1, Status: model.FileStatusModified},
+			"mixed_unstaged.txt": {Path: "mixed_unstaged.txt", Added: 1, Deleted: 1, Status: model.FileStatusModified},
+			"blank_only.txt":     {Path: "blank_only.txt", Added: 1, Deleted: 0, Status: model.FileStatusModified},
+			"src/mixed.txt":      {Path: "src/mixed.txt", Added: 1, Deleted: 1, Status: model.FileStatusModified},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got:\n%+v\nwant:\n%+v", got, want)
+		}
+	})
+
+	t.Run("IgnoreWhitespace true combined with PathFilter", func(t *testing.T) {
+		pf := filter.NewPathFilter("src/", nil)
+		got := collectWorkingTreeDiffsMap(t, repoCtx, headHash, DiffOptions{PathFilter: pf, IgnoreWhitespace: true})
+		want := map[string]model.FileDiff{
+			"src/mixed.txt": {Path: "src/mixed.txt", Added: 1, Deleted: 1, Status: model.FileStatusModified},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got:\n%+v\nwant:\n%+v", got, want)
+		}
+	})
+}

@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
@@ -132,5 +134,55 @@ func TestRunInteractiveTUI_CanceledContext(t *testing.T) {
 	var exitErr *model.ExitCodeError
 	if errors.As(err, &exitErr) {
 		t.Fatalf("expected raw context.Canceled, not ExitCodeError: %v", err)
+	}
+}
+
+func TestTUICommand_IgnoreAllSpaceFlag(t *testing.T) {
+	cmd := NewTUICommand()
+	flag := cmd.Flags().Lookup("ignore-all-space")
+	if flag == nil {
+		t.Fatal("tui command missing --ignore-all-space flag")
+	}
+	if flag.DefValue != "false" {
+		t.Errorf("default value = %q, want %q", flag.DefValue, "false")
+	}
+	if sh := cmd.Flags().ShorthandLookup("w"); sh == nil || sh.Name != "ignore-all-space" {
+		t.Fatalf("shorthand -w = %+v, want ignore-all-space", sh)
+	}
+
+	var helpBuf bytes.Buffer
+	helpRoot := NewRootCommand()
+	helpRoot.SetOut(&helpBuf)
+	helpRoot.SetArgs([]string{"tui", "--help"})
+	if err := helpRoot.Execute(); err != nil {
+		t.Fatalf("tui --help failed: %v", err)
+	}
+	if !strings.Contains(helpBuf.String(), "-w, --ignore-all-space") {
+		t.Errorf("tui help missing '-w, --ignore-all-space':\n%s", helpBuf.String())
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "default false", args: nil, want: false},
+		{name: "short -w", args: []string{"-w"}, want: true},
+		{name: "long --ignore-all-space", args: []string{"--ignore-all-space"}, want: true},
+		{name: "explicit --ignore-all-space=false", args: []string{"--ignore-all-space=false"}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewTUICommand()
+			if err := c.ParseFlags(tc.args); err != nil {
+				t.Fatalf("ParseFlags(%v): %v", tc.args, err)
+			}
+			cfg, err := ParseAndValidate(c, c.Flags().Args())
+			if err != nil {
+				t.Fatalf("ParseAndValidate(%v): %v", tc.args, err)
+			}
+			if cfg.IgnoreWhitespace != tc.want {
+				t.Errorf("IgnoreWhitespace = %v, want %v", cfg.IgnoreWhitespace, tc.want)
+			}
+		})
 	}
 }

@@ -76,6 +76,7 @@ func NewRootCommand() *cobra.Command {
 	var statFlag bool
 	var treeFlag bool
 	var interactiveFlag bool
+	var ignoreWhitespaceFlag bool
 
 	rootCmd := &cobra.Command{
 		Use:           "git-dirstat [OPTIONS] [<commit> [<commit>] | <commit>..<commit> | <commit>...<commit>] [-- <target-path>]",
@@ -138,10 +139,14 @@ func NewRootCommand() *cobra.Command {
 				}
 
 				pathFilter := treeAgg.PathFilter()
+				diffOpts := gitutil.DiffOptions{
+					PathFilter:       pathFilter,
+					IgnoreWhitespace: cfg.IgnoreWhitespace,
+				}
 				if resolved.IsWorkingTree {
-					err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, gitutil.DiffOptions{PathFilter: pathFilter}, treeAgg.Consume)
+					err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, diffOpts, treeAgg.Consume)
 				} else {
-					err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, gitutil.DiffOptions{PathFilter: pathFilter}, treeAgg.Consume)
+					err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, diffOpts, treeAgg.Consume)
 				}
 				if err != nil {
 					return err
@@ -177,10 +182,14 @@ func NewRootCommand() *cobra.Command {
 			pathFilter := agg.PathFilter()
 
 			// 5. Stream Diff & Aggregate
+			diffOpts := gitutil.DiffOptions{
+				PathFilter:       pathFilter,
+				IgnoreWhitespace: cfg.IgnoreWhitespace,
+			}
 			if resolved.IsWorkingTree {
-				err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, gitutil.DiffOptions{PathFilter: pathFilter}, agg.Consume)
+				err = gitutil.DiffWorkingTreeStream(ctx, repoCtx, resolved.HeadHash, diffOpts, agg.Consume)
 			} else {
-				err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, gitutil.DiffOptions{PathFilter: pathFilter}, agg.Consume)
+				err = gitutil.DiffCommitsStream(ctx, repoCtx, resolved.FromHash, resolved.ToHash, diffOpts, agg.Consume)
 			}
 			if err != nil {
 				return err
@@ -229,6 +238,7 @@ func NewRootCommand() *cobra.Command {
 	rootCmd.Flags().BoolVar(&statFlag, "stat", false, "Show both percentage and inline bar graph")
 	rootCmd.Flags().BoolVar(&treeFlag, "tree", false, "Output hierarchical tree view")
 	rootCmd.Flags().BoolVarP(&interactiveFlag, "interactive", "i", false, "Start interactive TUI browser")
+	rootCmd.Flags().BoolVarP(&ignoreWhitespaceFlag, "ignore-all-space", "w", false, "Ignore whitespace changes when diffing lines (equivalent to git diff -w)")
 
 	rootCmd.AddCommand(NewChurnCommand())
 	rootCmd.AddCommand(NewTUICommand())

@@ -27,13 +27,14 @@ type ChurnCommitConsumer func(commitHash string, diffs []model.FileDiff) error
 
 // ChurnWalkOptions controls commit history walking and filtering.
 type ChurnWalkOptions struct {
-	CommitRange string
-	Since       *time.Time
-	Until       *time.Time
-	MaxCount    int
-	NoMerges    bool
-	FirstParent bool
-	Fast        bool
+	CommitRange      string
+	Since            *time.Time
+	Until            *time.Time
+	MaxCount         int
+	NoMerges         bool
+	FirstParent      bool
+	Fast             bool
+	IgnoreWhitespace bool
 }
 
 // WalkCommitHistoryStream walks commit history via the external git CLI and streams diffs per commit.
@@ -87,7 +88,7 @@ func WalkCommitHistoryStream(
 				includeParents,
 				pathFilter,
 				func(parentHash, commitHash string) ([]model.FileDiff, error) {
-					diffs, err := diffCommitFirstParent(ctx, repoCtx.GitDir, parentHash, commitHash, opts.Fast, pathFilter)
+					diffs, err := diffCommitFirstParent(ctx, repoCtx.GitDir, parentHash, commitHash, opts.Fast, opts.IgnoreWhitespace, pathFilter)
 					if err != nil {
 						fallbackErr = err
 						return nil, err
@@ -230,6 +231,9 @@ func buildChurnWalkLogArgs(revSpec string, opts ChurnWalkOptions, useDiffMerges,
 	} else {
 		args = append(args, "--numstat")
 	}
+	if opts.IgnoreWhitespace {
+		args = append(args, "-w")
+	}
 	if targetPathspec != "" {
 		// Prevent History Simplification from dropping side-branch commits merged via
 		// `-s ours` or merge commits touching the target directory (matches full scan + Go filter).
@@ -285,6 +289,7 @@ func diffCommitFirstParent(
 	parentHash string,
 	commitHash string,
 	fast bool,
+	ignoreWhitespace bool,
 	pathFilter *filter.PathFilter,
 ) ([]model.FileDiff, error) {
 	args := []string{
@@ -301,6 +306,9 @@ func diffCommitFirstParent(
 		args = append(args, "--name-only")
 	} else {
 		args = append(args, "--numstat")
+	}
+	if ignoreWhitespace {
+		args = append(args, "-w")
 	}
 	args = append(args, parentHash, commitHash, "--")
 	if ps, ok := gitTargetPathspec(pathFilter); ok {
@@ -501,6 +509,25 @@ func consumeChurnLogStream(
 	}
 
 	for {
+		// Under `git log -z --format=...`, Git emits a single '\n' separator
+		// before a commit's first diff token. When -w suppresses every diff in
+		// a commit, that '\n' either precedes the next commit header or sits
+		// unterminated at EOF (without a trailing '\x00').
+		if expectFirstDiffToken {
+			b, peekErr := br.Peek(1)
+			expectFirstDiffToken = false
+			if peekErr == nil && b[0] == '\n' {
+				_, _ = br.ReadByte()
+				continue
+			}
+			if errors.Is(peekErr, io.EOF) {
+				return flush()
+			}
+			if peekErr != nil {
+				return peekErr
+			}
+		}
+
 		tok, ok, err := readZToken(br)
 		if err != nil {
 			return err
@@ -528,13 +555,6 @@ func consumeChurnLogStream(
 
 		if currentHash == "" {
 			return fmt.Errorf("unexpected git log output format before commit header")
-		}
-		if expectFirstDiffToken {
-			tok = bytes.TrimPrefix(tok, []byte{'\n'})
-			expectFirstDiffToken = false
-			if len(tok) == 0 {
-				continue
-			}
 		}
 		if len(tok) == 0 {
 			continue
