@@ -46,6 +46,10 @@ type Options struct {
 	// RiskLoader optionally loads churn/author risk metrics for the diff tree asynchronously.
 	// When nil, risk badges, churn metrics, and risk/commits sorting are disabled.
 	RiskLoader func(ctx context.Context) (model.RiskReport, error)
+	// SignalLoader optionally scans added diff lines across the tree for attention keywords
+	// (FIXME, HACK, XXX, BUG, TEMP, panic(, TODO) asynchronously on first toggle (! key).
+	// When nil, tree-wide signal badges and Only filtering are disabled (inline Diff highlights remain active).
+	SignalLoader func(ctx context.Context) (model.SignalReport, error)
 	// CommitFilesLoader optionally loads repository-wide changed files and metadata for a single commit.
 	// When nil, commit drill-down (Enter in Log/Blame/Diff) is disabled.
 	CommitFilesLoader func(ctx context.Context, hash string) (model.CommitFilesReport, error)
@@ -166,6 +170,14 @@ type AppModel struct {
 	riskErr                  error
 	riskCancel               context.CancelFunc
 	riskMode                 riskDisplayMode
+	signalReport             *model.SignalReport
+	signalLoading            bool
+	signalLoaded             bool
+	signalErr                error
+	signalCancel             context.CancelFunc
+	signalMode               signalDisplayMode
+	signalHiddenFiles        int
+	activeDiffSignals        model.SignalCounts
 	showSummary              bool
 	summaryPage              int
 	summaryAuthorCursor      int
@@ -452,6 +464,7 @@ func (m *AppModel) cancelViewLoads() {
 func (m *AppModel) cancelAllLoads() {
 	m.cancelViewLoads()
 	m.invalidateRiskLoad()
+	m.invalidateSignalLoad()
 	m.cancelCommitListLoads()
 }
 

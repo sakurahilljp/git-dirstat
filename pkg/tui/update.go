@@ -47,6 +47,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case riskLoadedMsg:
 		return m, m.handleRiskLoaded(msg)
 
+	case signalLoadedMsg:
+		return m, m.handleSignalLoaded(msg)
+
 	case tea.KeyMsg:
 		if m.isFiltering {
 			return m.updateFilterKey(msg)
@@ -408,6 +411,10 @@ func (m *AppModel) updateDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.jumpDiffHunk(-1)
 	case "]":
 		return m, m.jumpDiffHunk(1)
+	case "{":
+		return m, m.jumpDiffSignal(-1)
+	case "}":
+		return m, m.jumpDiffSignal(1)
 	case "u", "ctrl+u":
 		step := m.detailViewport.Height / 2
 		if step < 1 {
@@ -487,6 +494,9 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.threshold != thresholdOff {
 			return m, m.setThresholdMode(thresholdOff)
 		}
+		if m.isSignalOnly() {
+			return m, m.setSignalMode(signalModeBadge)
+		}
 
 	case "up", "k":
 		if m.cursor > 0 {
@@ -561,6 +571,9 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "c":
 		return m, m.cycleRiskMode()
+
+	case "!":
+		return m, m.cycleSignalMode()
 
 	case "C":
 		return m, m.enterCommitListMode()

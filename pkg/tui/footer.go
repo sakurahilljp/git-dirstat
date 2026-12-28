@@ -336,7 +336,10 @@ func (m *AppModel) detailFooterParts(blameEnabled, logEnabled bool) (string, []f
 	case blameEnabled:
 		hints = append(hints, footerHint{text: "[↑/↓/j/k] Line", priority: 3})
 		if m.isDiffViewActive() {
-			hints = append(hints, footerHint{text: "[[/]] Hunk", priority: 1})
+			hints = append(hints,
+				footerHint{text: "[[/]] Hunk", priority: 1},
+				footerHint{text: "[{/}] Signal", priority: 2},
+			)
 			if m.canToggleIgnoreWhitespace() {
 				wsHint := "[w] IgnoreWS"
 				if m.ignoreWhitespace {
@@ -365,7 +368,10 @@ func (m *AppModel) detailFooterParts(blameEnabled, logEnabled bool) (string, []f
 	case logEnabled:
 		hints = append(hints, footerHint{text: "[↑/↓/j/k] Line", priority: 3})
 		if m.isDiffViewActive() {
-			hints = append(hints, footerHint{text: "[[/]] Hunk", priority: 1})
+			hints = append(hints,
+				footerHint{text: "[[/]] Hunk", priority: 1},
+				footerHint{text: "[{/}] Signal", priority: 2},
+			)
 			if m.canToggleIgnoreWhitespace() {
 				wsHint := "[w] IgnoreWS"
 				if m.ignoreWhitespace {
@@ -384,7 +390,10 @@ func (m *AppModel) detailFooterParts(blameEnabled, logEnabled bool) (string, []f
 	default:
 		hints = append(hints, footerHint{text: "[↑/↓/j/k] Line", priority: 3})
 		if m.isDiffViewActive() {
-			hints = append(hints, footerHint{text: "[[/]] Hunk", priority: 1})
+			hints = append(hints,
+				footerHint{text: "[[/]] Hunk", priority: 1},
+				footerHint{text: "[{/}] Signal", priority: 2},
+			)
 			if m.canToggleIgnoreWhitespace() {
 				wsHint := "[w] IgnoreWS"
 				if m.ignoreWhitespace {
@@ -425,6 +434,17 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 			statusParts = append(statusParts, "Risk: full")
 		}
 	}
+	if m.hasSignalLoader() {
+		if m.signalLoading && m.isSignalActive() {
+			statusParts = append(statusParts, "Scanning signals...")
+		} else if m.signalErr != nil && m.isSignalActive() {
+			statusParts = append(statusParts, "Signals: error")
+		} else if m.signalMode == signalModeBadge {
+			statusParts = append(statusParts, "Signals: badge")
+		} else if m.signalMode == signalModeOnly {
+			statusParts = append(statusParts, fmt.Sprintf("Signals: only (%d hidden)", m.signalHiddenFiles))
+		}
+	}
 	if w := m.paneWidthStatusPart(); w != "" {
 		statusParts = append(statusParts, w)
 	}
@@ -458,6 +478,16 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 			hints = append(hints, footerHint{text: "[c] Risk:full", priority: 1})
 		default:
 			hints = append(hints, footerHint{text: "[c] Risk", priority: 2})
+		}
+	}
+	if m.hasSignalLoader() {
+		switch m.signalMode {
+		case signalModeBadge:
+			hints = append(hints, footerHint{text: "[!] Signals:badge", priority: 1})
+		case signalModeOnly:
+			hints = append(hints, footerHint{text: "[!] Signals:only", priority: 1})
+		default:
+			hints = append(hints, footerHint{text: "[!] Signals", priority: 2})
 		}
 	}
 	minPriority := 2

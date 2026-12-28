@@ -182,18 +182,71 @@ func evaluateQueryFilter(root *model.TreeNode, query string) map[*model.TreeNode
 	return matches
 }
 
+func evaluateSignalOnlyFilter(root *model.TreeNode, baseMatches map[*model.TreeNode]bool, report *model.SignalReport) (map[*model.TreeNode]bool, int) {
+	if root == nil {
+		return baseMatches, 0
+	}
+	matches := make(map[*model.TreeNode]bool)
+	seen := make(map[string]struct{})
+	hidden := 0
+
+	var walk func(n *model.TreeNode) bool
+	walk = func(n *model.TreeNode) bool {
+		if n == nil {
+			return false
+		}
+		if !n.IsDir {
+			baseOK := baseMatches == nil || baseMatches[n]
+			key := model.NormalizeRiskFilePath(n.Path)
+			sigOK := false
+			if report != nil && key != "" {
+				if c, ok := report.Files[key]; ok && c.Total > 0 {
+					sigOK = true
+				}
+			}
+			dedupKey := key
+			if dedupKey == "" {
+				dedupKey = n.Path
+			}
+			if _, dup := seen[dedupKey]; !dup {
+				seen[dedupKey] = struct{}{}
+				if baseOK && !sigOK {
+					hidden++
+				}
+			}
+			matched := baseOK && sigOK
+			matches[n] = matched
+			return matched
+		}
+		anyChild := false
+		for _, ch := range n.Children {
+			if walk(ch) {
+				anyChild = true
+			}
+		}
+		matches[n] = anyChild
+		return anyChild
+	}
+
+	walk(root)
+	return matches, hidden
+}
+
 func (m *AppModel) rebuildVisibleNodes() {
 	m.visibleNodes = nil
 	if m.report == nil || m.report.Root == nil {
 		m.thresholdHiddenFiles = 0
+		m.signalHiddenFiles = 0
 		return
 	}
 
 	authorActive := m.authorFilterKey != ""
-	filterActive := m.filterQuery != "" || authorActive || m.threshold != thresholdOff
+	signalOnlyActive := m.isSignalOnly() && m.signalLoaded && m.signalErr == nil
+	baseFilterActive := m.filterQuery != "" || authorActive || m.threshold != thresholdOff
+	filterActive := baseFilterActive || signalOnlyActive
 
 	var matches map[*model.TreeNode]bool
-	if !filterActive {
+	if !baseFilterActive {
 		m.thresholdHiddenFiles = 0
 	} else {
 		var touched map[string]struct{}
@@ -202,6 +255,11 @@ func (m *AppModel) rebuildVisibleNodes() {
 		}
 		totalChanges := reportTotalChanges(m.report)
 		matches, m.thresholdHiddenFiles = evaluateTreeFilters(m.report.Root, m.filterQuery, authorActive, touched, m.threshold, totalChanges)
+	}
+	if signalOnlyActive {
+		matches, m.signalHiddenFiles = evaluateSignalOnlyFilter(m.report.Root, matches, m.signalReport)
+	} else {
+		m.signalHiddenFiles = 0
 	}
 
 	var collect func(node *model.TreeNode, prefix string, isLast bool, isRoot bool)
@@ -226,7 +284,7 @@ func (m *AppModel) rebuildVisibleNodes() {
 		})
 
 		expanded := node.Expanded
-		if m.filterQuery != "" || authorActive {
+		if m.filterQuery != "" || authorActive || signalOnlyActive {
 			expanded = true // Auto-expand matching descendants in filter mode
 		}
 

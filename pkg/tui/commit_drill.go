@@ -64,6 +64,7 @@ type commitDrillState struct {
 	activeDiffPath       string
 	activeIsDir          bool
 	lastDiffWidth        int
+	activeDiffSignals    model.SignalCounts
 	patchLoadSeq         int
 	patchLoading         bool
 	patchLoadingPath     string
@@ -78,6 +79,7 @@ type commitDrillState struct {
 	searchPrevCursor     int
 	searchAnchorCursor   int
 	searchPendingJump    bool
+	mainSelectionDirty   bool
 }
 
 func cloneCommitFilesReport(src model.CommitFilesReport) model.CommitFilesReport {
@@ -235,6 +237,7 @@ func (m *AppModel) exitCommitDrilldownCmd() tea.Cmd {
 	if m.drill == nil {
 		return nil
 	}
+	selectionDirty := m.drill.mainSelectionDirty
 	m.cancelDrillLoads()
 	m.drill = nil
 	if m.leftMode == leftPaneCommits {
@@ -242,6 +245,9 @@ func (m *AppModel) exitCommitDrilldownCmd() tea.Cmd {
 		return m.ensureCommitListPreviewLoaded()
 	}
 	m.syncDetailLayout()
+	if selectionDirty {
+		return m.onSelectionChanged()
+	}
 	curr := m.currentNode()
 	var diffCmd, logCmd, blameCmd, commitCmd tea.Cmd
 	if m.logMode != logModeNone && m.hasLogLoader() {
@@ -333,6 +339,7 @@ func (m *AppModel) toggleDrillIgnoreWhitespace() tea.Cmd {
 	d.detailLineRowStart = nil
 	d.detailLineRowEnd = nil
 	d.searchMatches = nil
+	d.activeDiffSignals = model.SignalCounts{}
 	d.searchPendingJump = d.searchQuery != ""
 	d.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 	loader := m.opts.CommitPatchLoader
@@ -721,6 +728,7 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 		d.detailLines = nil
 		d.detailLineRowStart = nil
 		d.detailLineRowEnd = nil
+		d.activeDiffSignals = model.SignalCounts{}
 		d.clearSearch()
 		d.lastDiffWidth = 0
 		d.detailViewport.SetContent("")
@@ -754,6 +762,7 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 		d.detailLineRowStart = nil
 		d.detailLineRowEnd = nil
 		d.searchMatches = nil
+		d.activeDiffSignals = model.SignalCounts{}
 		d.detailViewport.SetContent(m.styled(diffMetaStyle, "  Patch diff unavailable"))
 		return nil
 	}
@@ -770,6 +779,7 @@ func (m *AppModel) onDrillSelectionChanged() tea.Cmd {
 	d.detailLineRowStart = nil
 	d.detailLineRowEnd = nil
 	d.searchMatches = nil
+	d.activeDiffSignals = model.SignalCounts{}
 	d.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 	d.detailViewport.SetYOffset(0)
 	loader := m.opts.CommitPatchLoader
@@ -800,6 +810,7 @@ func (m *AppModel) refreshDrillDetailViewport(resetScroll bool) {
 		d.detailLineRowStart = nil
 		d.detailLineRowEnd = nil
 		d.searchMatches = nil
+		d.activeDiffSignals = model.SignalCounts{}
 		d.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 		if resetScroll {
 			d.detailViewport.SetYOffset(0)
@@ -827,6 +838,7 @@ func (m *AppModel) renderDrillDiffContent(path string, entry diffCacheEntry, res
 	d.detailLineRowStart = nil
 	d.detailLineRowEnd = nil
 	d.searchMatches = nil
+	d.activeDiffSignals = model.SignalCounts{}
 
 	if entry.err != nil {
 		var rows []string
@@ -924,14 +936,23 @@ func (m *AppModel) renderDrillDiffContent(path string, entry diffCacheEntry, res
 
 	sq := compileSearchQuery(d.searchQuery)
 	searchQuery := d.searchQuery
+	expandedLines := make([]string, len(cleanLines))
 	totalRows := 0
 	for i, clean := range cleanLines {
 		expanded := expandTabs(clean)
+		expandedLines[i] = expanded
 		rowStarts[i] = totalRows
 		totalRows += wrappedRowCount(expanded, bodyWidth)
 		rowEnds[i] = totalRows
 		if !sq.empty() && sq.matches(expanded) {
 			d.searchMatches = append(d.searchMatches, i)
+		}
+	}
+	lineSignalSpans, signalCounts := buildSignalLineData(expandedLines, kinds)
+	d.activeDiffSignals = signalCounts
+	for i := range lineSignalSpans {
+		if len(lineSignalSpans[i]) > 0 {
+			d.detailLines[i].hasSignal = true
 		}
 	}
 
@@ -955,9 +976,10 @@ func (m *AppModel) renderDrillDiffContent(path string, entry diffCacheEntry, res
 			}
 			style := m.styleForHighlight(m.styleForDiffLine(kinds[i]), hl)
 			matchStyle := m.searchMatchStyleForHighlight(hl)
-			expanded := expandTabs(cleanLines[i])
+			expanded := expandedLines[i]
 			spans := findCaseInsensitiveRuneSpans(expanded, searchQuery)
-			wrappedLines, wrappedSpans := wrapLineWithSpans(expanded, bodyWidth, spans)
+			sigSpans := lineSignalSpans[i]
+			wrappedLines, wrappedSpans, wrappedSignals := wrapLineWithSpansAndSignals(expanded, bodyWidth, spans, sigSpans)
 			lineStart := rowStarts[i]
 			for wi, wrapped := range wrappedLines {
 				rowIdx := lineStart + wi
@@ -965,7 +987,11 @@ func (m *AppModel) renderDrillDiffContent(path string, entry diffCacheEntry, res
 					continue
 				}
 				prefix := m.cursorPrefixForLine(hl, wi == 0)
-				row := prefix + renderTextWithSpans(wrapped, style, matchStyle, wrappedSpans[wi], m.opts.NoColor)
+				var wSig []model.SignalSpan
+				if wi < len(wrappedSignals) {
+					wSig = wrappedSignals[wi]
+				}
+				row := prefix + m.renderTextWithSearchAndSignals(wrapped, style, matchStyle, hl, wrappedSpans[wi], wSig)
 				rows = append(rows, m.padHighlightedRow(row, width, hl))
 			}
 		}
@@ -1105,6 +1131,10 @@ func (m *AppModel) updateDrillDetailFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.jumpDrillDiffHunk(-1)
 	case "]":
 		m.jumpDrillDiffHunk(1)
+	case "{":
+		m.jumpDrillDiffSignal(-1)
+	case "}":
+		m.jumpDrillDiffSignal(1)
 	case "w":
 		return m, m.toggleDrillIgnoreWhitespace()
 	case "u", "ctrl+u":
@@ -1650,6 +1680,9 @@ func (m *AppModel) renderDrillDetailPane(width, height int) string {
 			styledSegment{text: "  |  Net: "},
 			styledSegment{text: fmt.Sprintf("%+d", curr.Net), style: m.netStatStyle(curr.Net, lipgloss.Style{})},
 		)
+		if d.activeDiffSignals.Total > 0 {
+			segs = append(segs, m.signalSummarySegments(d.activeDiffSignals)...)
+		}
 		lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 	}
 	lines = append(lines, strings.Repeat("─", width))
@@ -1842,6 +1875,7 @@ func (m *AppModel) renderDrillFooter() string {
 			hints = append(hints,
 				footerHint{text: "[↑/↓/j/k] Line", priority: 3},
 				footerHint{text: "[[/]] Hunk", priority: 1},
+				footerHint{text: "[{/}] Signal", priority: 2},
 			)
 			if m.canToggleDrillIgnoreWhitespace() {
 				wsHint := "[w] IgnoreWS"

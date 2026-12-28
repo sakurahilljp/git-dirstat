@@ -201,10 +201,28 @@ func (m *AppModel) renderTreePane(width, height int) string {
 	if m.threshold != thresholdOff {
 		titleText += fmt.Sprintf(" [%s: %d hidden]", m.threshold.Label(), m.thresholdHiddenFiles)
 	}
+	if m.isSignalOnly() {
+		if m.signalLoading {
+			titleText += " [Signals: scanning...]"
+		} else if m.signalErr != nil {
+			titleText += " [Signals: error]"
+		} else {
+			titleText += fmt.Sprintf(" [Signals: only, %d hidden]", m.signalHiddenFiles)
+		}
+	}
 	title := m.styled(paneTitleStyle, truncateToWidth(titleText, width))
 	lines = append(lines, title)
 
 	if len(m.visibleNodes) == 0 {
+		if m.isSignalOnly() && m.signalLoaded && m.signalErr == nil {
+			header := "  (No added signal keywords found)"
+			if m.filterQuery != "" || m.authorFilterKey != "" || m.threshold != thresholdOff {
+				header = "  (No matching files have added signal keywords)"
+			}
+			lines = append(lines, wrapLine(header, width)...)
+			lines = append(lines, wrapLine("  Press [!] to cycle or [Esc] to show all", width)...)
+			return strings.Join(lines, "\n")
+		}
 		if m.threshold != thresholdOff {
 			header := fmt.Sprintf("  (No files meet threshold %s)", m.threshold.Label())
 			hint := "  Press [t] to cycle or [Esc] to clear"
@@ -298,6 +316,15 @@ func (m *AppModel) renderTreePane(width, height int) string {
 			}
 		}
 
+		if m.isSignalActive() {
+			if sc, ok := m.nodeSignals(n); ok {
+				if sigSegs := m.signalBadgeSegments(sc, hl); len(sigSegs) > 0 {
+					segs = append(segs, styledSegment{text: " ", style: neutral})
+					segs = append(segs, sigSegs...)
+				}
+			}
+		}
+
 		lines = append(lines, m.renderTreeRowSegments(segs, isCursor))
 	}
 
@@ -335,6 +362,9 @@ func (m *AppModel) renderDetailPane(width, height int) string {
 			styledSegment{text: "  |  Net: "},
 			styledSegment{text: fmt.Sprintf("%+d", curr.Net), style: m.netStatStyle(curr.Net, lipgloss.Style{})},
 		)
+		if m.isDiffViewActive() && m.activeDiffSignals.Total > 0 {
+			segs = append(segs, m.signalSummarySegments(m.activeDiffSignals)...)
+		}
 		lines = append(lines, renderTruncatedSegments(segs, width, m.opts.NoColor))
 	}
 	if m.showRiskHeaderLineForHeight(height) {

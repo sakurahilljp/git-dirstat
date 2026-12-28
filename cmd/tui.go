@@ -157,6 +157,15 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		return riskProvider.LoadContext(ctx, fileChanges)
 	}
 
+	signalProvider, err := gitutil.NewSignalProvider(resolved, repoCtx, gitutil.SignalOptions{
+		PathFilter:       pathFilter,
+		IgnoreWhitespace: cfg.IgnoreWhitespace,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = signalProvider.Close() }()
+
 	commitDiffProvider, err := gitutil.NewCommitDiffProvider(repoCtx, gitutil.CommitDiffOptions{})
 	if err != nil {
 		return err
@@ -177,6 +186,7 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		LogRangeLabel:     logProvider.RangeLabel(),
 		RangeLabel:        rangeLabel,
 		RiskLoader:        riskLoader,
+		SignalLoader:      signalProvider.LoadContext,
 		CommitFilesLoader: commitDiffProvider.LoadCommitFilesContext,
 		CommitPatchLoader: commitDiffProvider.LoadCommitFilePatchWithOptionsContext,
 	})

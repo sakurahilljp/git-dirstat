@@ -17,6 +17,7 @@ type detailLogicalLine struct {
 	commitKind   detailLineCommitKind
 	commitHash   string
 	diffKind     diffLineKind
+	hasSignal    bool
 	oldLineNo    int
 	newLineNo    int
 	sourceLineNo int
@@ -461,6 +462,7 @@ func (m *AppModel) refreshDetailViewport(resetScroll bool) {
 		m.detailLineRowStart = nil
 		m.detailLineRowEnd = nil
 		m.detailSearchMatches = nil
+		m.activeDiffSignals = model.SignalCounts{}
 		m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 		if resetScroll {
 			m.detailViewport.SetYOffset(0)

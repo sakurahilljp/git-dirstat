@@ -28,7 +28,7 @@ SW チームリーダーによるリリース前確認・リスク洗い出し�
 
 ### 2.2 TUI 内での比較範囲・タグ切替
 - **概要**: 上部ヘッダの `Range: ...` を TUI を終了せずに切り替えられるピッカー（タグ・ブランチ・`Working Tree`）。
-- **技術メモ**: Git `>= 2.0.0` 互換の ref 一覧取得、`ResolveCommits` / ストリーミング diff / `FormatComparisonRange` の再実行、`tui.Options` 全 7 ローダーの再生成、`RangeLabel` / `LogRangeLabel` と `RiskLoader` 用 `collectTreeFileChanges` スナップショットの更新、全キャッシュと進行中ロードの世代管理付きリセットが必要。
+- **技術メモ**: Git `>= 2.0.0` 互換の ref 一覧取得、`ResolveCommits` / ストリーミング diff / `FormatComparisonRange` の再実行、`tui.Options` 全 8 ローダーの再生成、`RangeLabel` / `LogRangeLabel` と `RiskLoader` 用 `collectTreeFileChanges` スナップショットの更新、全キャッシュと進行中ロードの世代管理付きリセットが必要。
 
 ### 2.3 リスク分析 Phase 2
 - **概要**: 実装済みのリスク指標（`c` キー、[tui-risk-guide.md](tui-risk-guide.md)）の拡張。
@@ -39,8 +39,8 @@ SW チームリーダーによるリリース前確認・リスク洗い出し�
 ### 2.4 テスト未更新ハイライト (`[no-test]`)
 - **概要**: 本番コード（例: `foo.go`, `bar.ts`）が一定行数以上変更されているにもかかわらず、同一ディレクトリや対応テストファイル（`*_test.go`, `*.spec.ts` 等）に変更がない場合に `[no-test]` バッジを付与し、フィルタ抽出を可能にする。
 
-### 2.5 要確認シグナル強調
-- **概要**: 追加・変更行に含まれる `TODO` / `FIXME` / `HACK` / `panic` や、削除比率が極端に高いファイル・機密設定変更を Diff / ツリー上で色・バッジにより強調する。
+### 2.5 要確認シグナル強調（残り候補）
+- **概要**: 追加行の危険ワード強調・ツリー横断スキャン（`FIXME` / `HACK` / `XXX` / `BUG` / `TEMP` / `panic(` / `TODO`）は実装済み。残りの候補として、削除比率が極端に高いファイルや機密・設定ファイル変更の強調が残っている。
 
 ---
 

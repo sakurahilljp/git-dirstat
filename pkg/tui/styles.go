@@ -77,6 +77,16 @@ var (
 	riskLowStyle = lipgloss.NewStyle().
 			Foreground(colorSecondary)
 
+	signalHighStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("231")).
+			Background(lipgloss.Color("160"))
+
+	signalWarnStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("231")).
+			Background(lipgloss.Color("172"))
+
 	riskMetricStyle = lipgloss.NewStyle().
 			Foreground(colorSecondary)
 

@@ -127,6 +127,7 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 	m.detailLineRowStart = nil
 	m.detailLineRowEnd = nil
 	m.detailSearchMatches = nil
+	m.activeDiffSignals = model.SignalCounts{}
 
 	if entry.err != nil {
 		var rows []string
@@ -185,14 +186,23 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 
 	sq := compileSearchQuery(m.detailSearchQuery)
 	searchQuery := m.detailSearchQuery
+	expandedLines := make([]string, len(cleanLines))
 	totalRows := 0
 	for i, clean := range cleanLines {
 		expanded := expandTabs(clean)
+		expandedLines[i] = expanded
 		rowStarts[i] = totalRows
 		totalRows += wrappedRowCount(expanded, bodyWidth)
 		rowEnds[i] = totalRows
 		if !sq.empty() && sq.matches(expanded) {
 			m.detailSearchMatches = append(m.detailSearchMatches, i)
+		}
+	}
+	lineSignalSpans, signalCounts := buildSignalLineData(expandedLines, kinds)
+	m.activeDiffSignals = signalCounts
+	for i := range lineSignalSpans {
+		if len(lineSignalSpans[i]) > 0 {
+			m.detailLines[i].hasSignal = true
 		}
 	}
 
@@ -216,9 +226,10 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 			}
 			style := m.styleForHighlight(m.styleForDiffLine(kinds[i]), hl)
 			matchStyle := m.searchMatchStyleForHighlight(hl)
-			expanded := expandTabs(cleanLines[i])
+			expanded := expandedLines[i]
 			spans := findCaseInsensitiveRuneSpans(expanded, searchQuery)
-			wrappedLines, wrappedSpans := wrapLineWithSpans(expanded, bodyWidth, spans)
+			sigSpans := lineSignalSpans[i]
+			wrappedLines, wrappedSpans, wrappedSignals := wrapLineWithSpansAndSignals(expanded, bodyWidth, spans, sigSpans)
 			lineStart := rowStarts[i]
 			for wi, wrapped := range wrappedLines {
 				rowIdx := lineStart + wi
@@ -226,7 +237,11 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 					continue
 				}
 				prefix := m.cursorPrefixForLine(hl, wi == 0)
-				row := prefix + renderTextWithSpans(wrapped, style, matchStyle, wrappedSpans[wi], m.opts.NoColor)
+				var wSig []model.SignalSpan
+				if wi < len(wrappedSignals) {
+					wSig = wrappedSignals[wi]
+				}
+				row := prefix + m.renderTextWithSearchAndSignals(wrapped, style, matchStyle, hl, wrappedSpans[wi], wSig)
 				rows = append(rows, m.padHighlightedRow(row, width, hl))
 			}
 		}

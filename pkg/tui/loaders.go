@@ -129,6 +129,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 		m.detailLines = nil
 		m.detailLineRowStart = nil
 		m.detailLineRowEnd = nil
+		m.activeDiffSignals = model.SignalCounts{}
 		m.clearDetailSearch()
 		m.pendingLineSync = pendingLineSync{}
 		m.resetCommitDetailState()
@@ -151,6 +152,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 			m.detailLines = nil
 			m.detailLineRowStart = nil
 			m.detailLineRowEnd = nil
+			m.activeDiffSignals = model.SignalCounts{}
 			m.clearDetailSearch()
 			m.pendingLineSync = pendingLineSync{}
 			m.resetCommitDetailState()
@@ -206,6 +208,7 @@ func (m *AppModel) onSelectionChanged() tea.Cmd {
 			m.detailLineRowStart = nil
 			m.detailLineRowEnd = nil
 			m.detailSearchMatches = nil
+			m.activeDiffSignals = model.SignalCounts{}
 			m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 			m.detailViewport.SetYOffset(0)
 		}
@@ -599,6 +602,7 @@ func (m *AppModel) toggleIgnoreWhitespace() tea.Cmd {
 	m.detailLineRowStart = nil
 	m.detailLineRowEnd = nil
 	m.detailSearchMatches = nil
+	m.activeDiffSignals = model.SignalCounts{}
 	m.detailViewport.SetContent(m.styled(diffMetaStyle, "  Loading diff..."))
 	m.detailSearchPendingJump = m.detailSearchQuery != ""
 	return func() tea.Msg {
