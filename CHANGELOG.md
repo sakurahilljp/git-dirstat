@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.6] - 2026-12-28
+
 ### Added
 - Added added-line attention keyword signal highlighting and tree-wide scanning in the interactive TUI: highlights `FIXME`, `HACK`, `XXX`, `BUG`, `TEMP`, `panic(` (`High`, bold white on red background) and `TODO` (`Warn`, bold white on amber background) inside added diff lines (`+`, case-sensitive word-boundary match, search highlights taking priority) in both main Diff and commit drill-down views, summarizes counts in the right-pane `Diff:` header (`Signals: ...`), adds `{` / `}` jumping across signal lines, and provides opt-in tree-wide scanning via `gitutil.SignalProvider` / `tui.Options.SignalLoader` (`!` key cycles `Off` → `Badge` (`[!N]`/`[?N]`) → `Only`, with `Esc` unwinding `Only` back to `Badge`; respects `-w` and `PathFilter`, streams `git diff -p -U0` / `git diff-tree -p -U0` without buffering patch bodies, handles >64KB lines safely, and supports `context.Context` cancellation).
 
