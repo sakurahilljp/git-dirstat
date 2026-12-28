@@ -205,10 +205,10 @@ flowchart TD
   - `ExitCodeError`: Go の `error` インターフェースを満たし、整数終了コード（`1` または `2`）を保持するエラー型。
 
 ### 3.3 `pkg/filter` パッケージ（事前フィルタリング）
-- **責務**: Git エンジン側で不要な差分計算をスキップするための高速な対象境界判定・`.gitignore` 互換除外判定（`doublestar/v4` 利用、ブレース展開無効、ファイル単位の後勝ち否定評価）、およびパターンファイル読込を提供する。
+- **責務**: 循環依存を避けるため `pkg/aggregator` と `pkg/gitutil` の中間に位置し、Git エンジン側で不要な差分計算をスキップするための高速な対象境界判定・`.gitignore` 互換除外判定（`doublestar/v4` 利用、ブレース展開無効、ファイル単位の後勝ち否定評価）、およびパターンファイル読込を提供する。
 - **主要モジュール**:
   - `filter.go`:
-    - `PathFilter`: 除外パターンを検証済み `ignoreRule`（`doublestar.ValidatePattern`）へ事前コンパイルし、対象ディレクトリプレフィックス（先頭 `/` を正規化）と除外ルールを逆順短絡評価（後勝ち）する。
+    - `PathFilter`: 除外パターンを検証済み `ignoreRule`（`doublestar.ValidatePattern`）へ事前コンパイルし、評価対象のファイルパス（先頭 `/` を正規化）を対象ディレクトリプレフィックスおよび除外ルール（逆順短絡評価・後勝ち）と照合する。
     - `ShouldProcess(path)`: 単一パスの処理対象判定を行う。
     - `ShouldProcessChange(from, to)`: 変更ペアを評価し、対象境界をまたぐ移動・リネームを安全に取り扱う。
     - `LoadPatternsFromFile(filePath)`: 外部ファイルから `.gitignore` 互換パターンを 1 行ずつ読み込み、空行と先頭列 `#` コメントをスキップし、エスケープ（`\#`, `\!`, `\ `）を保持したまま非エスケープの末尾スペースを除去する。
@@ -250,7 +250,7 @@ flowchart TD
 - **責務**: ストリーミングで受け取るファイル差分を、グループ化・正規化・決定的にソートされたバケットエントリへ変換する。
 - **主要機能**:
   - **ストリーミングアキュムレータ（`StreamAggregator`）**:
-    - `Consume(model.FileDiff)` によりメモリ計算量 $O(D)$（$D$ = ユニークディレクトリバケット数）で逐次集計する。
+    - `cmd/root.go` から中間スライス `[]model.FileDiff` を確保せず直接パイプ結合され、`Consume(model.FileDiff)` によりメモリ計算量 $O(D + F)$（$D$ = ユニークディレクトリバケット数、$F$ = 重複排除セットに保持するユニーク変更ファイルパス数）で逐次集計する。
     - 後方互換の `Aggregate(diffs, opts)` は内部で `StreamAggregator` へ委譲する。
   - **階層ツリーアキュムレータ（`TreeAggregator`）**:
     - サブツリーメトリクスを集約した再帰的ディレクトリツリー（`*model.TreeNode`）を構築する。

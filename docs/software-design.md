@@ -205,10 +205,10 @@ flowchart TD
   - `ExitCodeError`: Carries integer exit codes (`1` or `2`) conforming to Go's `error` interface.
 
 ### 3.3 `pkg/filter` Package (Pre-filtering)
-- **Responsibilities**: Provides fast target boundary matching and `.gitignore`-compatible exclusion checks (powered by `doublestar/v4` with brace expansion disabled and per-file last-match-wins negation) used by the git engine to skip unneeded diff computations, as well as pattern file loading.
+- **Responsibilities**: Positioned between `pkg/aggregator` and `pkg/gitutil` to avoid circular dependencies, provides fast target boundary matching and `.gitignore`-compatible exclusion checks (powered by `doublestar/v4` with brace expansion disabled and per-file last-match-wins negation) used by the git engine to skip unneeded diff computations, as well as pattern file loading.
 - **Key Modules**:
   - `filter.go`:
-    - `PathFilter`: Pre-compiles exclude patterns into validated `ignoreRule` entries (`doublestar.ValidatePattern`) and evaluates target directory prefix (with leading `/` normalization) and exclusion rules using reverse-order short-circuiting (last match wins).
+    - `PathFilter`: Pre-compiles exclude patterns into validated `ignoreRule` entries (`doublestar.ValidatePattern`) and evaluates file paths (with leading `/` normalization) against the target directory prefix and exclusion rules using reverse-order short-circuiting (last match wins).
     - `ShouldProcess(path)`: Evaluates single path inclusion.
     - `ShouldProcessChange(from, to)`: Evaluates change pairs, safely handling file moves/renames across target boundaries.
     - `LoadPatternsFromFile(filePath)`: Reads `.gitignore`-compatible patterns from an external file line-by-line, skipping empty lines and column-0 `#` comments and stripping unescaped trailing spaces while preserving escapes (`\#`, `\!`, `\ `).
@@ -250,7 +250,7 @@ flowchart TD
 - **Responsibilities**: Transforms streaming file diffs into grouped, normalized, and deterministically sorted bucket entries.
 - **Key Capabilities**:
   - **Streaming Accumulator (`StreamAggregator`)**:
-    - Accumulates metrics on-the-fly via `Consume(model.FileDiff)` with $O(D)$ memory complexity ($D$ = number of unique directory buckets).
+    - Accumulates metrics on-the-fly via `Consume(model.FileDiff)` with $O(D + F)$ memory complexity ($D$ = unique directory buckets, $F$ = unique changed file paths tracked in deduplication sets), piped directly from `cmd/root.go` without materializing an intermediate `[]model.FileDiff` slice.
     - Backward-compatible `Aggregate(diffs, opts)` delegates to `StreamAggregator`.
   - **Hierarchical Tree Accumulator (`TreeAggregator`)**:
     - Builds a recursive directory tree (`*model.TreeNode`) representing nested folders with aggregated subtree metrics.
