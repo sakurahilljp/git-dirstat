@@ -79,4 +79,3 @@ type ChurnReport struct {
 	Summary     ChurnSummary `json:"summary"`
 	Entries     []ChurnEntry `json:"entries"`
 }
-
