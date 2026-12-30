@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -1807,4 +1808,864 @@ func TestSummaryModal_OverviewStatColors(t *testing.T) {
 			t.Errorf("narrow NoColor overview leaked ESC byte")
 		}
 	})
+}
+
+var summaryStatRowPattern = regexp.MustCompile(`(\d+)(f)  (\+)(\d+ *)(/)(\-)(\d+ *)  ( *\d+\.\d+)(%)(?:  ([■·]+))?$`)
+
+type summaryStatCols struct {
+	fCol     int
+	plusCol  int
+	slashCol int
+	minusCol int
+	pctCol   int
+	barCol   int
+	barText  string
+	pctText  string
+	statsStr string
+}
+
+func parseSummaryStatCols(t *testing.T, line string) summaryStatCols {
+	t.Helper()
+	idx := summaryStatRowPattern.FindStringSubmatchIndex(line)
+	if idx == nil {
+		t.Fatalf("line does not match summary stat row format: %q", line)
+	}
+	cols := summaryStatCols{
+		fCol:     lipgloss.Width(line[:idx[4]]),  // group 2: "f"
+		plusCol:  lipgloss.Width(line[:idx[6]]),  // group 3: "+"
+		slashCol: lipgloss.Width(line[:idx[10]]), // group 5: "/"
+		minusCol: lipgloss.Width(line[:idx[12]]), // group 6: "-"
+		pctCol:   lipgloss.Width(line[:idx[18]]), // group 9: "%"
+		barCol:   -1,
+		pctText:  strings.TrimSpace(line[idx[16]:idx[19]]), // groups 8-9: pct value + "%"
+		statsStr: line[idx[2]:idx[19]],                     // groups 1-9
+	}
+	if idx[20] >= 0 {
+		cols.barCol = lipgloss.Width(line[:idx[20]]) // group 10: bar
+		cols.barText = line[idx[20]:idx[21]]
+	}
+	return cols
+}
+
+func extractModalInnerRows(t *testing.T, overlay string) []string {
+	t.Helper()
+	plain := stripANSI(overlay)
+	var rows []string
+	for _, line := range strings.Split(plain, "\n") {
+		if !strings.ContainsRune(line, '║') {
+			continue
+		}
+		start := strings.Index(line, "║")
+		end := strings.LastIndex(line, "║")
+		if end <= start {
+			continue
+		}
+		inner := line[start+len("║") : end]
+		if !strings.HasPrefix(inner, "  ") || !strings.HasSuffix(inner, "  ") {
+			t.Fatalf("unexpected modal horizontal padding on row %q", inner)
+		}
+		rows = append(rows, inner[2:len(inner)-2])
+	}
+	if len(rows) == 0 {
+		t.Fatalf("no double-bordered modal rows found in overlay:\n%s", plain)
+	}
+	return rows
+}
+
+func sectionRows(t *testing.T, lines []string, header string) []string {
+	t.Helper()
+	start := -1
+	for i, line := range lines {
+		if strings.TrimRight(line, " ") == header {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("section header %q not found in:\n%s", header, strings.Join(lines, "\n"))
+	}
+	var out []string
+	for i := start; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "" {
+			break
+		}
+		out = append(out, lines[i])
+	}
+	if len(out) == 0 {
+		t.Fatalf("section %q has no rows in:\n%s", header, strings.Join(lines, "\n"))
+	}
+	return out
+}
+
+func makeUniformDir(name, filePrefix, ext string, count, totalAdded, totalDeleted int) *model.TreeNode {
+	dir := &model.TreeNode{
+		Name:     name,
+		Path:     name,
+		IsDir:    true,
+		Files:    count,
+		Added:    totalAdded,
+		Deleted:  totalDeleted,
+		Net:      totalAdded - totalDeleted,
+		Expanded: false,
+	}
+	if count <= 0 {
+		return dir
+	}
+	addBase, addRem := totalAdded/count, totalAdded%count
+	delBase, delRem := totalDeleted/count, totalDeleted%count
+	dir.Children = make([]*model.TreeNode, 0, count)
+	for i := 0; i < count; i++ {
+		a := addBase
+		d := delBase
+		if i == 0 {
+			a += addRem
+			d += delRem
+		}
+		fileName := fmt.Sprintf("%s%04d%s", filePrefix, i, ext)
+		dir.Children = append(dir.Children, &model.TreeNode{
+			Name:    fileName,
+			Path:    name + fileName,
+			Files:   1,
+			Added:   a,
+			Deleted: d,
+			Net:     a - d,
+			Status:  model.FileStatusModified,
+		})
+	}
+	return dir
+}
+
+func makeScreenshotScaleReport() *model.TreeReport {
+	// Total changes: 43425 + 1300 + 750 + 350 + 225 = 46050
+	// pkg/: 43425 / 46050 = 94.2997% -> 94.3%
+	return &model.TreeReport{
+		Target: ".",
+		Root: &model.TreeNode{
+			Name:     ".",
+			Path:     ".",
+			IsDir:    true,
+			Expanded: true,
+			Children: []*model.TreeNode{
+				makeUniformDir("pkg/", "core", ".go", 56, 28959, 14466),
+				makeUniformDir("docs/", "guide", ".md", 4, 1200, 100),
+				makeUniformDir("test/", "case", "_test.go", 6, 600, 150),
+				makeUniformDir("cmd/", "main", ".go", 2, 300, 50),
+				{Name: "README.md", Path: "README.md", Files: 1, Added: 100, Deleted: 50, Net: 50, Status: model.FileStatusModified},
+				{Name: "go.mod", Path: "go.mod", Files: 1, Added: 50, Deleted: 25, Net: 25, Status: model.FileStatusModified},
+			},
+		},
+	}
+}
+
+func assertAlignedStatColumns(t *testing.T, label string, rows []string, innerWidth int, checkBar bool) []summaryStatCols {
+	t.Helper()
+	if len(rows) == 0 {
+		t.Fatalf("%s: expected non-empty rows", label)
+	}
+	cols := make([]summaryStatCols, len(rows))
+	for i, row := range rows {
+		if w := lipgloss.Width(row); w > innerWidth {
+			t.Errorf("%s row %d visual width %d > innerWidth %d: %q", label, i, w, innerWidth, row)
+		}
+		trimmed := strings.TrimRight(row, " ")
+		c := parseSummaryStatCols(t, trimmed)
+		cols[i] = c
+		if i == 0 {
+			continue
+		}
+		ref := cols[0]
+		if c.fCol != ref.fCol || c.plusCol != ref.plusCol || c.slashCol != ref.slashCol || c.minusCol != ref.minusCol || c.pctCol != ref.pctCol {
+			t.Errorf("%s row %d columns misaligned vs row 0: got (f=%d, +=%d, /=%d, -=%d, %%=%d) want (%d, %d, %d, %d, %d)\nrow0: %q\nrow%d: %q",
+				label, i, c.fCol, c.plusCol, c.slashCol, c.minusCol, c.pctCol,
+				ref.fCol, ref.plusCol, ref.slashCol, ref.minusCol, ref.pctCol,
+				rows[0], i, row)
+		}
+		if checkBar && c.barCol != ref.barCol {
+			t.Errorf("%s row %d barCol=%d, want %d\nrow0: %q\nrow%d: %q",
+				label, i, c.barCol, ref.barCol, rows[0], i, row)
+		}
+	}
+	return cols
+}
+
+func TestSummaryStatWidths(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		w := defaultSummaryStatWidths()
+		want := summaryStatWidths{files: 3, add: 4, del: 4, pct: 6}
+		if w != want {
+			t.Fatalf("defaultSummaryStatWidths() = %+v, want %+v", w, want)
+		}
+		if got := w.statsWidth(); got != 25 {
+			t.Fatalf("default statsWidth() = %d, want 25", got)
+		}
+	})
+
+	t.Run("observe_does_not_shrink_and_expands_independently", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			files   int
+			added   int
+			deleted int
+			pct     float64
+			want    summaryStatWidths
+		}{
+			{
+				name:    "zeros_stay_at_default",
+				files:   0,
+				added:   0,
+				deleted: 0,
+				pct:     0.0,
+				want:    summaryStatWidths{files: 3, add: 4, del: 4, pct: 6},
+			},
+			{
+				name:    "max_4_digit_boundaries_stay_at_default",
+				files:   999,
+				added:   9999,
+				deleted: 9999,
+				pct:     100.0,
+				want:    summaryStatWidths{files: 3, add: 4, del: 4, pct: 6},
+			},
+			{
+				name:    "files_expands_only",
+				files:   1000,
+				added:   12,
+				deleted: 34,
+				pct:     94.3,
+				want:    summaryStatWidths{files: 4, add: 4, del: 4, pct: 6},
+			},
+			{
+				name:    "added_expands_only",
+				files:   56,
+				added:   28959,
+				deleted: 9410,
+				pct:     70.0,
+				want:    summaryStatWidths{files: 3, add: 5, del: 4, pct: 6},
+			},
+			{
+				name:    "deleted_expands_only",
+				files:   56,
+				added:   9410,
+				deleted: 123456,
+				pct:     50.0,
+				want:    summaryStatWidths{files: 3, add: 4, del: 6, pct: 6},
+			},
+			{
+				name:    "pct_expands_beyond_100_percent",
+				files:   1,
+				added:   1,
+				deleted: 1,
+				pct:     1000.0,
+				want:    summaryStatWidths{files: 3, add: 4, del: 4, pct: 7},
+			},
+			{
+				name:    "negative_values_account_for_sign",
+				files:   -100,
+				added:   -1000,
+				deleted: -10000,
+				pct:     -100.0,
+				want:    summaryStatWidths{files: 4, add: 5, del: 6, pct: 7},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				w := defaultSummaryStatWidths()
+				w.observe(tc.files, tc.added, tc.deleted, tc.pct)
+				if w != tc.want {
+					t.Fatalf("after observe(%d, %d, %d, %v): got %+v, want %+v",
+						tc.files, tc.added, tc.deleted, tc.pct, w, tc.want)
+				}
+				formatted := fmt.Sprintf("%*df  +%-*d/-%-*d  %*s",
+					w.files, tc.files,
+					w.add, tc.added,
+					w.del, tc.deleted,
+					w.pct, fmt.Sprintf("%5.1f%%", tc.pct))
+				if got := w.statsWidth(); got != lipgloss.Width(formatted) {
+					t.Errorf("statsWidth() = %d, want formatted width %d (%q)", got, lipgloss.Width(formatted), formatted)
+				}
+			})
+		}
+	})
+
+	t.Run("observe_is_monotonic_across_rows", func(t *testing.T) {
+		w := defaultSummaryStatWidths()
+		w.observe(1234, 123456, 12, 5.0)
+		w.observe(2, 3, 98765, 100.0)
+		w.observe(1, 1, 1, 1000.0)
+		w.observe(0, 0, 0, 0.0)
+		want := summaryStatWidths{files: 4, add: 6, del: 5, pct: 7}
+		if w != want {
+			t.Fatalf("monotonic observe got %+v, want %+v", w, want)
+		}
+		if got := w.statsWidth(); got != 30 {
+			t.Fatalf("statsWidth() = %d, want 30", got)
+		}
+	})
+}
+
+func TestSummaryModal_TopDirectoriesScreenshotWidthAndAlignment(t *testing.T) {
+	setTrueColorProfile(t)
+	rep := makeScreenshotScaleReport()
+
+	for _, noColor := range []bool{true, false} {
+		mode := "truecolor"
+		if noColor {
+			mode = "nocolor"
+		}
+		t.Run(mode, func(t *testing.T) {
+			app := NewAppModel(rep, Options{NoColor: noColor, RangeLabel: "v0.11.0..HEAD"})
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 36})
+			app.showSummary = true
+			app.summaryPage = summaryPageOverview
+
+			innerW, bodyH := app.summaryModalDims()
+			if innerW != 76 {
+				t.Fatalf("summaryModalDims() innerWidth = %d, want 76", innerW)
+			}
+
+			var topRows []string
+			if noColor {
+				lines := app.summaryOverviewLinesForHeight(innerW, bodyH)
+				topRows = sectionRows(t, lines, "Top Directories:")
+			} else {
+				overlay := app.renderSummaryOverlay()
+				assertValidANSISequences(t, overlay)
+				wantPkg := helpAddedStyle.Render("+28959") + helpBodyStyle.Render("/") + helpDeletedStyle.Render("-14466")
+				if !strings.Contains(overlay, wantPkg) {
+					t.Errorf("colored overlay missing pkg/ styled stats %q", wantPkg)
+				}
+				topRows = sectionRows(t, extractModalInnerRows(t, overlay), "Top Directories:")
+			}
+
+			if len(topRows) != 5 {
+				t.Fatalf("expected 5 Top Directories rows, got %d:\n%s", len(topRows), strings.Join(topRows, "\n"))
+			}
+
+			cols := assertAlignedStatColumns(t, "Top Directories ("+mode+")", topRows, innerW, false)
+			for i, row := range topRows {
+				if strings.ContainsRune(row, '…') {
+					t.Errorf("row %d unexpectedly truncated: %q", i, row)
+				}
+				if lipgloss.Width(row) != innerW {
+					t.Errorf("row %d width = %d, want exact %d: %q", i, lipgloss.Width(row), innerW, row)
+				}
+			}
+			if cols[0].pctText != "94.3%" || cols[0].statsStr != "56f  +28959/-14466   94.3%" {
+				t.Errorf("pkg/ row stats = %q (pct=%q), want %q (94.3%%)",
+					cols[0].statsStr, cols[0].pctText, "56f  +28959/-14466   94.3%")
+			}
+			wantDirPrefixes := []string{"  pkg/ ", "  docs/ ", "  test/ ", "  cmd/ ", "  (root files) "}
+			for i, prefix := range wantDirPrefixes {
+				if !strings.HasPrefix(topRows[i], prefix) {
+					t.Errorf("row %d = %q, want prefix %q", i, topRows[i], prefix)
+				}
+			}
+		})
+	}
+}
+
+func TestSummaryModal_DomainBalanceDynamicAlignment(t *testing.T) {
+	setTrueColorProfile(t)
+
+	cases := []struct {
+		name         string
+		report       *model.TreeReport
+		wantCodeStat string
+		wantTestStat string
+		wantZeroStat string
+		wantAddToken string
+		wantDelToken string
+		wantZeroAdd  string
+		wantZeroDel  string
+	}{
+		{
+			name: "mixed_5_and_4_digit_diff_stats",
+			report: &model.TreeReport{
+				Target: ".",
+				Root: &model.TreeNode{
+					Name:     ".",
+					Path:     ".",
+					IsDir:    true,
+					Expanded: true,
+					Children: []*model.TreeNode{
+						makeUniformDir("pkg/", "app", ".go", 42, 21933, 9410),
+						makeUniformDir("test/", "app", "_test.go", 14, 8412, 5107),
+					},
+				},
+			},
+			wantCodeStat: "42f  +21933/-9410",
+			wantTestStat: "14f  +8412 /-5107",
+			wantZeroStat: " 0f  +0    /-0   ",
+			wantAddToken: "+21933",
+			wantDelToken: "-9410",
+			wantZeroAdd:  "+0    ",
+			wantZeroDel:  "-0   ",
+		},
+		{
+			name: "files_ge_1000_with_mixed_diff_stats",
+			report: &model.TreeReport{
+				Target: ".",
+				Root: &model.TreeNode{
+					Name:     ".",
+					Path:     ".",
+					IsDir:    true,
+					Expanded: true,
+					Children: []*model.TreeNode{
+						makeUniformDir("pkg/", "app", ".go", 1050, 21933, 9410),
+						makeUniformDir("test/", "app", "_test.go", 12, 8412, 5107),
+					},
+				},
+			},
+			wantCodeStat: "1050f  +21933/-9410",
+			wantTestStat: "  12f  +8412 /-5107",
+			wantZeroStat: "   0f  +0    /-0   ",
+			wantAddToken: "+21933",
+			wantDelToken: "-9410",
+			wantZeroAdd:  "+0    ",
+			wantZeroDel:  "-0   ",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, noColor := range []bool{true, false} {
+				mode := "truecolor"
+				if noColor {
+					mode = "nocolor"
+				}
+				t.Run(mode, func(t *testing.T) {
+					app := NewAppModel(tc.report, Options{NoColor: noColor})
+					_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 36})
+					app.showSummary = true
+					app.summaryPage = summaryPageOverview
+					innerW, bodyH := app.summaryModalDims()
+
+					var domRows []string
+					if noColor {
+						lines := app.summaryOverviewLinesForHeight(innerW, bodyH)
+						domRows = sectionRows(t, lines, "Domain Balance (by changed lines):")
+					} else {
+						overlay := app.renderSummaryOverlay()
+						assertValidANSISequences(t, overlay)
+						wantCodeColored := helpAddedStyle.Render(tc.wantAddToken) + helpBodyStyle.Render("/") + helpDeletedStyle.Render(tc.wantDelToken)
+						if !strings.Contains(overlay, wantCodeColored) {
+							t.Errorf("overlay missing colored Code stats %q", wantCodeColored)
+						}
+						if strings.Contains(overlay, helpAddedStyle.Render(tc.wantZeroAdd)) {
+							t.Errorf("overlay unexpectedly colored zero added token %q", tc.wantZeroAdd)
+						}
+						if strings.Contains(overlay, helpDeletedStyle.Render(tc.wantZeroDel)) {
+							t.Errorf("overlay unexpectedly colored zero deleted token %q", tc.wantZeroDel)
+						}
+						domRows = sectionRows(t, extractModalInnerRows(t, overlay), "Domain Balance (by changed lines):")
+					}
+
+					if len(domRows) != 5 {
+						t.Fatalf("expected 5 Domain Balance rows, got %d:\n%s", len(domRows), strings.Join(domRows, "\n"))
+					}
+					cols := assertAlignedStatColumns(t, "Domain Balance ("+mode+")", domRows, innerW, true)
+					for i, c := range cols {
+						if c.barCol < 0 || lipgloss.Width(c.barText) != summaryBarWidth {
+							t.Errorf("row %d bar = %q (col=%d), want width %d", i, c.barText, c.barCol, summaryBarWidth)
+						}
+					}
+					if !strings.Contains(domRows[0], tc.wantCodeStat) {
+						t.Errorf("Code row = %q, want substring %q", domRows[0], tc.wantCodeStat)
+					}
+					if !strings.Contains(domRows[1], tc.wantTestStat) {
+						t.Errorf("Tests row = %q, want substring %q", domRows[1], tc.wantTestStat)
+					}
+					if !strings.Contains(domRows[3], tc.wantZeroStat) {
+						t.Errorf("Docs row = %q, want substring %q", domRows[3], tc.wantZeroStat)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSummaryModal_TopDirectoriesLongNamesAndLargeStats(t *testing.T) {
+	setTrueColorProfile(t)
+
+	const (
+		longASCII = "very/long/nested/directory/name/that/definitely/exceeds/available/width/"
+		longCJK   = "機能開発/とても長い日本語ディレクトリ名/さらに深い階層/サブモジュール/"
+		mixedCJK  = "a日本語テストディレクトリ名がとても長くて幅を超えるケース/"
+	)
+
+	rep := &model.TreeReport{
+		Target: ".",
+		Root: &model.TreeNode{
+			Name:     ".",
+			Path:     ".",
+			IsDir:    true,
+			Expanded: true,
+			Children: []*model.TreeNode{
+				makeUniformDir(longASCII, "big", ".go", 1234, 123456, 98765),
+				makeUniformDir(longCJK, "jp", ".go", 56, 28959, 14466),
+				makeUniformDir(mixedCJK, "mx", ".go", 10, 12345, 6789),
+				makeUniformDir("tiny/", "ok", ".go", 1, 5, 2),
+			},
+		},
+	}
+
+	for _, noColor := range []bool{true, false} {
+		mode := "truecolor"
+		if noColor {
+			mode = "nocolor"
+		}
+		t.Run(mode, func(t *testing.T) {
+			app := NewAppModel(rep, Options{NoColor: noColor})
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 36})
+			app.showSummary = true
+			app.summaryPage = summaryPageOverview
+			innerW, bodyH := app.summaryModalDims()
+
+			var topRows []string
+			if noColor {
+				topRows = sectionRows(t, app.summaryOverviewLinesForHeight(innerW, bodyH), "Top Directories:")
+			} else {
+				overlay := app.renderSummaryOverlay()
+				assertValidANSISequences(t, overlay)
+				wantBig := helpAddedStyle.Render("+123456") + helpBodyStyle.Render("/") + helpDeletedStyle.Render("-98765")
+				if !strings.Contains(overlay, wantBig) {
+					t.Errorf("overlay missing intact colored 6-digit stats %q", wantBig)
+				}
+				topRows = sectionRows(t, extractModalInnerRows(t, overlay), "Top Directories:")
+			}
+
+			if len(topRows) != 4 {
+				t.Fatalf("expected 4 Top Directories rows, got %d:\n%s", len(topRows), strings.Join(topRows, "\n"))
+			}
+
+			cols := assertAlignedStatColumns(t, "Top Directories long names ("+mode+")", topRows, innerW, false)
+			for i, row := range topRows {
+				if lipgloss.Width(row) != innerW {
+					t.Errorf("row %d width = %d, want exact %d: %q", i, lipgloss.Width(row), innerW, row)
+				}
+			}
+			// Only the 3 long directory names should be truncated with ellipsis; stats and % stay intact.
+			for i := 0; i < 3; i++ {
+				if !strings.ContainsRune(topRows[i], '…') {
+					t.Errorf("row %d directory name should be truncated with ellipsis: %q", i, topRows[i])
+				}
+				if strings.ContainsRune(cols[i].statsStr, '…') {
+					t.Errorf("row %d stats were truncated: %q", i, cols[i].statsStr)
+				}
+			}
+			if strings.ContainsRune(topRows[3], '…') {
+				t.Errorf("short dir tiny/ should not be truncated: %q", topRows[3])
+			}
+			wantStats := []string{
+				"1234f  +123456/-98765   78.0%",
+				"  56f  +28959 /-14466   15.2%",
+				"  10f  +12345 /-6789     6.7%",
+				"   1f  +5     /-2        0.0%",
+			}
+			for i, want := range wantStats {
+				if !strings.HasSuffix(topRows[i], "  "+want) {
+					t.Errorf("row %d = %q, want suffix %q", i, topRows[i], "  "+want)
+				}
+			}
+		})
+	}
+}
+
+func TestSummaryModal_NarrowBoundariesForDynamicColumns(t *testing.T) {
+	setTrueColorProfile(t)
+
+	hugeRep := &model.TreeReport{
+		Target: ".",
+		Root: &model.TreeNode{
+			Name:     ".",
+			Path:     ".",
+			IsDir:    true,
+			Expanded: true,
+			Children: []*model.TreeNode{
+				makeUniformDir("pkg/", "huge", ".go", 1234, 123456, 654321),
+				makeUniformDir("docs/", "doc", ".md", 10, 50, 20),
+			},
+		},
+	}
+
+	t.Run("domain_balance_bar_clamping_huge_stats", func(t *testing.T) {
+		// statsWidth = (4+1)+2+(1+6)+1+(1+6)+2+6 = 30
+		// domainFixedWithBarSep = 2+12+2+30+2 = 48
+		// Fixed width without bar separator = 46.
+		tests := []struct {
+			innerWidth    int
+			wantBarW      int
+			expectPctFull bool
+		}{
+			{innerWidth: 60, wantBarW: 12, expectPctFull: true}, // barW=14 clamped to 12
+			{innerWidth: 53, wantBarW: 5, expectPctFull: true},  // barW=8 clamped to 5
+			{innerWidth: 49, wantBarW: 1, expectPctFull: true},  // minimum positive bar width
+			{innerWidth: 48, wantBarW: 0, expectPctFull: true},  // exact boundary where separator+bar omitted
+			{innerWidth: 46, wantBarW: 0, expectPctFull: true},  // exact fit without bar separator
+			{innerWidth: 45, wantBarW: 0, expectPctFull: false}, // narrower than fixed text: truncates without panic
+		}
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("innerWidth_%d", tc.innerWidth), func(t *testing.T) {
+				for _, noColor := range []bool{true, false} {
+					app := NewAppModel(hugeRep, Options{NoColor: noColor})
+					// summaryModalDims clamps innerWidth = m.width - 6 when m.width - 6 < 76 (floor 20).
+					app.width = tc.innerWidth + 6
+					app.height = 36
+					app.showSummary = true
+					app.summaryPage = summaryPageOverview
+
+					innerW, bodyH := app.summaryModalDims()
+					if innerW != tc.innerWidth {
+						t.Fatalf("summaryModalDims() innerW = %d, want %d", innerW, tc.innerWidth)
+					}
+
+					plainLines := app.summaryOverviewLinesForHeight(innerW, bodyH)
+					plainDom := sectionRows(t, plainLines, "Domain Balance (by changed lines):")
+					for i, row := range plainDom {
+						if w := lipgloss.Width(row); w > innerW {
+							t.Errorf("plain row %d width %d > %d: %q", i, w, innerW, row)
+						}
+						if tc.wantBarW == 0 {
+							if strings.ContainsAny(row, "■·") {
+								t.Errorf("row %d unexpectedly rendered bar when domainBarW=0: %q", i, row)
+							}
+							if tc.expectPctFull && !strings.HasSuffix(row, "%") {
+								t.Errorf("row %d should end cleanly with %% (no trailing bar separator): %q", i, row)
+							}
+						}
+					}
+
+					if tc.expectPctFull {
+						cols := assertAlignedStatColumns(t, fmt.Sprintf("domain w=%d", innerW), plainDom, innerW, tc.wantBarW > 0)
+						for i, c := range cols {
+							if lipgloss.Width(c.barText) != tc.wantBarW {
+								t.Errorf("row %d barText=%q width=%d, want %d", i, c.barText, lipgloss.Width(c.barText), tc.wantBarW)
+							}
+						}
+					}
+
+					if !noColor {
+						overlay := app.renderSummaryOverlay()
+						assertValidANSISequences(t, overlay)
+						ovDom := sectionRows(t, extractModalInnerRows(t, overlay), "Domain Balance (by changed lines):")
+						for i, row := range ovDom {
+							if w := lipgloss.Width(row); w > innerW {
+								t.Errorf("overlay row %d width %d > %d: %q", i, w, innerW, row)
+							}
+						}
+						if tc.expectPctFull {
+							ovCols := assertAlignedStatColumns(t, fmt.Sprintf("domain overlay w=%d", innerW), ovDom, innerW, tc.wantBarW > 0)
+							for i, c := range ovCols {
+								if lipgloss.Width(c.barText) != tc.wantBarW {
+									t.Errorf("overlay row %d barText=%q width=%d, want %d", i, c.barText, lipgloss.Width(c.barText), tc.wantBarW)
+								}
+							}
+						}
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("domain_balance_bar_clamping_default_stats", func(t *testing.T) {
+		smallRep := &model.TreeReport{
+			Target: ".",
+			Root: &model.TreeNode{
+				Name:     ".",
+				Path:     ".",
+				IsDir:    true,
+				Expanded: true,
+				Children: []*model.TreeNode{
+					makeUniformDir("pkg/", "a", ".go", 2, 10, 5),
+				},
+			},
+		}
+		// statsWidth = 25, domainFixedWithBarSep = 43, fixed without bar = 41.
+		for _, tc := range []struct {
+			innerWidth int
+			wantBarW   int
+		}{
+			{innerWidth: 50, wantBarW: 7}, // barW=8 clamped to 7
+			{innerWidth: 43, wantBarW: 0}, // separator+bar omitted
+		} {
+			app := NewAppModel(smallRep, Options{NoColor: true})
+			lines := app.summaryOverviewLinesForHeight(tc.innerWidth, 24)
+			domRows := sectionRows(t, lines, "Domain Balance (by changed lines):")
+			cols := assertAlignedStatColumns(t, fmt.Sprintf("small domain w=%d", tc.innerWidth), domRows, tc.innerWidth, tc.wantBarW > 0)
+			for i, c := range cols {
+				if lipgloss.Width(c.barText) != tc.wantBarW {
+					t.Errorf("w=%d row %d bar width = %d, want %d", tc.innerWidth, i, lipgloss.Width(c.barText), tc.wantBarW)
+				}
+			}
+			if tc.wantBarW == 0 {
+				for i, row := range domRows {
+					if !strings.HasSuffix(row, "%") || strings.ContainsAny(row, "■·") {
+						t.Errorf("w=%d row %d should omit bar separator cleanly: %q", tc.innerWidth, i, row)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("top_directories_pathW_floor_and_extreme_widths", func(t *testing.T) {
+		// statsWidth = 30, fixedCols = 2+2+30 = 34.
+		// At innerWidth=44, pathW == 10 (exact floor boundary; full stats fit).
+		// At innerWidth < 44, pathW clamps to 10 and line truncates to innerWidth without panic.
+		for _, tc := range []struct {
+			innerWidth    int
+			expectPctFull bool
+			useOverlay    bool
+		}{
+			{innerWidth: 44, expectPctFull: true, useOverlay: true},
+			{innerWidth: 43, expectPctFull: false, useOverlay: true},
+			{innerWidth: 20, expectPctFull: false, useOverlay: true},
+			{innerWidth: 10, expectPctFull: false, useOverlay: false},
+			{innerWidth: 1, expectPctFull: false, useOverlay: false},
+		} {
+			t.Run(fmt.Sprintf("innerWidth_%d", tc.innerWidth), func(t *testing.T) {
+				app := NewAppModel(hugeRep, Options{NoColor: false})
+				lines := app.summaryOverviewLinesForHeight(tc.innerWidth, 24)
+				topRows := sectionRows(t, lines, "Top Directories:")
+				for i, row := range topRows {
+					if w := lipgloss.Width(row); w > tc.innerWidth {
+						t.Errorf("row %d width %d > innerWidth %d: %q", i, w, tc.innerWidth, row)
+					}
+				}
+				if tc.expectPctFull {
+					assertAlignedStatColumns(t, "top dirs floor w=44", topRows, tc.innerWidth, false)
+					if !strings.HasSuffix(topRows[0], "  1234f  +123456/-654321  100.0%") {
+						t.Errorf("w=44 pkg/ row = %q, want intact 100.0%% stats suffix", topRows[0])
+					}
+				}
+				if tc.useOverlay {
+					app.width = tc.innerWidth + 6
+					app.height = 36
+					app.showSummary = true
+					app.summaryPage = summaryPageOverview
+					overlay := app.renderSummaryOverlay()
+					assertValidANSISequences(t, overlay)
+					ovTop := sectionRows(t, extractModalInnerRows(t, overlay), "Top Directories:")
+					for i, row := range ovTop {
+						if w := lipgloss.Width(row); w > tc.innerWidth {
+							t.Errorf("overlay row %d width %d > innerWidth %d: %q", i, w, tc.innerWidth, row)
+						}
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestSummaryModal_FourDigitBackwardCompatibility(t *testing.T) {
+	setTrueColorProfile(t)
+
+	cases := []struct {
+		name         string
+		report       *model.TreeReport
+		wantTopRows  []string
+		wantDomCode  string
+		wantDomTest  string
+		wantColorAdd string
+		wantColorDel string
+	}{
+		{
+			name: "at_max_3_and_4_digit_boundaries",
+			report: &model.TreeReport{
+				Target: ".",
+				Root: &model.TreeNode{
+					Name:     ".",
+					Path:     ".",
+					IsDir:    true,
+					Expanded: true,
+					Children: []*model.TreeNode{
+						makeUniformDir("pkg/", "f", ".go", 999, 9999, 9999),
+						makeUniformDir("test/", "t", "_test.go", 1, 5, 0),
+					},
+				},
+			},
+			wantTopRows: []string{
+				"999f  +9999/-9999  100.0%",
+				"  1f  +5   /-0       0.0%",
+			},
+			wantDomCode:  "999f  +9999/-9999  100.0%",
+			wantDomTest:  "  1f  +5   /-0       0.0%",
+			wantColorAdd: "+9999",
+			wantColorDel: "-9999",
+		},
+		{
+			name: "small_values_keep_default_padding",
+			report: &model.TreeReport{
+				Target: ".",
+				Root: &model.TreeNode{
+					Name:     ".",
+					Path:     ".",
+					IsDir:    true,
+					Expanded: true,
+					Children: []*model.TreeNode{
+						makeUniformDir("pkg/", "f", ".go", 1, 10, 5),
+					},
+				},
+			},
+			wantTopRows: []string{
+				"  1f  +10  /-5     100.0%",
+			},
+			wantDomCode:  "  1f  +10  /-5     100.0%",
+			wantDomTest:  "  0f  +0   /-0       0.0%",
+			wantColorAdd: "+10  ",
+			wantColorDel: "-5   ",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			appPlain := NewAppModel(tc.report, Options{NoColor: true})
+			lines := appPlain.summaryOverviewLinesForHeight(76, 24)
+			domRows := sectionRows(t, lines, "Domain Balance (by changed lines):")
+			topRows := sectionRows(t, lines, "Top Directories:")
+
+			domCols := assertAlignedStatColumns(t, "Domain Balance 4-digit", domRows, 76, true)
+			wantCodePrefix := "  " + padRightToWidth(model.DomainCode.Label(), summaryDomainLabelWidth) + "  " + tc.wantDomCode + "  "
+			wantTestPrefix := "  " + padRightToWidth(model.DomainTest.Label(), summaryDomainLabelWidth) + "  " + tc.wantDomTest + "  "
+			if !strings.HasPrefix(domRows[0], wantCodePrefix) {
+				t.Errorf("Domain Code row = %q, want prefix %q", domRows[0], wantCodePrefix)
+			}
+			if !strings.HasPrefix(domRows[1], wantTestPrefix) {
+				t.Errorf("Domain Tests row = %q, want prefix %q", domRows[1], wantTestPrefix)
+			}
+			for i, c := range domCols {
+				if lipgloss.Width(c.barText) != summaryBarWidth {
+					t.Errorf("Domain row %d bar width at innerWidth=76 = %d, want %d", i, lipgloss.Width(c.barText), summaryBarWidth)
+				}
+			}
+
+			assertAlignedStatColumns(t, "Top Directories 4-digit", topRows, 76, false)
+			for i, want := range tc.wantTopRows {
+				if !strings.HasSuffix(topRows[i], "  "+want) {
+					t.Errorf("Top Dir row %d = %q, want suffix %q", i, topRows[i], "  "+want)
+				}
+			}
+
+			// At innerWidth=59 (< 60), bar width stays 8 for <= 4-digit stats.
+			lines59 := appPlain.summaryOverviewLinesForHeight(59, 24)
+			domRows59 := sectionRows(t, lines59, "Domain Balance (by changed lines):")
+			domCols59 := assertAlignedStatColumns(t, "Domain Balance w=59", domRows59, 59, true)
+			for i, c := range domCols59 {
+				if lipgloss.Width(c.barText) != 8 {
+					t.Errorf("Domain row %d bar width at innerWidth=59 = %d, want 8", i, lipgloss.Width(c.barText))
+				}
+			}
+
+			// Colored overlay matches exact padded tokens.
+			appColor := NewAppModel(tc.report, Options{NoColor: false})
+			appColor.width = 100
+			appColor.height = 36
+			appColor.showSummary = true
+			appColor.summaryPage = summaryPageOverview
+			overlay := appColor.renderSummaryOverlay()
+			assertValidANSISequences(t, overlay)
+			wantPair := helpAddedStyle.Render(tc.wantColorAdd) + helpBodyStyle.Render("/") + helpDeletedStyle.Render(tc.wantColorDel)
+			if !strings.Contains(overlay, wantPair) {
+				t.Errorf("overlay missing exact 4-digit padded colored token %q", wantPair)
+			}
+		})
+	}
 }

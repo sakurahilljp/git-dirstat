@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -11,10 +12,12 @@ import (
 )
 
 const (
-	summaryPageOverview = 0
-	summaryPageAuthors  = 1
-	summaryPageCount    = 2
-	summaryBarWidth     = 14
+	summaryPageOverview     = 0
+	summaryPageAuthors      = 1
+	summaryPageCount        = 2
+	summaryBarWidth         = 14
+	summaryDomainLabelWidth = 12
+	summaryMinDirPathWidth  = 10
 )
 
 func (m *AppModel) toggleSummaryModal() tea.Cmd {
@@ -370,6 +373,35 @@ func plainSummaryLine(text string) summaryOverviewLine {
 	return summaryOverviewLine{plain: text}
 }
 
+type summaryStatWidths struct {
+	files int
+	add   int
+	del   int
+	pct   int
+}
+
+func defaultSummaryStatWidths() summaryStatWidths {
+	return summaryStatWidths{files: 3, add: 4, del: 4, pct: 6}
+}
+
+func (w *summaryStatWidths) observe(files, added, deleted int, pct float64) {
+	w.files = max(w.files, len(strconv.Itoa(files)))
+	w.add = max(w.add, len(strconv.Itoa(added)))
+	w.del = max(w.del, len(strconv.Itoa(deleted)))
+	w.pct = max(w.pct, len(fmt.Sprintf("%5.1f%%", pct)))
+}
+
+func (w summaryStatWidths) statsWidth() int {
+	// "%*df  +%-*d/-%-*d  %*s"
+	return (w.files + 1) + 2 + (1 + w.add) + 1 + (1 + w.del) + 2 + w.pct
+}
+
+func (w summaryStatWidths) formatRowStats(added, deleted int, pct float64) (addText, delText, pctText string) {
+	return fmt.Sprintf("+%-*d", w.add, added),
+		fmt.Sprintf("-%-*d", w.del, deleted),
+		fmt.Sprintf("%*s", w.pct, fmt.Sprintf("%5.1f%%", pct))
+}
+
 func makeSummaryOverviewLine(segs []styledSegment, innerWidth int) summaryOverviewLine {
 	var b strings.Builder
 	for _, seg := range segs {
@@ -475,17 +507,28 @@ func (m *AppModel) summaryOverviewEntriesForHeight(innerWidth, bodyHeight int) [
 
 	// Domain balance.
 	lines = append(lines, plainSummaryLine("Domain Balance (by changed lines):"))
+	domainW := defaultSummaryStatWidths()
 	for _, ds := range summary.Domains {
-		bar := renderInlineBar(ds.ChangePercent, barW)
-		label := padRightToWidth(ds.Category.Label(), 12)
-		addText := fmt.Sprintf("+%-4d", ds.Added)
-		delText := fmt.Sprintf("-%-4d", ds.Deleted)
+		domainW.observe(ds.Files, ds.Added, ds.Deleted, ds.ChangePercent)
+	}
+	domainBarW := barW
+	domainFixedWithBarSep := 2 + summaryDomainLabelWidth + 2 + domainW.statsWidth() + 2
+	if innerWidth > 0 && domainFixedWithBarSep+domainBarW > innerWidth {
+		domainBarW = max(0, innerWidth-domainFixedWithBarSep)
+	}
+	for _, ds := range summary.Domains {
+		label := padRightToWidth(ds.Category.Label(), summaryDomainLabelWidth)
+		addText, delText, pctText := domainW.formatRowStats(ds.Added, ds.Deleted, ds.ChangePercent)
+		tail := "  " + pctText
+		if domainBarW > 0 {
+			tail += "  " + renderInlineBar(ds.ChangePercent, domainBarW)
+		}
 		segs := []styledSegment{
-			{text: fmt.Sprintf("  %s  %3df  ", label, ds.Files), style: helpBodyStyle},
+			{text: fmt.Sprintf("  %s  %*df  ", label, domainW.files, ds.Files), style: helpBodyStyle},
 			{text: addText, style: helpDiffStatStyle(true, ds.Added)},
 			{text: "/", style: helpBodyStyle},
 			{text: delText, style: helpDiffStatStyle(false, ds.Deleted)},
-			{text: fmt.Sprintf("  %5.1f%%  %s", ds.ChangePercent, bar), style: helpBodyStyle},
+			{text: tail, style: helpBodyStyle},
 		}
 		lines = append(lines, makeSummaryOverviewLine(segs, innerWidth))
 	}
@@ -497,20 +540,24 @@ func (m *AppModel) summaryOverviewEntriesForHeight(innerWidth, bodyHeight int) [
 	if len(summary.TopDirs) == 0 {
 		topDirRows = append(topDirRows, plainSummaryLine("  (No changes)"))
 	} else {
+		dirW := defaultSummaryStatWidths()
 		for _, td := range summary.TopDirs {
-			pathW := innerWidth - 30
-			if pathW < 10 {
-				pathW = 10
-			}
+			dirW.observe(td.Files, td.Added, td.Deleted, td.Percent)
+		}
+		fixedCols := 2 + 2 + dirW.statsWidth()
+		pathW := innerWidth - fixedCols
+		if pathW < summaryMinDirPathWidth {
+			pathW = summaryMinDirPathWidth
+		}
+		for _, td := range summary.TopDirs {
 			dirLabel := padRightToWidth(sanitizeBlameField(td.Path), pathW)
-			addText := fmt.Sprintf("+%-4d", td.Added)
-			delText := fmt.Sprintf("-%-4d", td.Deleted)
+			addText, delText, pctText := dirW.formatRowStats(td.Added, td.Deleted, td.Percent)
 			segs := []styledSegment{
-				{text: fmt.Sprintf("  %s  %3df  ", dirLabel, td.Files), style: helpBodyStyle},
+				{text: fmt.Sprintf("  %s  %*df  ", dirLabel, dirW.files, td.Files), style: helpBodyStyle},
 				{text: addText, style: helpDiffStatStyle(true, td.Added)},
 				{text: "/", style: helpBodyStyle},
 				{text: delText, style: helpDiffStatStyle(false, td.Deleted)},
-				{text: fmt.Sprintf("  %5.1f%%", td.Percent), style: helpBodyStyle},
+				{text: "  " + pctText, style: helpBodyStyle},
 			}
 			topDirRows = append(topDirRows, makeSummaryOverviewLine(segs, innerWidth))
 		}
