@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
+	"github.com/spf13/cobra"
 )
 
 func TestChurnCommand_Help(t *testing.T) {
@@ -383,6 +384,44 @@ func TestChurnCommand_ThresholdFlags(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("args %v: error %q missing %q", tc.args, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestChurnCommand_FlagParseErrors(t *testing.T) {
+	invocations := []struct {
+		name   string
+		newCmd func() *cobra.Command
+		prefix []string
+	}{
+		{name: "direct", newCmd: NewChurnCommand},
+		{name: "root churn", newCmd: NewRootCommand, prefix: []string{"churn"}},
+		{name: "root hotspot alias", newCmd: NewRootCommand, prefix: []string{"hotspot"}},
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "unknown flag", args: []string{"--no-such-flag"}, wantErr: "unknown flag"},
+		{name: "unknown shorthand flag", args: []string{"-Z"}, wantErr: "unknown shorthand flag"},
+		{name: "flag needs an argument long", args: []string{"--depth"}, wantErr: "flag needs an argument"},
+		{name: "flag needs an argument short", args: []string{"-d"}, wantErr: "flag needs an argument"},
+		{name: "invalid argument int", args: []string{"--depth", "abc"}, wantErr: "invalid argument"},
+		{name: "invalid argument top", args: []string{"--top", "abc"}, wantErr: "invalid argument"},
+		{name: "bad flag syntax", args: []string{"---bad"}, wantErr: "bad flag syntax"},
+	}
+
+	for _, inv := range invocations {
+		t.Run(inv.name, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					args := append(append([]string(nil), inv.prefix...), tc.args...)
+					err := executeCommandForFlagErrorTest(t, context.Background(), inv.newCmd(), args)
+					assertFlagExitCodeError(t, err, tc.wantErr)
+				})
 			}
 		})
 	}

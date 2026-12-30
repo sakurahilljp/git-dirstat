@@ -180,6 +180,8 @@ Examples:
 	flags.StringArrayP("exclude", "e", []string{}, ".gitignore-compatible pattern to exclude (can be specified multiple times)")
 	flags.StringArray("exclude-from", []string{}, "file containing .gitignore-compatible exclude patterns")
 
+	setFlagErrorFunc(churnCmd)
+
 	return churnCmd
 }
 

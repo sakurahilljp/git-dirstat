@@ -48,6 +48,8 @@ func NewTUICommand() *cobra.Command {
 	tuiCmd.Flags().BoolVar(&statFlag, "stat", false, "Show both percentage and inline bar graph")
 	tuiCmd.Flags().BoolVarP(&ignoreWhitespaceFlag, "ignore-all-space", "w", false, "Ignore whitespace changes when diffing lines (equivalent to git diff -w)")
 
+	setFlagErrorFunc(tuiCmd)
+
 	return tuiCmd
 }
 

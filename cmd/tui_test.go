@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
+	"github.com/spf13/cobra"
 )
 
 func setNonTTYStdin(t *testing.T) {
@@ -376,4 +377,42 @@ func TestRunInteractiveTUI_GuardsAndHelper(t *testing.T) {
 			t.Errorf("error %q missing %q", err.Error(), "non-terminal environment")
 		}
 	})
+}
+
+func TestTUICommand_FlagParseErrors(t *testing.T) {
+	invocations := []struct {
+		name   string
+		newCmd func() *cobra.Command
+		prefix []string
+	}{
+		{name: "direct", newCmd: NewTUICommand},
+		{name: "root tui", newCmd: NewRootCommand, prefix: []string{"tui"}},
+	}
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "unknown flag", args: []string{"--no-such-flag"}, wantErr: "unknown flag"},
+		{name: "undefined format flag", args: []string{"--format", "json"}, wantErr: "unknown flag"},
+		{name: "unknown shorthand flag", args: []string{"-Z"}, wantErr: "unknown shorthand flag"},
+		{name: "undefined format shorthand flag", args: []string{"-f", "json"}, wantErr: "unknown shorthand flag"},
+		{name: "flag needs an argument long", args: []string{"--depth"}, wantErr: "flag needs an argument"},
+		{name: "flag needs an argument short", args: []string{"-d"}, wantErr: "flag needs an argument"},
+		{name: "invalid argument int", args: []string{"--depth", "abc"}, wantErr: "invalid argument"},
+		{name: "bad flag syntax", args: []string{"---bad"}, wantErr: "bad flag syntax"},
+	}
+
+	for _, inv := range invocations {
+		t.Run(inv.name, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					args := append(append([]string(nil), inv.prefix...), tc.args...)
+					err := executeCommandForFlagErrorTest(t, context.Background(), inv.newCmd(), args)
+					assertFlagExitCodeError(t, err, tc.wantErr)
+				})
+			}
+		})
+	}
 }

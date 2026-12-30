@@ -250,8 +250,21 @@ func NewRootCommand() *cobra.Command {
 	rootCmd.Flags().Float64Var(&minPercentFlag, "min-percent", 0, "Exclude entries below this change percentage (0-100)")
 	rootCmd.Flags().IntVar(&minLinesFlag, "min-lines", 0, "Exclude entries with fewer than this many changed lines (added + deleted)")
 
+	setFlagErrorFunc(rootCmd)
 	rootCmd.AddCommand(NewChurnCommand())
 	rootCmd.AddCommand(NewTUICommand())
 
 	return rootCmd
+}
+
+func setFlagErrorFunc(cmd *cobra.Command) {
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		if err == nil {
+			return nil
+		}
+		return &model.ExitCodeError{
+			Code: 2,
+			Err:  err,
+		}
+	})
 }

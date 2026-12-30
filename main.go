@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"github.com/sakurahilljp/git-dirstat/cmd"
@@ -40,16 +39,6 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 		var exitErr *model.ExitCodeError
 		if errors.As(err, &exitErr) {
 			return exitErr.Code
-		}
-
-		// Cobra / pflag syntax errors are User Input errors (Exit Code 2)
-		errMsg := err.Error()
-		if strings.Contains(errMsg, "unknown flag") ||
-			strings.Contains(errMsg, "unknown shorthand flag") ||
-			strings.Contains(errMsg, "flag needs an argument") ||
-			strings.Contains(errMsg, "invalid argument") ||
-			strings.Contains(errMsg, "bad flag syntax") {
-			return 2
 		}
 
 		return 1

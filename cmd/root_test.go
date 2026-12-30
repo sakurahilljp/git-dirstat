@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
+	"github.com/spf13/cobra"
 )
 
 func TestResolveVersion(t *testing.T) {
@@ -786,6 +787,132 @@ func TestBareRepo_SkipsDefaultIgnoreFile(t *testing.T) {
 		var exitErr *model.ExitCodeError
 		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
 			t.Fatalf("runInteractiveTUIWithContext on bare repo: got %v, want ExitCodeError(1)", err)
+		}
+	})
+}
+
+func assertFlagExitCodeError(t *testing.T, err error, wantSubstr string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected ExitCodeError(2) containing %q, got nil", wantSubstr)
+	}
+	var exitErr *model.ExitCodeError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected *model.ExitCodeError, got %T (%v)", err, err)
+	}
+	if exitErr.Code != 2 {
+		t.Errorf("ExitCodeError.Code = %d, want 2 (err=%v)", exitErr.Code, err)
+	}
+	unwrapped := exitErr.Unwrap()
+	if unwrapped == nil {
+		t.Fatalf("expected non-nil Unwrap() on ExitCodeError: %v", err)
+	}
+	var nested *model.ExitCodeError
+	if errors.As(unwrapped, &nested) {
+		t.Errorf("flag error was unexpectedly double-wrapped in ExitCodeError: %v", err)
+	}
+	if exitErr.Error() != unwrapped.Error() {
+		t.Errorf("ExitCodeError.Error() = %q, want unwrapped error %q", exitErr.Error(), unwrapped.Error())
+	}
+	if !strings.Contains(err.Error(), wantSubstr) {
+		t.Errorf("error %q missing substring %q", err.Error(), wantSubstr)
+	}
+}
+
+func executeCommandForFlagErrorTest(t *testing.T, ctx context.Context, cmd *cobra.Command, args []string) error {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetErr(&errBuf)
+	cmd.SetArgs(args)
+	err := cmd.ExecuteContext(ctx)
+	if outBuf.Len() != 0 {
+		t.Errorf("expected empty stdout on flag error for %v, got %q", args, outBuf.String())
+	}
+	if errBuf.Len() != 0 {
+		t.Errorf("expected empty stderr on flag error for %v, got %q", args, errBuf.String())
+	}
+	return err
+}
+
+func TestSetFlagErrorFunc(t *testing.T) {
+	t.Run("nil error returns nil", func(t *testing.T) {
+		c := &cobra.Command{Use: "test"}
+		setFlagErrorFunc(c)
+		if got := c.FlagErrorFunc()(c, nil); got != nil {
+			t.Fatalf("FlagErrorFunc(nil) = %v, want nil", got)
+		}
+	})
+
+	t.Run("non-nil error wrapped in ExitCodeError code 2 preserving unwrap", func(t *testing.T) {
+		c := &cobra.Command{Use: "test"}
+		setFlagErrorFunc(c)
+		sentinel := errors.New("flag parse boom")
+		got := c.FlagErrorFunc()(c, sentinel)
+		assertFlagExitCodeError(t, got, sentinel.Error())
+		if !errors.Is(got, sentinel) {
+			t.Errorf("expected errors.Is(got, sentinel) to be true for %v", got)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(got, &exitErr) && exitErr.Unwrap() != sentinel {
+			t.Errorf("Unwrap() = %v, want exact sentinel %v", exitErr.Unwrap(), sentinel)
+		}
+	})
+
+	t.Run("registered commands return nil for nil error", func(t *testing.T) {
+		commands := []struct {
+			name string
+			new  func() *cobra.Command
+		}{
+			{name: "root", new: NewRootCommand},
+			{name: "churn", new: NewChurnCommand},
+			{name: "tui", new: NewTUICommand},
+		}
+		for _, tc := range commands {
+			t.Run(tc.name, func(t *testing.T) {
+				c := tc.new()
+				fn := c.FlagErrorFunc()
+				if fn == nil {
+					t.Fatalf("%s command has nil FlagErrorFunc", tc.name)
+				}
+				if got := fn(c, nil); got != nil {
+					t.Fatalf("%s FlagErrorFunc(nil) = %v, want nil", tc.name, got)
+				}
+			})
+		}
+	})
+}
+
+func TestRootCommand_FlagParseErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "unknown flag", args: []string{"--no-such-flag"}, wantErr: "unknown flag"},
+		{name: "unknown shorthand flag", args: []string{"-Z"}, wantErr: "unknown shorthand flag"},
+		{name: "flag needs an argument long", args: []string{"--depth"}, wantErr: "flag needs an argument"},
+		{name: "flag needs an argument short", args: []string{"-d"}, wantErr: "flag needs an argument"},
+		{name: "invalid argument int", args: []string{"--depth", "abc"}, wantErr: "invalid argument"},
+		{name: "invalid argument float", args: []string{"--min-percent", "abc"}, wantErr: "invalid argument"},
+		{name: "invalid argument bool", args: []string{"--percent=maybe"}, wantErr: "invalid argument"},
+		{name: "bad flag syntax", args: []string{"---bad"}, wantErr: "bad flag syntax"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := executeCommandForFlagErrorTest(t, context.Background(), NewRootCommand(), tc.args)
+			assertFlagExitCodeError(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("canceled context does not mask flag parse error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := executeCommandForFlagErrorTest(t, ctx, NewRootCommand(), []string{"--no-such-flag"})
+		assertFlagExitCodeError(t, err, "unknown flag")
+		if errors.Is(err, context.Canceled) {
+			t.Errorf("expected flag parse error, got context.Canceled: %v", err)
 		}
 	})
 }
