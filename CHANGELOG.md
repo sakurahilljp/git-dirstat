@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-31
+
+### Changed
+- Wrapped Cobra flag-parsing errors at the source via a shared `setFlagErrorFunc` helper applied to `root`, `churn`, and `tui` commands (`cmd/root.go`, `cmd/churn.go`, `cmd/tui.go`), returning `*model.ExitCodeError{Code: 2}` while preserving `Unwrap()` identity and cancellation handling, and removed brittle `strings.Contains` error-message matching in `main.go`.
+- Added `truncateToWidthWithFlag` in `pkg/tui/textutil.go` and updated `formatLogOnelineRowInternal` (`pkg/tui/detail_log.go`) to distinguish truncated rows with an explicit boolean instead of inferring truncation from string inequality and a trailing `…` suffix.
+- Deduplicated shared CLI parsing helpers (`parseDepthFlag`, `parseExcludeFlags`, `parsePositionalAndTarget`) across `cmd/args.go` and `cmd/churn.go`, extracted `splitCommitRange` in `cmd/args.go`, simplified `parseDate` unit matching with `strings.TrimSuffix`, and simplified `resolveChurnCommitRange` (`pkg/gitutil/walker.go`) using `strings.Cut`.
+- Expanded unit tests covering flag-error wrapping, CLI/range parsing helpers, `resolveChurnCommitRange`, `parseDate` singular/plural units, `truncateToWidthWithFlag`, and literal vs. synthetic trailing ellipsis rendering in Detailed Log rows.
+- Refined `AGENTS.md` guidelines covering local tag approval, `push.followTags` cautions, squash & fast-forward integration defaults, read-only diff review, static/race checks, and documentation parity.
+
 ## [0.13.0] - 2026-12-30
 
 ### Fixed

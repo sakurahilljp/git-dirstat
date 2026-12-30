@@ -7,6 +7,18 @@ User-facing release notes for **git-dirstat**, written from the perspective of C
 
 ---
 
+## v0.13.1 (2026-12-31)
+
+A maintenance patch release focused on internal code quality, consistent CLI flag error handling, and expanded test coverage. No breaking changes or workflow changes are included.
+
+### Improvements
+- **Hardened CLI flag error classification**: Invalid flag syntax and parsing errors across the root, `churn`, and `tui` commands are now classified directly by the command parser rather than by matching error-message text, preserving exit code `2` without relying on fragile string matching.
+- **Internal cleanup & test coverage**: Deduplicated shared CLI flag/target-path parsing across commands, simplified commit-range parsing helpers, replaced ellipsis-suffix truncation inference in Detailed Log rendering with an explicit flag, and expanded unit tests across CLI, Git range parsing, and TUI log formatting.
+
+For implementation details, see [CHANGELOG.md](CHANGELOG.md#0131---2026-12-31).
+
+---
+
 ## v0.13.0 (2026-12-30)
 
 A stability, accuracy, and polish release addressing pre-release code audit findings across the CLI, core engine, and interactive TUI, plus full documentation alignment.
