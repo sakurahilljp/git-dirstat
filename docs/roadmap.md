@@ -28,7 +28,7 @@ SW チームリーダーによるリリース前確認・リスク洗い出し�
 
 ### 2.2 TUI 内での比較範囲・タグ切替
 - **概要**: 上部ヘッダの `Range: ...` を TUI を終了せずに切り替えられるピッカー（タグ・ブランチ・`Working Tree`）。
-- **技術メモ**: Git `>= 2.0.0` 互換の ref 一覧取得、`ResolveCommits` / ストリーミング diff / `FormatComparisonRange` の再実行、`tui.Options` 全 8 ローダーの再生成、`RangeLabel` / `LogRangeLabel` と `RiskLoader` 用 `collectTreeFileChanges` スナップショットの更新、全キャッシュと進行中ロードの世代管理付きリセットが必要。
+- **技術メモ**: Git `>= 2.0.0` 互換の ref 一覧取得、`ResolveCommits` / ストリーミング diff / `FormatComparisonRange` の再実行、`tui.Options` 全 9 ローダーの再生成、`RangeLabel` / `LogRangeLabel` と `RiskLoader` 用 `collectTreeFileChanges` スナップショットの更新、全キャッシュと進行中ロードの世代管理付きリセットが必要。
 
 ### 2.3 リスク分析 Phase 2
 - **概要**: 実装済みのリスク指標（`c` キー、[tui-risk-guide.md](tui-risk-guide.md)）の拡張。

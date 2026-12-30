@@ -166,7 +166,7 @@ GitHub / GitLab PR や Issue、`$GITHUB_STEP_SUMMARY` にそのまま貼り付�
 | `--sort` | `-s` | `commits` | ソートキー (`commits`, `churn`, `files`, `added`, `deleted`, `path`, `percent`) |
 | `--reverse` | `-r` | `false` | 昇順/降順の反転 |
 | `--top` | - | `0` | 上位 N 件のみ表示（`0` は全件） |
-| `--format` | `-f` | `table` | 出力形式 (`table`, `json`, `csv`, `tsv`, `markdown`) |
+| `--format` | `-f` | `table` | 出力形式 (`table`, `json`, `csv`, `tsv`, `markdown` / `md`) |
 | `--since` | - | - | 指定日時以降のコミットを対象 (`2026-01-01`, `30 days ago` 等) |
 | `--until` | - | - | 指定日時以前のコミットを対象 |
 | `--max-count` | `-n` | `0` | 走査する最大コミット数（`0` は無制限） |
@@ -179,5 +179,6 @@ GitHub / GitLab PR や Issue、`$GITHUB_STEP_SUMMARY` にそのまま貼り付�
 | `--percent` | - | `false` | 全体に占める比率列を表示 |
 | `--graph` | - | `false` | インライン変更バーグラフを表示 |
 | `--stat` | - | `false` | `--percent` と `--graph` を同時に有効化 |
+| `--exclude-from` | - | - | `.gitignore` 互換の除外パターンファイルを指定（指定時はリポジトリルートの `.git-dirstat-ignore` 自動読込を抑制） |
 | `--exclude` | `-e` | - | 集計から除外する `.gitignore` 互換パターン（ファイル由来パターンより後に評価） |
 | `--no-color` | - | `false` | ANSI カラーコードを無効化 |

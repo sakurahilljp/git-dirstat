@@ -2,7 +2,7 @@
 
 A fast, lightweight CLI tool written in Go that analyzes and aggregates Git diffs (insertions, deletions, net line changes, and modified file counts) grouped by directory.
 
-Powered by the native `git` CLI (`>= 2.0.0` required; `>= 2.31.0` recommended for single-pass merge-commit stats in Detailed Log and `churn`) with zero CGO dependencies and zero `go-git` dependency, `git-dirstat` ships as a compact static binary (~5.1 MB) with full `git worktree`, bare-hub, and `git maintenance` compatibility. All diff extraction, aggregation, churn, commit drill-down, Blame, Commit Log, and Risk/Author history operations stream stable machine-readable outputs (`--porcelain`, `-z --format=...`, `--raw`, `--numstat`, `--name-only`, `merge-base`, `show-ref --tags -d`) with strict config/environment isolation and `context.Context` cancellation for high speed, low memory footprint, and immediate responsiveness on large repositories.
+Powered by the native `git` CLI (`>= 2.0.0` required; `>= 2.31.0` recommended for single-pass merge-commit stats in Detailed Log and `churn`) with zero CGO dependencies and zero `go-git` dependency, `git-dirstat` ships as a compact static binary (~5.5 MB) with full `git worktree`, bare-hub, and `git maintenance` compatibility. All diff extraction, aggregation, churn, commit drill-down, Blame, Commit Log, Commit List, Risk/Author history, and Added-line Signal scanning operations stream stable machine-readable outputs (`symbolic-ref`, `--porcelain`, `-z --format=...`, `--raw`, `--numstat`, `--name-only`, `-p -U0`, `merge-base`, `show-ref --tags -d`) with strict config/environment isolation and `context.Context` cancellation for high speed, low memory footprint, and immediate responsiveness on large repositories.
 
 ---
 
@@ -22,7 +22,7 @@ Powered by the native `git` CLI (`>= 2.0.0` required; `>= 2.31.0` recommended fo
   - File/directory exclusions using `.gitignore`-compatible patterns (`--exclude` / `-e`), external pattern files (`--exclude-from`), or an automatic `.git-dirstat-ignore` file at the repository root.
   - Direct root file grouping (`(root files)` / `<target>/ (root files)`).
 - **Multiple Output Formats**:
-  - **Table**: Formatted ANSI-colored CLI table with thousand separators and automatic TTY detection.
+  - **Table**: Formatted ANSI-colored CLI table with automatic TTY detection.
   - **Tree View (`--tree` / `-f tree`)**: Indented hierarchical directory tree with clean Unicode branch lines.
   - **Markdown (`-f markdown`)**: GFM table format ready for GitHub PR comments and summaries.
   - **JSON**: Machine-readable JSON output with detailed per-directory statistics.
@@ -77,7 +77,7 @@ sudo install -m 755 dist/git-dirstat /usr/local/bin/git-dirstat
 
 ### Cross-Compilation
 
-To build binaries for all supported platforms (Linux, macOS, and Windows for both `amd64` and `arm64`):
+To build binaries for all supported platforms (Linux and macOS for `amd64` and `arm64`, and Windows for `amd64`):
 
 ```bash
 make build-all
@@ -244,10 +244,10 @@ git-dirstat tui -w main..feature
 - **Diff / Blame Pane**: When a file is selected, its unified diff is loaded on demand with syntax colors (respecting `--no-color`) and wrapped to pane width. The top header shows the active comparison range (`Working Tree (main)`, `v0.9.0..v0.10.0`, `main...feature`, etc. with branch/tag annotations). When focused (`Tab`), move the logical line cursor (bold active line, or `>` under `--no-color`, starting at line 1) with `j`/`k`/`↑`/`↓`, `u`/`d`/`PgUp`/`PgDn`, and `g`/`G`, and jump between Diff hunks (`@@`) with `]`/`[` (wrapping around). Press `/` to run incremental case-insensitive search (highlighting matches and jumping across `Diff`, `Blame`/`Blame+Date`, and `Log` views; falls back to tree filter on directory `Details / Files`), `n`/`N` to jump to the next/previous match (wrapping around), and `Esc` to clear active search first or return focus to the tree.
 - **Churn / Author Risk Indicators (opt-in via `c`)**: Press `c` in the Tree pane to cycle `Off` (default; zero history-walk cost, original UI unchanged) → `Badge` (`[!]` HIGH / `[~]` MED + right-pane risk summary and `Top Risk Files`) → `Badge+Churn` (adds `Nc/Na` counts in the Tree pane) → `Off`. On first activation, asynchronously analyzes non-merge commit history (`FromCommit..ToCommit` in commit-diff mode, or recent 90 days / 200 commits in working-tree mode) by streaming `git -c diff.renames=false ... log --no-merges --ignore-submodules=none --root -z --name-only` with `context.Context` cancellation (no line-level patch generation; requires `git` >= 2.0.0 in `PATH`) and caches the result for the session. While Risk mode is active, `risk` and `commits` are appended to the `s` sort cycle (reverting to `added` when turned `Off` if active). See the [TUI Risk Scoring Guide](docs/tui-risk-guide.md) or press `?` → `Tab` / `2` inside the TUI for the scoring criteria.
 - **Added-Line Signal Keyword Highlights (`!` / `{` / `}`)**: Added diff lines (`+`) in both the main Diff view and commit drill-down automatically highlight `FIXME`, `HACK`, `XXX`, `BUG`, `TEMP`, `panic(` (`High`, bold white on red background) and `TODO` (`Warn`, bold white on amber background) using case-sensitive word-boundary matching (active `/` search highlights take precedence), summarize counts in the `Diff:` header (`Signals: ...`), and let you jump between signal lines with `}` / `{`. Press `!` in the Tree pane to cycle opt-in tree-wide scanning (`Off` → `Badge` (`[!N]` / `[?N]`) → `Only` → `Off`; `Esc` unwinds `Only` back to `Badge`). On first activation, `gitutil.SignalProvider` streams `git diff -p -U0` / `git diff-tree -p -U0` asynchronously (honoring `-w` and exclude rules, canceling cleanly via `context.Context`).
-- **Full-File Blame View**: Press `b` (in either pane) to toggle full-file `Blame+Date` (`hash YYYY-MM-DD author line │ `), or `B` to toggle compact `Blame` (`hash author line │ `). Powered by `git blame --porcelain` with `context.Context` cancellation for fast, low-memory execution on large merge histories (requires `git` in `PATH`). Switching between `Diff` and `Blame`/`Blame+Date` automatically syncs the cursor to the corresponding source line number (centering it in the viewport; active search takes precedence). When already in `Blame`, `b` switches to `Blame+Date` (keeping cursor); when in `Blame+Date`, `B` switches to `Blame` (keeping cursor). In working-tree mode, uncommitted added/modified lines show `(local)` in green. Matching commit blocks (or `(local)` groups) are highlighted by default (toggleable ON/OFF with `h` in right-pane Blame focus, persisted for the session; footer shows `[h] Highlight` / `[h] Highlight:off`) and can be jumped between with `Shift+↑`/`K` and `Shift+↓`/`J` (wrapping around, unaffected when highlight is off).
+- **Full-File Blame View**: Press `b` (in either pane) to toggle full-file `Blame+Date` (`hash YYYY-MM-DD author line │ `), or `B` to toggle compact `Blame` (`hash author line │ `). Powered by `git blame --porcelain` with `context.Context` cancellation for fast, low-memory execution on large merge histories (requires `git` in `PATH`). Switching between `Diff` and `Blame`/`Blame+Date` automatically syncs the cursor to the corresponding source line number (centering it in the viewport; active search takes precedence). When already in `Blame`, `b` switches to `Blame+Date` (keeping cursor); when in `Blame+Date`, `B` switches to `Blame` (keeping cursor). In working-tree mode, uncommitted added/modified lines show `(local)` in dim gray italic with green source line text. Matching commit blocks (or `(local)` groups) are highlighted by default (toggleable ON/OFF with `h` in right-pane Blame focus, persisted for the session; footer shows `[h] Highlight` / `[h] Highlight:off`) and can be jumped between with `Shift+↑`/`K` and `Shift+↓`/`J` (wrapping around, unaffected when highlight is off).
 - **Commit Log View (`l` / `L`)**: Press `l` (in either pane) to toggle one-line commit history (`hash YYYY-MM-DD author subject`) for the selected directory or file, or `L` to toggle detailed commit history (full hash, author, email, date, full message, and commit-wide change stats). Powered by `git log -z --format=...` (`--numstat` in detail mode) with `context.Context` cancellation and standard Git History Simplification (requires `git` in `PATH`). In working-tree mode, history starts at `HEAD`; in commit-diff mode, history is limited to commits after the base commit (`FromCommit..ToCommit`, shown as `[from..to]` in the header; latest 100 commits, including merges). Moving in the tree keeps Log mode active; pressing `l`/`L` again returns to normal view (`Diff`/`Files`). When focused on the right pane in one-line log mode, press `Space` to toggle the bottom commit detail panel.
 - **Commit Detail Panel**: When focused on the right pane (in Diff, Blame, or one-line Log mode), press `Space` to toggle a compact commit detail panel at the bottom showing hash, author, date, and commit message for the active line (auto-following cursor movement).
-- **Actions**: `o`/`O` to expand/collapse all, `s` to cycle sort fields (includes `risk` and `commits` while Risk mode is active), `p` to toggle percent, `g` to toggle graphs (in Tree pane), `c` to cycle opt-in risk display (`Off` → `Badge` → `Badge+Churn`) in Tree pane, `!` to cycle opt-in added-line signal scan (`Off` → `Badge` → `Only`) in Tree pane, `{`/`}` to jump between added signal keyword lines in Diff view, `S` to toggle the tabbed Release Summary Dashboard (`Overview` / `Authors` with `Enter` author tree filtering), `t` to cycle minor-change threshold filter (`Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L`) in Tree pane, `<`/`>`/`=` to adjust/reset pane widths (2-pane mode), `w` to toggle ignore-whitespace in Diff view (including commit drill-down), `b`/`B` to toggle full-file blame+date/blame, `l`/`L` to toggle one-line/detailed commit log, `Enter` on a commit line in Detail focus to drill down into that commit's repository-wide changed files and diffs (`Esc`/`Backspace` to return), `/` to filter paths (Tree) or search detail content (Detail) with `n`/`N`, `?` for help, `Q` to quit.
+- **Actions**: `o`/`O` to expand/collapse all, `s` to cycle sort fields (includes `risk` and `commits` while Risk mode is active), `p` to toggle percent, `g` to toggle graphs (in Tree pane), `c` to cycle opt-in risk display (`Off` → `Badge` → `Badge+Churn`) in Tree pane, `!` to cycle opt-in added-line signal scan (`Off` → `Badge` → `Only`) in Tree pane, `{`/`}` to jump between added signal keyword lines in Diff view, `S` to toggle the tabbed Release Summary Dashboard (`Overview` / `Authors` with `Enter` author tree filtering), `t` to cycle minor-change threshold filter (`Off` → `>=1%` → `>=5%` → `>=10L` → `>=50L`) in Tree pane, `<`/`>`/`=` to adjust/reset pane widths (2-pane mode), `w` to toggle ignore-whitespace in Diff view (including commit drill-down), `b`/`B` to toggle full-file blame+date/blame, `l`/`L` to toggle one-line/detailed commit log, `Enter` on a commit line in Detail focus to drill down into that commit's repository-wide changed files and diffs (`Esc`/`Backspace` to return), `C` to toggle left-pane Commit List mode (`m` for merge-only, `+`/`a` to load more/all), `/` to filter paths (Tree) or search detail content (Detail) with `n`/`N`, `?` for help, `Q` / `Ctrl+C` to quit.
 - **Two-Pane Layout**: Browse the tree on the left (file rows show `[A]`/`[M]`/`[D]`/`[B]` change-status badges matching commit drill-down), and inspect directory file lists (with status badges and risk rows when enabled) or colored single-file diffs on the right.
 - **Commit List Mode (`C`)**: Toggle the left pane between `Directory Tree` and a chronological `Commits` list for the active range (backed by `CommitListLoader` / `FileLogProvider.LoadPageContext`, falling back to `LogLoader(".", true, true)` when unset; reuses `logCache` for page 0 and `CommitFilesLoader` caches). Initially loads the latest 100 commits; when more exist, press `+` to load the next 100 commits or `a` to load all remaining commits (works from either pane, keeps existing list/filter/cursor intact, and does not overwrite `L`'s `logCache` entry). Filter commits with `/`, toggle merge-only commits with `m`, preview commit metadata/changed files on the right (with `[A]`/`[M]`/`[D]`/`[B]` badges and `[merge]` tags), and press `Enter` from either pane to drill down into the full commit diff view.
 
@@ -295,7 +295,7 @@ For in-depth analysis concepts and patterns, see the [Hotspot Analysis Guide](do
 | `--stat` | | `false` | Display both percentage and inline bar graph columns. |
 | `--exclude` | `-e` | `[]` | Exclude paths matching `.gitignore`-compatible patterns (evaluated after file-based patterns). Repeatable. |
 | `--exclude-from` | | `[]` | Exclude paths matching `.gitignore`-compatible patterns from file(s). Repeatable. Defaults to `<repo-root>/.git-dirstat-ignore` if present. |
-| `--no-color` | | `false` | Suppress ANSI color codes in table output. |
+| `--no-color` | | `false` | Suppress ANSI color codes across table, `--tree`, `churn`, and interactive TUI output. |
 | `--ignore-all-space` | `-w` | `false` | Ignore whitespace changes when diffing lines (equivalent to `git diff -w`). Also supported by `churn` and `tui` (sets initial right-pane Diff state; note `--fast -w` in `churn` still compares blob contents). |
 | `--min-percent` | | `0` | Exclude entries below this change percentage (`0`–`100`). Applied post-aggregation while keeping `TOTAL` and percentages based on the full diff. Supported by flat, `--tree`, and `churn` (uses commit rate with `--sort commits`, churn share otherwise). |
 | `--min-lines` | | `0` | Exclude entries with fewer than this many changed lines (`Added + Deleted`). Applied with AND semantics when combined with `--min-percent`. Supported by flat, `--tree`, and `churn`. |
@@ -360,7 +360,8 @@ TOTAL                                12        1126         130         +996
       "files": 4,
       "added": 704,
       "deleted": 90,
-      "net": 614
+      "net": 614,
+      "percent": 63.2
     },
     {
       "path": "cmd/",
@@ -368,7 +369,8 @@ TOTAL                                12        1126         130         +996
       "files": 3,
       "added": 354,
       "deleted": 30,
-      "net": 324
+      "net": 324,
+      "percent": 30.6
     },
     {
       "path": ".",
@@ -376,7 +378,8 @@ TOTAL                                12        1126         130         +996
       "files": 5,
       "added": 68,
       "deleted": 10,
-      "net": 58
+      "net": 58,
+      "percent": 6.2
     }
   ]
 }
@@ -409,6 +412,7 @@ All error messages are written to standard error (`stderr`).
 ## Documentation
 
 - [Tool Specification](docs/git-dirstat-spec.md): Detailed specification and functional requirements.
+- [Hotspot & Code Churn Analysis Guide](docs/hotspot-analysis-guide.md): Using `churn` / `hotspot` to identify high-frequency and high-churn directories (Japanese).
 - [Exclude Patterns Reference Guide](docs/exclude-patterns-guide.md): `.gitignore`-compatible syntax, evaluation precedence, escaping rules, and examples (Japanese).
 - [Software Design Document](docs/software-design.md) ([日本語版](docs/software-design.ja.md)): Architectural design, package structure, and data flow.
 - [TUI Risk Scoring Guide](docs/tui-risk-guide.md): Risk scoring criteria, thresholds, history window, and directory rollup rules for the interactive TUI (Japanese).

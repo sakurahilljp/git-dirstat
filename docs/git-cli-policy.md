@@ -14,7 +14,7 @@ Detailed engineering policy for all Git operations in `git-dirstat`. See [AGENTS
 All Git operations invoke the external `git` CLI:
 - Repository discovery (`OpenRepository`)
 - Revision and three-dot `merge-base` resolution (`ResolveCommits`)
-- Tag collection (`FormatComparisonRange`)
+- Tag collection and current branch resolution (`FormatComparisonRange`)
 - Core commit/working-tree diff streaming (`DiffCommitsStream`, `DiffWorkingTreeStream`)
 - Churn history walking (`WalkCommitHistoryStream`)
 - Single-file diffs (`FileDiffProvider`)
@@ -29,7 +29,7 @@ All Git operations invoke the external `git` CLI:
 - Invoke commands via `exec.CommandContext` with end-to-end `context.Context` propagation (`signal.NotifyContext` → `cmd.Context()` → `gitutil` / `tui.Run(ctx, ...)`).
 - Return Exit Code `130` on `SIGINT`/`SIGTERM` cancellation with empty `stderr`.
 - Use the 9 unified context-aware loaders in `tui.Options`.
-- Use stable machine-readable formats: `rev-parse`, `cat-file --batch-check`/`blob`, `merge-base`, `show-ref --tags -d`, `diff-tree`, `diff`, `log`, `show`, `blame --porcelain`, `--raw`, `--numstat`, `--name-only`, `-z --format=...`.
+- Use stable machine-readable formats: `rev-parse`, `symbolic-ref`, `cat-file --batch-check`/`blob`, `merge-base`, `show-ref --tags -d`, `diff-tree`, `diff`, `log`, `show`, `blame --porcelain`, `--raw`, `--numstat`, `--name-only`, `-p -U0`, `-z --format=...`.
 
 ## Provider & Caching Design
 

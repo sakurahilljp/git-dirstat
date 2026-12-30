@@ -75,7 +75,7 @@ git-dirstat -e '!vendor/keep.go'
 | `src/generated` | ルート固定 | `src/generated`, `src/generated/a.go` | `pkg/src/generated/a.go` |
 | `src/generated/` | ルート固定（dir のみ） | `src/generated/a.go` | `src/generated`（同名ファイル） |
 | `a\/b` | ルート固定 | `a/b`（`/` を含むためルート固定扱い） | `x/a/b` |
-| `foo\/` | 全階層（通常） | `foo/` ではなくエスケープ済み `/` として評価（dir のみ指定にならない） | - |
+| `foo\/` | ルート固定 | `foo/` ではなくエスケープ済み `/` として評価（dir のみ指定にならず、`/` を含むためルート固定扱い） | `x/foo/` |
 
 ### 3.2 ワイルドカードと `**`
 

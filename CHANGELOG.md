@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Computed dynamic `Files`, `Added`, `Deleted`, and `Percent` column widths in the TUI Release Summary Dashboard (`S`) `1 Overview` tab (`Domain Balance` and `Top Directories`) so large counts stay aligned without overflowing fixed widths, shrinking the `Domain Balance` inline bar width when needed to fit `innerWidth`.
+- Preserved zero-line changed files (binary, empty added/deleted, mode-only) and clamped negative line counts to `0` in `gitutil.RiskProvider` (`normalizeRiskFileChanges`), preventing silent omission from Risk mode (`c`) and Summary modal `2 Authors` rollups.
+- Applied `withGitDiffConfigArgs` and `--ignore-submodules=none` to `gitutil.FileLogProvider` when `includeStats == true` (including the Git `< 2.31` fallback) so user Git diff configs cannot skew Detailed Log or Commit List statistics.
+- Eliminated duplicate `ParseAndValidate` calls on `git-dirstat -i` by passing the already-validated `*model.Config` to `runInteractiveTUI`, fixing single-read `--exclude-from` inputs (such as process substitution).
+- Clamped the TUI Help modal (`?`) to terminal dimensions with scrolling (`j`/`k`/`↑`/`↓`/`u`/`d`/`PgUp`/`PgDn`/`g`/`G`, reset on `?`/`Esc`/tab switch) and added a compact unframed fallback for terminals smaller than `21×13`.
+- Hardened TUI ANSI/control-character sanitization (`sanitizeDiffLine`) to trim trailing `\r`, replace embedded `\r` with a space, and strip OSC/DCS/SOS/PM/APC, CSI, charset/2-byte ESC, bare `\x1b`, C0 (except `\t`/`\n`), DEL, and C1 controls (including raw bytes `0x80`–`0x9f`), and applied `sanitizeBlameField` to error, empty-diff/blame, and truncated-message paths in Diff, Blame, and Commit Drill-down views.
+- Clamped `scrollOffset` to `[0, max(0, len(visibleNodes)-visibleRows)]` in both Directory Tree (`adjustScroll`, invoked at the end of `rebuildVisibleNodes`) and Commit Drill-down (`drillAdjustScroll`), preventing blank Tree panes after filtering or terminal height growth.
+- Guarded `handleDiffLoaded` while Blame mode is active and canceled in-flight diff loads on entering Blame (`setBlameMode`), preventing late diff responses from resetting Blame scroll position.
+
 ## [0.12.7] - 2026-12-28
 
 ### Added
