@@ -166,9 +166,9 @@ func (m *AppModel) formatLogOnelineRowInternal(c model.LogEntry, width int, hl r
 	metaPlainWidth := blameHashWidth + 1 + blameDateWidth + 1 + blameAuthorWidth + 1
 	if width <= metaPlainWidth {
 		plain := fmt.Sprintf("%s %s %s %s", hashStr, dateStr, authorStr, subjectStr)
-		visible := truncateToWidth(plain, width)
+		visible, truncated := truncateToWidthWithFlag(plain, width)
 		baseStyle := m.styleForHighlight(diffContextStyle, hl)
-		if visible != plain && strings.HasSuffix(visible, "…") {
+		if truncated {
 			prefixText := strings.TrimSuffix(visible, "…")
 			segs := []styledSegment{
 				{text: prefixText, style: baseStyle, searchable: true},
@@ -190,7 +190,7 @@ func (m *AppModel) formatLogOnelineRowInternal(c model.LogEntry, width int, hl r
 	}
 
 	availSubject := width - metaPlainWidth
-	subjTrunc := truncateToWidth(subjectStr, availSubject)
+	subjTrunc, subjTruncated := truncateToWidthWithFlag(subjectStr, availSubject)
 	subjStyle := m.styleForHighlight(diffContextStyle, hl)
 	segs := make([]styledSegment, 0, 8)
 	segs = append(segs,
@@ -201,7 +201,7 @@ func (m *AppModel) formatLogOnelineRowInternal(c model.LogEntry, width int, hl r
 		styledSegment{text: authorStr, style: authorStyle, searchable: true},
 		styledSegment{text: " ", style: spStyle, searchable: true},
 	)
-	if subjTrunc != subjectStr && strings.HasSuffix(subjTrunc, "…") {
+	if subjTruncated {
 		segs = append(segs,
 			styledSegment{text: strings.TrimSuffix(subjTrunc, "…"), style: subjStyle, searchable: true},
 			styledSegment{text: "…", style: subjStyle, searchable: false},
@@ -211,7 +211,7 @@ func (m *AppModel) formatLogOnelineRowInternal(c model.LogEntry, width int, hl r
 	}
 	rendered, segMatched := renderSegmentsWithSearch(segs, matchStyle, query, m.opts.NoColor)
 	matched := segMatched
-	if checkFullMatch && !matched && subjTrunc != subjectStr {
+	if checkFullMatch && !matched && subjTruncated {
 		fullPlain := fmt.Sprintf("%s %s %s %s", hashStr, dateStr, authorStr, subjectStr)
 		matched = len(findCaseInsensitiveRuneSpans(fullPlain, query)) > 0
 	}

@@ -62,11 +62,16 @@ func sanitizeDiffLine(s string) string {
 }
 
 func truncateToWidth(s string, maxWidth int) string {
+	truncated, _ := truncateToWidthWithFlag(s, maxWidth)
+	return truncated
+}
+
+func truncateToWidthWithFlag(s string, maxWidth int) (string, bool) {
 	if maxWidth <= 0 || lipgloss.Width(s) <= maxWidth {
-		return s
+		return s, false
 	}
 	if maxWidth <= 1 {
-		return "…"
+		return "…", true
 	}
 	target := maxWidth - 1
 	var b strings.Builder
@@ -80,7 +85,7 @@ func truncateToWidth(s string, maxWidth int) string {
 		w += rw
 	}
 	b.WriteRune('…')
-	return b.String()
+	return b.String(), true
 }
 
 // renderTruncatedSegments renders styled text segments truncated by display width

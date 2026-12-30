@@ -2446,3 +2446,95 @@ func TestConsumeChurnLogStream_EdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveChurnCommitRange(t *testing.T) {
+	t.Parallel()
+	dir := initTestGitRepo(t)
+	h1 := commitTestFile(t, dir, "f1.txt", []byte("1\n"), "c1")
+	h2 := commitTestFile(t, dir, "f2.txt", []byte("2\n"), "c2")
+	gitDir := testRepoContext(dir).GitDir
+
+	t.Run("valid ranges and single refs", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			commitRange string
+			wantRev     string
+			wantEmpty   bool
+		}{
+			{name: "empty defaults to HEAD", commitRange: "", wantRev: h2, wantEmpty: false},
+			{name: "two-dot a..b", commitRange: h1 + ".." + h2, wantRev: h1 + ".." + h2, wantEmpty: false},
+			{name: "two-dot ..b", commitRange: ".." + h1, wantRev: h1, wantEmpty: false},
+			{name: "two-dot a..", commitRange: h1 + "..", wantRev: h1 + ".." + h2, wantEmpty: false},
+			{name: "same-ref hash a..a", commitRange: h1 + ".." + h1, wantRev: "", wantEmpty: true},
+			{name: "same-ref HEAD..HEAD", commitRange: "HEAD..HEAD", wantRev: "", wantEmpty: true},
+			{name: "single ref", commitRange: h1, wantRev: h1, wantEmpty: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotRev, gotEmpty, err := resolveChurnCommitRange(context.Background(), gitDir, tc.commitRange)
+				if err != nil {
+					t.Fatalf("resolveChurnCommitRange(%q) unexpected error: %v", tc.commitRange, err)
+				}
+				if gotRev != tc.wantRev || gotEmpty != tc.wantEmpty {
+					t.Errorf("resolveChurnCommitRange(%q) = (%q, %v), want (%q, %v)",
+						tc.commitRange, gotRev, gotEmpty, tc.wantRev, tc.wantEmpty)
+				}
+			})
+		}
+	})
+
+	t.Run("symmetric and malformed ranges return ExitCodeError(1)", func(t *testing.T) {
+		cases := []struct {
+			name           string
+			commitRange    string
+			wantContain    string
+			wantNotContain string
+		}{
+			{
+				name:        "symmetric range a...b",
+				commitRange: h1 + "..." + h2,
+				wantContain: "symmetric range '...' is not supported",
+			},
+			{
+				name:           "malformed multi-dot a..b..c falls through to resolveCommitHash",
+				commitRange:    h1 + ".." + h2 + ".." + h1,
+				wantNotContain: "symmetric range",
+			},
+			{
+				// Current behavior: strings.Contains(commitRange, "...") matches "...."
+				// before strings.Cut(commitRange, ".."), so a....b returns ExitCodeError(1)
+				// via the symmetric-range guard rather than falling through to resolveCommitHash.
+				name:        "malformed four-dot a....b",
+				commitRange: h1 + "...." + h2,
+				wantContain: "symmetric range",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotRev, gotEmpty, err := resolveChurnCommitRange(context.Background(), gitDir, tc.commitRange)
+				if err == nil {
+					t.Fatalf("resolveChurnCommitRange(%q) expected error, got (%q, %v)", tc.commitRange, gotRev, gotEmpty)
+				}
+				var exitErr *model.ExitCodeError
+				if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+					t.Fatalf("resolveChurnCommitRange(%q) expected ExitCodeError(1), got %T: %v", tc.commitRange, err, err)
+				}
+				if tc.wantContain != "" && !strings.Contains(err.Error(), tc.wantContain) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tc.wantContain)
+				}
+				if tc.wantNotContain != "" && strings.Contains(err.Error(), tc.wantNotContain) {
+					t.Errorf("error = %q, did not expect substring %q", err.Error(), tc.wantNotContain)
+				}
+			})
+		}
+	})
+
+	t.Run("canceled context returns context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err := resolveChurnCommitRange(ctx, gitDir, h1+".."+h2)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err = %v, want context.Canceled", err)
+		}
+	})
+}

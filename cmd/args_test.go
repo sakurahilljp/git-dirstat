@@ -1763,3 +1763,371 @@ func TestParseAndValidate_Thresholds(t *testing.T) {
 		}
 	})
 }
+
+func TestSplitCommitRange(t *testing.T) {
+	tests := []struct {
+		name         string
+		input        string
+		wantLeft     string
+		wantRight    string
+		wantThreeDot bool
+		wantErr      bool
+	}{
+		{name: "two-dot both sides", input: "a..b", wantLeft: "a", wantRight: "b", wantThreeDot: false},
+		{name: "three-dot both sides", input: "a...b", wantLeft: "a", wantRight: "b", wantThreeDot: true},
+		{name: "two-dot missing left", input: "..b", wantLeft: "", wantRight: "b", wantThreeDot: false},
+		{name: "two-dot missing right", input: "a..", wantLeft: "a", wantRight: "", wantThreeDot: false},
+		{name: "two-dot bare", input: "..", wantLeft: "", wantRight: "", wantThreeDot: false},
+		{name: "three-dot bare", input: "...", wantLeft: "", wantRight: "", wantThreeDot: true},
+		{name: "four dots malformed", input: "a....b", wantErr: true},
+		{name: "two two-dot separators", input: "a..b..c", wantErr: true},
+		{name: "two three-dot separators", input: "a...b...c", wantErr: true},
+		{name: "mixed two then three", input: "a..b...c", wantErr: true},
+		{name: "mixed three then two", input: "a...b..c", wantErr: true},
+		{name: "mixed three then trailing two", input: "a...b..", wantErr: true},
+		{name: "mixed leading two then three", input: "..a...b", wantErr: true},
+		{name: "no dot input", input: "abc", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			left, right, isThreeDot, err := splitCommitRange(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("splitCommitRange(%q) expected error, got (%q, %q, %v)", tc.input, left, right, isThreeDot)
+				}
+				var exitErr *model.ExitCodeError
+				if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+					t.Errorf("splitCommitRange(%q) expected ExitCodeError(2), got %v", tc.input, err)
+				}
+				if !strings.Contains(err.Error(), "malformed range notation") {
+					t.Errorf("splitCommitRange(%q) error = %q, want substring %q", tc.input, err.Error(), "malformed range notation")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("splitCommitRange(%q) unexpected error: %v", tc.input, err)
+			}
+			if left != tc.wantLeft || right != tc.wantRight || isThreeDot != tc.wantThreeDot {
+				t.Errorf("splitCommitRange(%q) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.input, left, right, isThreeDot, tc.wantLeft, tc.wantRight, tc.wantThreeDot)
+			}
+		})
+	}
+}
+
+func TestParsePositionalAndTarget(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantCommit []string
+		wantTarget string
+		wantErr    string
+	}{
+		{
+			name:       "default dot",
+			args:       nil,
+			wantCommit: []string{},
+			wantTarget: ".",
+		},
+		{
+			name:       "explicit empty target preserved",
+			args:       []string{"-t", ""},
+			wantCommit: []string{},
+			wantTarget: "",
+		},
+		{
+			name:       "dash target only",
+			args:       []string{"--", "pkg/"},
+			wantCommit: []string{},
+			wantTarget: "pkg/",
+		},
+		{
+			name:       "commit and dash target",
+			args:       []string{"HEAD", "--", "pkg/"},
+			wantCommit: []string{"HEAD"},
+			wantTarget: "pkg/",
+		},
+		{
+			name:    "multiple paths after dash",
+			args:    []string{"--", "pkg/", "cmd/"},
+			wantErr: "only one target path can be specified after '--'",
+		},
+		{
+			name:    "conflict non-empty -t and dash target",
+			args:    []string{"-t", "src/", "--", "pkg/"},
+			wantErr: "cannot specify both -t/--target and '-- <target-path>'",
+		},
+		{
+			name:    "conflict empty -t and dash target",
+			args:    []string{"-t", "", "--", "pkg/"},
+			wantErr: "cannot specify both -t/--target and '-- <target-path>'",
+		},
+		{
+			name:       "dash with zero post-dash args",
+			args:       []string{"--"},
+			wantCommit: []string{},
+			wantTarget: ".",
+		},
+		{
+			name:       "commit and dash with zero post-dash args",
+			args:       []string{"HEAD", "--"},
+			wantCommit: []string{"HEAD"},
+			wantTarget: ".",
+		},
+		{
+			name:       "target flag and dash with zero post-dash args",
+			args:       []string{"-t", "sub/", "--"},
+			wantCommit: []string{},
+			wantTarget: "sub/",
+		},
+		{
+			name:       "empty target flag and dash with zero post-dash args",
+			args:       []string{"-t", "", "--"},
+			wantCommit: []string{},
+			wantTarget: "",
+		},
+	}
+
+	assertErr := func(t *testing.T, err error, wantSubstr string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected ExitCodeError(2) containing %q, got nil", wantSubstr)
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %v", err)
+		}
+		if !strings.Contains(err.Error(), wantSubstr) {
+			t.Errorf("error = %q, want substring %q", err.Error(), wantSubstr)
+		}
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Direct helper check.
+			directCmd := newTestCmd()
+			if err := directCmd.ParseFlags(tc.args); err != nil {
+				t.Fatalf("ParseFlags(%v): %v", tc.args, err)
+			}
+			gotCommits, gotTarget, directErr := parsePositionalAndTarget(directCmd, directCmd.Flags().Args())
+			if tc.wantErr != "" {
+				assertErr(t, directErr, tc.wantErr)
+			} else {
+				if directErr != nil {
+					t.Fatalf("parsePositionalAndTarget(%v) unexpected error: %v", tc.args, directErr)
+				}
+				if !reflect.DeepEqual(gotCommits, tc.wantCommit) {
+					t.Errorf("commitArgs = %v, want %v", gotCommits, tc.wantCommit)
+				}
+				if gotTarget != tc.wantTarget {
+					t.Errorf("targetPath = %q, want %q", gotTarget, tc.wantTarget)
+				}
+			}
+
+			// Parity via ParseAndValidate (root and tui commands).
+			for _, sub := range []struct {
+				name string
+				new  func() *cobra.Command
+			}{
+				{name: "root", new: NewRootCommand},
+				{name: "tui", new: NewTUICommand},
+			} {
+				c := sub.new()
+				if err := c.ParseFlags(tc.args); err != nil {
+					t.Fatalf("%s ParseFlags(%v): %v", sub.name, tc.args, err)
+				}
+				cfg, err := ParseAndValidate(c, c.Flags().Args())
+				if tc.wantErr != "" {
+					assertErr(t, err, tc.wantErr)
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%s ParseAndValidate(%v) unexpected error: %v", sub.name, tc.args, err)
+				}
+				if cfg.TargetPath != tc.wantTarget {
+					t.Errorf("%s TargetPath = %q, want %q", sub.name, cfg.TargetPath, tc.wantTarget)
+				}
+			}
+
+			// Parity via parseAndValidateChurn.
+			churnCmd := NewChurnCommand()
+			if err := churnCmd.ParseFlags(tc.args); err != nil {
+				t.Fatalf("churn ParseFlags(%v): %v", tc.args, err)
+			}
+			churnCfg, churnErr := parseAndValidateChurn(churnCmd, churnCmd.Flags().Args())
+			if tc.wantErr != "" {
+				assertErr(t, churnErr, tc.wantErr)
+				return
+			}
+			if churnErr != nil {
+				t.Fatalf("churn parseAndValidateChurn(%v) unexpected error: %v", tc.args, churnErr)
+			}
+			if churnCfg.TargetPath != tc.wantTarget {
+				t.Errorf("churn TargetPath = %q, want %q", churnCfg.TargetPath, tc.wantTarget)
+			}
+			wantRange := ""
+			if len(tc.wantCommit) == 1 {
+				wantRange = tc.wantCommit[0]
+			}
+			if churnCfg.CommitRange != wantRange {
+				t.Errorf("churn CommitRange = %q, want %q", churnCfg.CommitRange, wantRange)
+			}
+		})
+	}
+}
+
+func TestParseDepthFlag(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func() *cobra.Command
+		want    int
+		wantErr string
+	}{
+		{
+			name: "default 1",
+			setup: func() *cobra.Command {
+				c := &cobra.Command{Use: "t"}
+				c.Flags().Int("depth", 1, "")
+				return c
+			},
+			want: 1,
+		},
+		{
+			name: "positive value",
+			setup: func() *cobra.Command {
+				c := &cobra.Command{Use: "t"}
+				c.Flags().Int("depth", 4, "")
+				return c
+			},
+			want: 4,
+		},
+		{
+			name: "zero rejected",
+			setup: func() *cobra.Command {
+				c := &cobra.Command{Use: "t"}
+				c.Flags().Int("depth", 0, "")
+				return c
+			},
+			wantErr: "depth must be greater than or equal to 1, got 0",
+		},
+		{
+			name: "negative rejected",
+			setup: func() *cobra.Command {
+				c := &cobra.Command{Use: "t"}
+				c.Flags().Int("depth", -3, "")
+				return c
+			},
+			wantErr: "depth must be greater than or equal to 1, got -3",
+		},
+		{
+			name: "wrong flag type rejected",
+			setup: func() *cobra.Command {
+				c := &cobra.Command{Use: "t"}
+				c.Flags().String("depth", "abc", "")
+				return c
+			},
+			wantErr: "invalid depth flag",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseDepthFlag(tc.setup())
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected ExitCodeError(2), got nil")
+				}
+				var exitErr *model.ExitCodeError
+				if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+					t.Fatalf("expected ExitCodeError(2), got %v", err)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("parseDepthFlag() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseExcludeFlags(t *testing.T) {
+	tempDir := t.TempDir()
+	f1 := filepath.Join(tempDir, "ignore1")
+	f2 := filepath.Join(tempDir, "ignore2")
+	if err := os.WriteFile(f1, []byte("# comment\nvendor/\n*.log\n"), 0644); err != nil {
+		t.Fatalf("write f1: %v", err)
+	}
+	if err := os.WriteFile(f2, []byte("dist/\n"), 0644); err != nil {
+		t.Fatalf("write f2: %v", err)
+	}
+
+	t.Run("empty flags return empty non-nil slice", func(t *testing.T) {
+		c := newTestCmd()
+		got, err := parseExcludeFlags(c)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil || len(got) != 0 {
+			t.Errorf("got %#v, want empty non-nil slice", got)
+		}
+	})
+
+	t.Run("exclude-from patterns precede CLI -e patterns in order", func(t *testing.T) {
+		c := newTestCmd()
+		if err := c.ParseFlags([]string{"--exclude-from", f1, "-e", "*.tmp", "--exclude-from", f2, "-e", "!vendor/keep.go"}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		got, err := parseExcludeFlags(c)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"vendor/", "*.log", "dist/", "*.tmp", "!vendor/keep.go"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("missing exclude-from file returns exit code 2", func(t *testing.T) {
+		c := newTestCmd()
+		missing := filepath.Join(tempDir, "missing")
+		if err := c.ParseFlags([]string{"--exclude-from", missing}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		_, err := parseExcludeFlags(c)
+		if err == nil {
+			t.Fatal("expected error for missing exclude file, got nil")
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %v", err)
+		}
+		if !strings.Contains(err.Error(), "failed to read exclude file") || !strings.Contains(err.Error(), missing) {
+			t.Errorf("unexpected error message: %q", err.Error())
+		}
+	})
+
+	t.Run("directory exclude-from returns exit code 2", func(t *testing.T) {
+		c := newTestCmd()
+		if err := c.ParseFlags([]string{"--exclude-from", tempDir}); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		_, err := parseExcludeFlags(c)
+		if err == nil {
+			t.Fatal("expected error for directory exclude-from, got nil")
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %v", err)
+		}
+		if !strings.Contains(err.Error(), "failed to read exclude file") {
+			t.Errorf("unexpected error message: %q", err.Error())
+		}
+	})
+}

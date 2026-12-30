@@ -169,30 +169,27 @@ func resolveChurnCommitRange(ctx context.Context, gitDir, commitRange string) (r
 		return "", false, model.NewRuntimeError("failed to resolve revision %q: symmetric range '...' is not supported", commitRange)
 	}
 
-	if strings.Contains(commitRange, "..") {
-		parts := strings.Split(commitRange, "..")
-		if len(parts) == 2 {
-			fromRef := strings.TrimSpace(parts[0])
-			toRef := strings.TrimSpace(parts[1])
-			if toRef == "" {
-				toRef = "HEAD"
-			}
-			toHash, err := resolveCommitHash(ctx, gitDir, toRef)
-			if err != nil {
-				return "", false, err
-			}
-			if fromRef == "" {
-				return toHash, false, nil
-			}
-			fromHash, err := resolveCommitHash(ctx, gitDir, fromRef)
-			if err != nil {
-				return "", false, err
-			}
-			if fromHash == toHash {
-				return "", true, nil
-			}
-			return fromHash + ".." + toHash, false, nil
+	if fromRef, toRef, ok := strings.Cut(commitRange, ".."); ok && !strings.Contains(toRef, "..") {
+		fromRef = strings.TrimSpace(fromRef)
+		toRef = strings.TrimSpace(toRef)
+		if toRef == "" {
+			toRef = "HEAD"
 		}
+		toHash, err := resolveCommitHash(ctx, gitDir, toRef)
+		if err != nil {
+			return "", false, err
+		}
+		if fromRef == "" {
+			return toHash, false, nil
+		}
+		fromHash, err := resolveCommitHash(ctx, gitDir, fromRef)
+		if err != nil {
+			return "", false, err
+		}
+		if fromHash == toHash {
+			return "", true, nil
+		}
+		return fromHash + ".." + toHash, false, nil
 	}
 
 	// Single ref (or malformed multi-'..' range, which resolveCommitHash rejects cleanly).

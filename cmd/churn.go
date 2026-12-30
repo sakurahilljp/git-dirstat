@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/aggregator"
-	"github.com/sakurahilljp/git-dirstat/pkg/filter"
 	"github.com/sakurahilljp/git-dirstat/pkg/formatter"
 	"github.com/sakurahilljp/git-dirstat/pkg/gitutil"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
@@ -186,12 +185,9 @@ Examples:
 }
 
 func parseAndValidateChurn(cmd *cobra.Command, args []string) (*model.ChurnConfig, error) {
-	depth, err := cmd.Flags().GetInt("depth")
+	depth, err := parseDepthFlag(cmd)
 	if err != nil {
-		return nil, model.NewInputError("invalid depth flag: %w", err)
-	}
-	if depth < 1 {
-		return nil, model.NewInputError("depth must be greater than or equal to 1, got %d", depth)
+		return nil, err
 	}
 
 	sortField, err := cmd.Flags().GetString("sort")
@@ -264,48 +260,15 @@ func parseAndValidateChurn(cmd *cobra.Command, args []string) (*model.ChurnConfi
 		untilTime = t
 	}
 
-	cliExclude, _ := cmd.Flags().GetStringArray("exclude")
-	excludeFrom, _ := cmd.Flags().GetStringArray("exclude-from")
-
-	exclude := make([]string, 0, len(cliExclude))
-	for _, ef := range excludeFrom {
-		patterns, err := filter.LoadPatternsFromFile(ef)
-		if err != nil {
-			return nil, model.NewInputError("failed to read exclude file %q: %w", ef, err)
-		}
-		exclude = append(exclude, patterns...)
-	}
-	exclude = append(exclude, cliExclude...)
-
-	flagTarget, _ := cmd.Flags().GetString("target")
-	targetChanged := cmd.Flags().Changed("target")
-
-	// Separate commit range positional args from `-- <target-path>`
-	dashIndex := cmd.ArgsLenAtDash()
-	var commitArgs []string
-	var dashTarget string
-
-	if dashIndex >= 0 {
-		commitArgs = args[:dashIndex]
-		postDash := args[dashIndex:]
-		if len(postDash) == 1 {
-			dashTarget = postDash[0]
-		} else if len(postDash) > 1 {
-			return nil, model.NewInputError("only one target path can be specified after '--'")
-		}
-	} else {
-		commitArgs = args
+	exclude, err := parseExcludeFlags(cmd)
+	if err != nil {
+		return nil, err
 	}
 
-	targetPath := "."
-	if dashTarget != "" && targetChanged {
-		return nil, model.NewInputError("cannot specify both -t/--target and '-- <target-path>'")
-	} else if dashTarget != "" {
-		targetPath = dashTarget
-	} else if targetChanged {
-		targetPath = flagTarget
-	} else if flagTarget != "" {
-		targetPath = flagTarget
+	// Separate commit range positional args from `-- <target-path>` & resolve target path
+	commitArgs, targetPath, err := parsePositionalAndTarget(cmd, args)
+	if err != nil {
+		return nil, err
 	}
 
 	commitRange := ""
@@ -353,16 +316,16 @@ func parseDate(s string) (*time.Time, error) {
 		unit := m[2]
 		now := time.Now()
 		var unitDur time.Duration
-		switch {
-		case strings.HasPrefix(unit, "hour"):
+		switch strings.TrimSuffix(unit, "s") {
+		case "hour":
 			unitDur = time.Hour
-		case strings.HasPrefix(unit, "day"):
+		case "day":
 			unitDur = 24 * time.Hour
-		case strings.HasPrefix(unit, "week"):
+		case "week":
 			unitDur = 7 * 24 * time.Hour
-		case strings.HasPrefix(unit, "month"):
+		case "month":
 			unitDur = 30 * 24 * time.Hour
-		case strings.HasPrefix(unit, "year"):
+		case "year":
 			unitDur = 365 * 24 * time.Hour
 		}
 		if unitDur > 0 && int64(num) > math.MaxInt64/int64(unitDur) {

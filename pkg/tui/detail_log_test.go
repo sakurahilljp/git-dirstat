@@ -1134,3 +1134,185 @@ func TestAppModel_LogRangeLabelHeader(t *testing.T) {
 		}
 	})
 }
+
+func TestLogOnelineEllipsisLiteralVsSynthetic(t *testing.T) {
+	enableTrueColor(t)
+	root := &model.TreeNode{Name: ".", Path: ".", IsDir: true, Expanded: true}
+	metaPlainWidth := blameHashWidth + 1 + blameDateWidth + 1 + blameAuthorWidth + 1
+
+	makeEntry := func(subject string) model.LogEntry {
+		return model.LogEntry{
+			Hash:       strings.Repeat("1", 40),
+			ShortHash:  "1111111",
+			AuthorName: "Alice",
+			Date:       time.Date(2025, 11, 2, 0, 0, 0, 0, time.UTC),
+			Subject:    subject,
+		}
+	}
+
+	t.Run("normal branch literal trailing ellipsis fitting width is highlighted", func(t *testing.T) {
+		app := NewAppModel(&model.TreeReport{Root: root}, Options{})
+		entry := makeEntry("wait…")
+		exactWidth := metaPlainWidth + lipgloss.Width(entry.Subject)
+
+		for _, tc := range []struct {
+			name   string
+			width  int
+			hl     rowHighlight
+			wantBg string
+		}{
+			{name: "exact fit none", width: exactWidth, hl: rowHighlightNone, wantBg: "48;5;186"},
+			{name: "exact fit current", width: exactWidth, hl: rowHighlightCurrent, wantBg: "48;5;214"},
+			{name: "extra slack none", width: exactWidth + 10, hl: rowHighlightNone, wantBg: "48;5;186"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				row, matched := app.formatLogOnelineRowWithQuery(entry, tc.width, tc.hl, "…")
+				if !matched {
+					t.Fatalf("expected literal trailing ellipsis to match, got matched=false for %q", row)
+				}
+				if !strings.Contains(row, tc.wantBg) {
+					t.Errorf("expected highlight %s for literal trailing ellipsis, got %q", tc.wantBg, row)
+				}
+				if rendered := app.renderLogOnelineRowWithQuery(entry, tc.width, tc.hl, "…"); rendered != row {
+					t.Errorf("renderLogOnelineRowWithQuery mismatch:\ngot =%q\nwant=%q", rendered, row)
+				}
+				_, visMatched := app.formatLogOnelineRowInternal(entry, tc.width, tc.hl, "…", false)
+				if !visMatched {
+					t.Errorf("expected checkFullMatch=false to also match literal trailing ellipsis")
+				}
+			})
+		}
+	})
+
+	t.Run("normal branch overflowing subject ending with ellipsis leaves synthetic ellipsis unhighlighted", func(t *testing.T) {
+		app := NewAppModel(&model.TreeReport{Root: root}, Options{})
+		entry := makeEntry("abcdef…")
+		width := metaPlainWidth + lipgloss.Width("abcdef") // 1 column short of full subject
+
+		row, fullMatched := app.formatLogOnelineRowWithQuery(entry, width, rowHighlightNone, "…")
+		if strings.Contains(row, "48;5;186") || strings.Contains(row, "48;5;214") {
+			t.Errorf("synthetic ellipsis must not be highlighted: %q", row)
+		}
+		if !strings.HasSuffix(stripANSI(row), "…") {
+			t.Errorf("expected trailing ellipsis in %q", stripANSI(row))
+		}
+		if !fullMatched {
+			t.Errorf("expected checkFullMatch=true to detect literal ellipsis in full subject")
+		}
+		rowVis, visMatched := app.formatLogOnelineRowInternal(entry, width, rowHighlightNone, "…", false)
+		if visMatched {
+			t.Errorf("expected checkFullMatch=false not to match synthetic ellipsis")
+		}
+		if rowVis != row {
+			t.Errorf("rendered mismatch between checkFullMatch true/false")
+		}
+
+		// When an earlier literal ellipsis survives truncation, only that literal
+		// ellipsis is highlighted while the synthetic trailing ellipsis stays unhighlighted.
+		entryInternal := makeEntry("a…bcdefgh")
+		intRow, intMatched := app.formatLogOnelineRowWithQuery(entryInternal, metaPlainWidth+5, rowHighlightNone, "…")
+		if !intMatched {
+			t.Fatalf("expected internal literal ellipsis to match: %q", intRow)
+		}
+		if got := strings.Count(intRow, "48;5;186"); got != 1 {
+			t.Errorf("expected exactly 1 highlighted literal ellipsis, got %d in %q", got, intRow)
+		}
+		if !strings.HasSuffix(stripANSI(intRow), "…") {
+			t.Errorf("expected trailing synthetic ellipsis in %q", stripANSI(intRow))
+		}
+		idx := strings.LastIndex(intRow, "48;5;186")
+		afterHighlight := intRow[idx:]
+		plainTail := stripANSI(afterHighlight)
+		if !strings.HasSuffix(plainTail, "…") {
+			t.Errorf("expected trailing rune after last highlight to be synthetic ellipsis: %q", intRow)
+		}
+		if strings.Count(plainTail, "…") < 2 {
+			t.Errorf("expected literal ellipsis followed by unhighlighted synthetic ellipsis, got tail %q", afterHighlight)
+		}
+		resetIdx := strings.Index(afterHighlight, "\x1b[0m")
+		lastEllipsisIdx := strings.LastIndex(afterHighlight, "…")
+		if resetIdx < 0 || lastEllipsisIdx < resetIdx {
+			t.Errorf("expected synthetic trailing ellipsis after highlight reset, got tail %q", afterHighlight)
+		}
+	})
+
+	t.Run("narrow branch fits vs truncates including width 1 and checkFullMatch", func(t *testing.T) {
+		app := NewAppModel(&model.TreeReport{Root: root}, Options{})
+		ellipsisEntry := makeEntry("subject ends with hidden-tail…")
+		plainEntry := makeEntry("subject ends with hidden-tail")
+
+		// width == 0 does not truncate in truncateToWidthWithFlag, so a literal
+		// trailing ellipsis in plain text is highlighted on the narrow branch.
+		rowNoTrunc, matchedNoTrunc := app.formatLogOnelineRowWithQuery(ellipsisEntry, 0, rowHighlightNone, "…")
+		if !matchedNoTrunc || !strings.Contains(rowNoTrunc, "48;5;186") {
+			t.Errorf("width=0 literal trailing ellipsis expected matched=true with highlight, got matched=%v row=%q", matchedNoTrunc, rowNoTrunc)
+		}
+
+		// Positive width == metaPlainWidth with zero-width subject also takes the
+		// non-truncated narrow path cleanly without panicking or losing highlights.
+		zwEntry := makeEntry("\u200b")
+		rowZW, matchedZW := app.formatLogOnelineRowWithQuery(zwEntry, metaPlainWidth, rowHighlightCurrent, "Alice")
+		if !matchedZW || !strings.Contains(rowZW, "48;5;214") {
+			t.Errorf("zero-width subject at metaPlainWidth expected matched=true with active highlight, got matched=%v row=%q", matchedZW, rowZW)
+		}
+
+		for _, w := range []int{1, 10, metaPlainWidth} {
+			// Truncated entry whose full subject contains "…": synthetic ellipsis is
+			// never highlighted, checkFullMatch=true detects the hidden literal "…",
+			// and checkFullMatch=false reports false.
+			row, fullMatched := app.formatLogOnelineRowWithQuery(ellipsisEntry, w, rowHighlightNone, "…")
+			if gotW := lipgloss.Width(stripANSI(row)); gotW > w {
+				t.Errorf("width=%d rendered width=%d > %d: %q", w, gotW, w, row)
+			}
+			if !strings.HasSuffix(stripANSI(row), "…") {
+				t.Errorf("width=%d expected trailing ellipsis in %q", w, stripANSI(row))
+			}
+			if strings.Contains(row, "48;5;186") || strings.Contains(row, "48;5;214") {
+				t.Errorf("width=%d synthetic ellipsis must not be highlighted: %q", w, row)
+			}
+			if !fullMatched {
+				t.Errorf("width=%d expected checkFullMatch=true to detect hidden literal ellipsis", w)
+			}
+			_, visMatched := app.formatLogOnelineRowInternal(ellipsisEntry, w, rowHighlightNone, "…", false)
+			if visMatched {
+				t.Errorf("width=%d expected checkFullMatch=false not to match synthetic ellipsis", w)
+			}
+
+			// Truncated entry with NO "…" anywhere returns false for both modes.
+			rowPlain, matchedPlain := app.formatLogOnelineRowWithQuery(plainEntry, w, rowHighlightNone, "…")
+			if matchedPlain || strings.Contains(rowPlain, "48;5;") {
+				t.Errorf("width=%d plain entry query='…' expected false without highlight, got matched=%v row=%q", w, matchedPlain, rowPlain)
+			}
+
+			// Hidden non-ellipsis token beyond truncation is detected only when checkFullMatch=true.
+			rowHidden, matchedHidden := app.formatLogOnelineRowWithQuery(plainEntry, w, rowHighlightNone, "hidden-tail")
+			if !matchedHidden || strings.Contains(rowHidden, "48;5;") {
+				t.Errorf("width=%d hidden-tail checkFullMatch=true expected true without highlight, got matched=%v row=%q", w, matchedHidden, rowHidden)
+			}
+			_, visHidden := app.formatLogOnelineRowInternal(plainEntry, w, rowHighlightNone, "hidden-tail", false)
+			if visHidden {
+				t.Errorf("width=%d hidden-tail checkFullMatch=false expected false", w)
+			}
+			if rendered := app.renderLogOnelineRowWithQuery(plainEntry, w, rowHighlightNone, "hidden-tail"); rendered != rowHidden {
+				t.Errorf("width=%d renderLogOnelineRowWithQuery mismatch", w)
+			}
+		}
+
+		// At width == 1, even a query matching the first char leaves the synthetic "…" unhighlighted.
+		rowW1, matchedW1 := app.formatLogOnelineRowWithQuery(plainEntry, 1, rowHighlightNone, "1")
+		if stripANSI(rowW1) != "…" || strings.Contains(rowW1, "48;5;") || !matchedW1 {
+			t.Errorf("width=1 query='1' got row=%q matched=%v, want unhighlighted '…' and matched=true", rowW1, matchedW1)
+		}
+		_, visW1 := app.formatLogOnelineRowInternal(plainEntry, 1, rowHighlightNone, "1", false)
+		if visW1 {
+			t.Errorf("width=1 query='1' checkFullMatch=false expected false")
+		}
+
+		// NoColor mode emits zero ANSI escapes for truncated narrow rows.
+		appNoColor := NewAppModel(&model.TreeReport{Root: root}, Options{NoColor: true})
+		ncRow, ncMatched := appNoColor.formatLogOnelineRowWithQuery(ellipsisEntry, 1, rowHighlightCurrent, "…")
+		if ncRow != "…" || !ncMatched || strings.Contains(ncRow, "\x1b[") {
+			t.Errorf("NoColor width=1 got row=%q matched=%v", ncRow, ncMatched)
+		}
+	})
+}

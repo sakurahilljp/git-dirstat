@@ -196,6 +196,41 @@ func TestParseDate_RelativeOverflowAndBounds(t *testing.T) {
 	}
 }
 
+func TestParseDate_AllUnitsSingularAndPlural(t *testing.T) {
+	cases := []struct {
+		input string
+		dur   time.Duration
+	}{
+		{input: "1 hour ago", dur: time.Hour},
+		{input: "3 hours ago", dur: 3 * time.Hour},
+		{input: "1 day ago", dur: 24 * time.Hour},
+		{input: "5 days ago", dur: 5 * 24 * time.Hour},
+		{input: "1 week ago", dur: 7 * 24 * time.Hour},
+		{input: "2 weeks ago", dur: 2 * 7 * 24 * time.Hour},
+		{input: "1 month ago", dur: 30 * 24 * time.Hour},
+		{input: "4 months ago", dur: 4 * 30 * 24 * time.Hour},
+		{input: "1 year ago", dur: 365 * 24 * time.Hour},
+		{input: "2 years ago", dur: 2 * 365 * 24 * time.Hour},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			before := time.Now().Add(-tc.dur)
+			got, err := parseDate(tc.input)
+			after := time.Now().Add(-tc.dur)
+			if err != nil {
+				t.Fatalf("parseDate(%q) unexpected error: %v", tc.input, err)
+			}
+			if got == nil {
+				t.Fatalf("parseDate(%q) returned nil time", tc.input)
+			}
+			if got.Before(before.Add(-time.Second)) || got.After(after.Add(time.Second)) {
+				t.Errorf("parseDate(%q) = %v, want within [%v, %v]", tc.input, *got, before.Add(-time.Second), after.Add(time.Second))
+			}
+		})
+	}
+}
+
 func TestChurnCommand_ValidArgs(t *testing.T) {
 	cmd := NewRootCommand()
 	b := bytes.NewBufferString("")

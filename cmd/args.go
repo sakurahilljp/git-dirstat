@@ -72,17 +72,72 @@ func parseThresholdFlags(cmd *cobra.Command) (float64, int, error) {
 	return minPercent, minLines, nil
 }
 
+func parseDepthFlag(cmd *cobra.Command) (int, error) {
+	depth, err := cmd.Flags().GetInt("depth")
+	if err != nil {
+		return 0, model.NewInputError("invalid depth flag: %w", err)
+	}
+	if depth < 1 {
+		return 0, model.NewInputError("depth must be greater than or equal to 1, got %d", depth)
+	}
+	return depth, nil
+}
+
+func parseExcludeFlags(cmd *cobra.Command) ([]string, error) {
+	cliExclude, _ := cmd.Flags().GetStringArray("exclude")
+	excludeFrom, _ := cmd.Flags().GetStringArray("exclude-from")
+
+	exclude := make([]string, 0, len(cliExclude))
+	for _, ef := range excludeFrom {
+		patterns, err := filter.LoadPatternsFromFile(ef)
+		if err != nil {
+			return nil, model.NewInputError("failed to read exclude file %q: %w", ef, err)
+		}
+		exclude = append(exclude, patterns...)
+	}
+	exclude = append(exclude, cliExclude...)
+	return exclude, nil
+}
+
+func parsePositionalAndTarget(cmd *cobra.Command, args []string) (commitArgs []string, targetPath string, err error) {
+	flagTarget, _ := cmd.Flags().GetString("target")
+	targetChanged := cmd.Flags().Changed("target")
+
+	dashIndex := cmd.ArgsLenAtDash()
+	var dashTarget string
+
+	if dashIndex >= 0 {
+		commitArgs = args[:dashIndex]
+		postDash := args[dashIndex:]
+		if len(postDash) == 1 {
+			dashTarget = postDash[0]
+		} else if len(postDash) > 1 {
+			return nil, "", model.NewInputError("only one target path can be specified after '--'")
+		}
+	} else {
+		commitArgs = args
+	}
+
+	targetPath = "."
+	if dashTarget != "" && targetChanged {
+		return nil, "", model.NewInputError("cannot specify both -t/--target and '-- <target-path>'")
+	}
+	if dashTarget != "" {
+		targetPath = dashTarget
+	} else if targetChanged || flagTarget != "" {
+		targetPath = flagTarget
+	}
+	return commitArgs, targetPath, nil
+}
+
 // ParseAndValidate parses positional arguments and flags from a Cobra command.
 // The --depth and --sort flags are required on cmd, while --format is optional
 // (defaulting to model.FormatTable when not defined).
 func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) {
 	// 1. Validate flags
-	depth, err := cmd.Flags().GetInt("depth")
+	depth, err := parseDepthFlag(cmd)
 	if err != nil {
-		return nil, model.NewInputError("invalid depth flag: %w", err)
-	}
-	if depth < 1 {
-		return nil, model.NewInputError("depth must be greater than or equal to 1, got %d", depth)
+		return nil, err
 	}
 
 	sortField, err := cmd.Flags().GetString("sort")
@@ -131,49 +186,15 @@ func ParseAndValidate(cmd *cobra.Command, args []string) (*model.Config, error) 
 		percent = true
 		graph = true
 	}
-	cliExclude, _ := cmd.Flags().GetStringArray("exclude")
-	excludeFrom, _ := cmd.Flags().GetStringArray("exclude-from")
-
-	exclude := make([]string, 0, len(cliExclude))
-	for _, ef := range excludeFrom {
-		patterns, err := filter.LoadPatternsFromFile(ef)
-		if err != nil {
-			return nil, model.NewInputError("failed to read exclude file %q: %w", ef, err)
-		}
-		exclude = append(exclude, patterns...)
-	}
-	exclude = append(exclude, cliExclude...)
-
-	flagTarget, _ := cmd.Flags().GetString("target")
-	targetChanged := cmd.Flags().Changed("target")
-
-	// 2. Separate commit positional args from `-- <target-path>`
-	dashIndex := cmd.ArgsLenAtDash()
-	var commitArgs []string
-	var dashTarget string
-
-	if dashIndex >= 0 {
-		commitArgs = args[:dashIndex]
-		postDash := args[dashIndex:]
-		if len(postDash) == 1 {
-			dashTarget = postDash[0]
-		} else if len(postDash) > 1 {
-			return nil, model.NewInputError("only one target path can be specified after '--'")
-		}
-	} else {
-		commitArgs = args
+	exclude, err := parseExcludeFlags(cmd)
+	if err != nil {
+		return nil, err
 	}
 
-	// 3. Resolve target path & check for conflict
-	targetPath := "."
-	if dashTarget != "" && targetChanged {
-		return nil, model.NewInputError("cannot specify both -t/--target and '-- <target-path>'")
-	} else if dashTarget != "" {
-		targetPath = dashTarget
-	} else if targetChanged {
-		targetPath = flagTarget
-	} else if flagTarget != "" {
-		targetPath = flagTarget
+	// 2. Separate commit positional args from `-- <target-path>` & resolve target path
+	commitArgs, targetPath, err := parsePositionalAndTarget(cmd, args)
+	if err != nil {
+		return nil, err
 	}
 
 	// 4. Parse commit arguments
@@ -221,52 +242,27 @@ func parseCommitArgs(args []string) (*model.CommitOptions, error) {
 		if len(args) > 1 {
 			return nil, model.NewInputError("cannot combine range notation ('..' or '...') with additional commit arguments")
 		}
-		rangeArg := args[0]
-		// Check for 4 or more dots, which is malformed
-		if strings.Contains(rangeArg, "....") {
-			return nil, model.NewInputError("malformed range notation: %q", rangeArg)
+		left, right, isThreeDot, err := splitCommitRange(args[0])
+		if err != nil {
+			return nil, err
 		}
-		// Three dots
-		if strings.Contains(rangeArg, "...") {
-			parts := strings.Split(rangeArg, "...")
-			if len(parts) != 2 {
-				return nil, model.NewInputError("malformed range notation: %q", rangeArg)
-			}
-			c1 := parts[0]
-			c2 := parts[1]
-			if strings.Contains(c1, "..") || strings.Contains(c2, "..") {
-				return nil, model.NewInputError("malformed range notation: %q", rangeArg)
-			}
-			if c1 == "" {
-				c1 = "HEAD"
-			}
-			if c2 == "" {
-				c2 = "HEAD"
-			}
+		if left == "" {
+			left = "HEAD"
+		}
+		if right == "" {
+			right = "HEAD"
+		}
+		if isThreeDot {
 			return &model.CommitOptions{
 				SpecType: model.CommitSpecThreeDot,
-				Commit1:  c1,
-				Commit2:  c2,
+				Commit1:  left,
+				Commit2:  right,
 			}, nil
-		}
-
-		// Two dots
-		parts := strings.Split(rangeArg, "..")
-		if len(parts) != 2 {
-			return nil, model.NewInputError("malformed range notation: %q", rangeArg)
-		}
-		c1 := parts[0]
-		c2 := parts[1]
-		if c1 == "" {
-			c1 = "HEAD"
-		}
-		if c2 == "" {
-			c2 = "HEAD"
 		}
 		return &model.CommitOptions{
 			SpecType:   model.CommitSpecTwoDot,
-			FromCommit: c1,
-			ToCommit:   c2,
+			FromCommit: left,
+			ToCommit:   right,
 		}, nil
 	}
 
@@ -287,4 +283,21 @@ func parseCommitArgs(args []string) (*model.CommitOptions, error) {
 	}
 
 	return nil, model.NewInputError("too many commit arguments (expected at most 2, got %d)", len(args))
+}
+
+func splitCommitRange(rangeArg string) (left, right string, isThreeDot bool, err error) {
+	if strings.Contains(rangeArg, "....") {
+		return "", "", false, model.NewInputError("malformed range notation: %q", rangeArg)
+	}
+	if l, r, ok := strings.Cut(rangeArg, "..."); ok {
+		if strings.Contains(l, "..") || strings.Contains(r, "..") {
+			return "", "", false, model.NewInputError("malformed range notation: %q", rangeArg)
+		}
+		return l, r, true, nil
+	}
+	l, r, ok := strings.Cut(rangeArg, "..")
+	if !ok || strings.Contains(r, "..") {
+		return "", "", false, model.NewInputError("malformed range notation: %q", rangeArg)
+	}
+	return l, r, false, nil
 }
