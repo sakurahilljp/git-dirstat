@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -970,4 +971,116 @@ func TestAppModel_DiffHunkJump_FooterHiddenOnDirectory(t *testing.T) {
 	if footer := app.renderFooter(); !strings.Contains(footer, "[[/]] Hunk") {
 		t.Errorf("expected [[/]] Hunk shown on file Diff view, got %q", footer)
 	}
+}
+
+func assertNoUnsafeControls(t *testing.T, label, s string) {
+	t.Helper()
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1 && s[i] >= 0x80 && s[i] <= 0x9f) ||
+			r == '\x1b' || r == '\r' || r == 0x7f || (r < 0x20 && r != '\n') || (r >= 0x80 && r <= 0x9f) {
+			t.Errorf("%s contains unsafe control byte/rune 0x%02X/U+%04X at byte %d in %q", label, s[i], r, i, s)
+			return
+		}
+		i += size
+	}
+}
+
+func TestSanitizeDiffLine_AllEscapeAndControlClasses(t *testing.T) {
+	allC1 := func() string {
+		var b strings.Builder
+		for r := rune(0x80); r <= 0x9f; r++ {
+			b.WriteRune(r)
+		}
+		return b.String()
+	}()
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "clean ascii and utf8", in: "+hello 日本語 🚀", want: "+hello 日本語 🚀"},
+		{name: "trailing CR trimmed", in: "+line\r", want: "+line"},
+		{name: "embedded CR becomes space", in: "a\rb\rc", want: "a b c"},
+		{name: "tab and newline preserved", in: "a\tb\nc", want: "a\tb\nc"},
+		{name: "OSC BEL terminated", in: "A\x1b]0;window title\x07B", want: "AB"},
+		{name: "OSC ST terminated", in: "A\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\B", want: "AlinkB"},
+		{name: "DCS ST terminated", in: "A\x1bP1$r0m\x1b\\B", want: "AB"},
+		{name: "SOS ST terminated", in: "A\x1bXsos-payload\x1b\\B", want: "AB"},
+		{name: "PM ST terminated", in: "A\x1b^pm-payload\x1b\\B", want: "AB"},
+		{name: "APC ST terminated", in: "A\x1b_apc-payload\x1b\\B", want: "AB"},
+		{name: "CSI colors and private modes", in: "\x1b[31;1mred\x1b[?25l\x1b[2J\x1b[0m", want: "red"},
+		{name: "charset and 2-byte ESC", in: "A\x1b(0B\x1b)BC\x1bcD\x1bME", want: "ABCDE"},
+		{name: "raw invalid UTF-8 C1 byte", in: "A\x9b31mB\x85C", want: "A31mBC"},
+		{name: "bare ESC middle and end", in: "A\x1b\x01B\x1b", want: "AB"},
+		{name: "C0 controls except tab and newline", in: "A\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x1a\x1c\x1d\x1e\x1fB", want: "AB"},
+		{name: "DEL stripped", in: "A\x7fB", want: "AB"},
+		{name: "all C1 controls stripped", in: "A" + allC1 + "B", want: "AB"},
+		{name: "mixed dirty payload", in: "+x\x1b[32m\x1b]0;t\x07\x1bPdcs\x1b\\\x1b(0\r\x07\x7f\u0085y\x1b", want: "+x y"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeDiffLine(tc.in)
+			if got != tc.want {
+				t.Errorf("sanitizeDiffLine(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetailDiff_SanitizesErrEmptyAndTruncatedMessages(t *testing.T) {
+	dirty := "bad\x1b]0;evil\x07\x1b[31m\x1bPignored\x1b\\\x1b(0\rline\nnext\tcol\x7f\u0085\x01\x1b"
+	wantClean := "bad line next    col"
+
+	app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+	app.detailViewport.Width = 100
+	app.detailViewport.Height = 10
+
+	t.Run("error message sanitized and flattened", func(t *testing.T) {
+		app.setDetailDiffContent("pkg/tree.go", diffCacheEntry{err: errors.New(dirty)}, true)
+		got := app.detailViewport.View()
+		assertNoUnsafeControls(t, "detail diff err", got)
+		if !strings.Contains(got, "Failed to load diff: "+wantClean) {
+			t.Errorf("unexpected sanitized err view: %q", got)
+		}
+		if total := app.detailViewport.TotalLineCount(); total != 1 {
+			t.Errorf("expected flattened single row (TotalLineCount=1), got %d: %q", total, got)
+		}
+	})
+
+	t.Run("empty diff message sanitized and flattened", func(t *testing.T) {
+		app.setDetailDiffContent("pkg/tree.go", diffCacheEntry{
+			patch: model.FilePatch{Path: "pkg/tree.go", Diff: "", Message: dirty},
+		}, true)
+		got := app.detailViewport.View()
+		assertNoUnsafeControls(t, "detail diff empty message", got)
+		if !strings.Contains(got, wantClean) {
+			t.Errorf("unexpected sanitized empty diff message: %q", got)
+		}
+		if total := app.detailViewport.TotalLineCount(); total != 1 {
+			t.Errorf("expected flattened single row (TotalLineCount=1), got %d: %q", total, got)
+		}
+	})
+
+	t.Run("truncated diff message sanitized and keeps exact totalRows", func(t *testing.T) {
+		app.setDetailDiffContent("pkg/tree.go", diffCacheEntry{
+			patch: model.FilePatch{
+				Path:      "pkg/tree.go",
+				Diff:      "@@ -1 +1 @@\n+ok",
+				Truncated: true,
+				Message:   dirty,
+			},
+		}, true)
+		got := app.detailViewport.View()
+		assertNoUnsafeControls(t, "detail diff truncated message", got)
+		if !strings.Contains(got, wantClean) {
+			t.Errorf("unexpected sanitized truncated message: %q", got)
+		}
+		// 2 diff lines + 1 flattened truncation message row = 3 virtual rows.
+		if total := app.detailViewport.TotalLineCount(); total != 3 {
+			t.Errorf("detailViewport.TotalLineCount() = %d, want 3", total)
+		}
+	})
 }

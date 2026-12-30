@@ -122,6 +122,7 @@ type AppModel struct {
 	filterQuery              string
 	showHelp                 bool
 	helpPage                 int
+	helpScrollOffset         int
 	scrollOffset             int
 	focus                    paneFocus
 	detailViewport           detailViewport

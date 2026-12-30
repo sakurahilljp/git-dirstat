@@ -1574,7 +1574,7 @@ func TestAppModel_DetailSearchVisualFooterAndHelp(t *testing.T) {
 	})
 
 	t.Run("help overlay documents search keys and 2-stage Esc", func(t *testing.T) {
-		app := newDetailSearchTestApp(t, true, 120, 30, diffText, blameLines, logEntries, nil)
+		app := newDetailSearchTestApp(t, true, 120, 70, diffText, blameLines, logEntries, nil)
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 		view := app.View()
 		for _, want := range []string{

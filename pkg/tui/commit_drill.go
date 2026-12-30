@@ -514,6 +514,13 @@ func (m *AppModel) drillAdjustScroll() {
 	} else if d.cursor >= d.scrollOffset+visibleRows {
 		d.scrollOffset = d.cursor - visibleRows + 1
 	}
+	maxOffset := len(d.visibleNodes) - visibleRows
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if d.scrollOffset > maxOffset {
+		d.scrollOffset = maxOffset
+	}
 	if d.scrollOffset < 0 {
 		d.scrollOffset = 0
 	}
@@ -858,7 +865,7 @@ func (m *AppModel) renderDrillDiffContent(path string, entry diffCacheEntry, res
 		if msg == "" {
 			msg = "No diff available"
 		}
-		for _, wrapped := range wrapLine(expandTabs(sanitizeDiffLine(msg)), width) {
+		for _, wrapped := range wrapLine(sanitizeBlameField(msg), width) {
 			rows = append(rows, m.styled(diffMetaStyle, wrapped))
 		}
 		d.detailViewport.SetContent(strings.Join(rows, "\n"))
@@ -959,7 +966,7 @@ func (m *AppModel) renderDrillDiffContent(path string, entry diffCacheEntry, res
 	logicalEnd := totalRows
 	var truncRows []string
 	if entry.patch.Truncated && entry.patch.Message != "" {
-		for _, wrapped := range wrapLine(expandTabs(sanitizeDiffLine(entry.patch.Message)), bodyWidth) {
+		for _, wrapped := range wrapLine(sanitizeBlameField(entry.patch.Message), bodyWidth) {
 			prefix := m.cursorPrefixForLine(rowHighlightNone, false)
 			truncRows = append(truncRows, prefix+m.styled(diffMetaStyle, wrapped))
 		}

@@ -496,6 +496,7 @@ func (m *AppModel) setBlameMode(showBlame, showDate bool) tea.Cmd {
 		}
 		return batchCmds(diffCmd, postCmd, commitCmd)
 	}
+	m.invalidateDiffLoad()
 	blameCmd := m.ensureBlameLoaded(curr)
 	m.refreshDetailViewport(modeKindChanged)
 	var postCmd tea.Cmd

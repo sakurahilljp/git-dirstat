@@ -150,7 +150,7 @@ func (m *AppModel) renderModalTabBar(tabs []modalTab, activePage, innerWidth, ta
 		}
 		rawLabel := tab.label
 		if lipgloss.Width(rawLabel) > tabInnerWidth {
-			rawLabel = strings.TrimSpace(rawLabel)
+			rawLabel = truncateToWidth(strings.TrimSpace(rawLabel), tabInnerWidth)
 		}
 		label := padRightToWidth(rawLabel, tabInnerWidth)
 		row0.WriteString(m.styled(borderStyle, "╭"+topLine+"╮"))
@@ -192,20 +192,28 @@ func (m *AppModel) renderModalFrame(modalText string) string {
 	)
 }
 
-func (m *AppModel) renderHelpOverlay() string {
-	const (
-		title  = "git-dirstat Interactive TUI Help"
-		footer = "[Tab / ← / → / 1 / 2] Switch tab   [Esc / ?] Close"
-	)
+const (
+	helpModalTitle       = "git-dirstat Interactive TUI Help"
+	helpModalFooter      = "[Tab / ← / → / 1 / 2] Switch tab   [Esc / ?] Close"
+	helpModalScrollFoot  = "[Tab/←/→/1/2] Tab  [j/k/↑/↓/PgUp/PgDn] Scroll  [Esc/?] Close"
+	helpModalMinBodyRows = 1
+	// Minimum terminal dimensions required for the framed modal with 2-tab bar (15+6 cols, 1+12 rows).
+	helpModalMinFrameW = 21
+	helpModalMinFrameH = 13
+)
 
-	innerWidth := 45
-	if w := lipgloss.Width(title); w > innerWidth {
+func (m *AppModel) helpModalDims() (innerWidth, bodyHeight int) {
+	innerWidth = 45
+	if w := lipgloss.Width(helpModalTitle); w > innerWidth {
 		innerWidth = w
 	}
-	if w := lipgloss.Width(footer); w > innerWidth {
+	if w := lipgloss.Width(helpModalFooter); w > innerWidth {
 		innerWidth = w
 	}
-	bodyHeight := 0
+	if w := lipgloss.Width(helpModalScrollFoot); w > innerWidth {
+		innerWidth = w
+	}
+	bodyHeight = 0
 	for p := 0; p < helpPageCount; p++ {
 		lines := helpPageBodyLines(p)
 		if len(lines) > bodyHeight {
@@ -217,25 +225,120 @@ func (m *AppModel) renderHelpOverlay() string {
 			}
 		}
 	}
+	if m.width > 0 {
+		// renderModalFrame adds border (2) + horizontal padding (4) = 6 cols.
+		maxWidth := m.width - 6
+		if maxWidth < 1 {
+			maxWidth = 1
+		}
+		if innerWidth > maxWidth {
+			innerWidth = maxWidth
+		}
+	}
+	if m.height > 0 {
+		// Frame border (2) + vertical padding (2) + title/tabs/blanks/footer (8) = 12 rows.
+		maxHeight := m.height - 12
+		if maxHeight < helpModalMinBodyRows {
+			maxHeight = helpModalMinBodyRows
+		}
+		if bodyHeight > maxHeight {
+			bodyHeight = maxHeight
+		}
+	}
+	if bodyHeight < helpModalMinBodyRows {
+		bodyHeight = helpModalMinBodyRows
+	}
+	return innerWidth, bodyHeight
+}
+
+func (m *AppModel) clampHelpScroll(totalLines, bodyHeight int) {
+	maxScroll := totalLines - bodyHeight
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if m.helpScrollOffset > maxScroll {
+		m.helpScrollOffset = maxScroll
+	}
+	if m.helpScrollOffset < 0 {
+		m.helpScrollOffset = 0
+	}
+}
+
+func (m *AppModel) useCompactHelpOverlay() bool {
+	return (m.width > 0 && m.width < helpModalMinFrameW) || (m.height > 0 && m.height < helpModalMinFrameH)
+}
+
+func (m *AppModel) helpVisibleBodyHeight() int {
+	if m.useCompactHelpOverlay() {
+		return max(m.height-2, 1)
+	}
+	_, bodyHeight := m.helpModalDims()
+	return bodyHeight
+}
+
+func (m *AppModel) renderHelpOverlay() string {
+	if m.useCompactHelpOverlay() {
+		return m.renderCompactHelpOverlay()
+	}
+	innerWidth, bodyHeight := m.helpModalDims()
+	bodyLines := helpPageBodyLines(m.helpPage)
+	scrollable := len(bodyLines) > bodyHeight
+	m.clampHelpScroll(len(bodyLines), bodyHeight)
+
+	footer := helpModalFooter
+	if scrollable {
+		footer = helpModalScrollFoot
+	}
 
 	blankLine := m.styled(helpBodyStyle, strings.Repeat(" ", innerWidth))
 	rows := make([]string, 0, bodyHeight+8)
-	rows = append(rows, m.styled(helpTitleStyle, padRightToWidth(title, innerWidth)))
+	rows = append(rows, m.styled(helpTitleStyle, padRightToWidth(truncateToWidth(helpModalTitle, innerWidth), innerWidth)))
 	rows = append(rows, blankLine)
 	rows = append(rows, m.renderHelpTabBar(m.helpPage, innerWidth)...)
 	rows = append(rows, blankLine)
 
-	bodyLines := helpPageBodyLines(m.helpPage)
 	for i := 0; i < bodyHeight; i++ {
 		line := ""
-		if i < len(bodyLines) {
-			line = bodyLines[i]
+		idx := m.helpScrollOffset + i
+		if idx >= 0 && idx < len(bodyLines) {
+			line = truncateToWidth(bodyLines[idx], innerWidth)
 		}
 		rows = append(rows, m.styled(helpBodyStyle, padRightToWidth(line, innerWidth)))
 	}
 	rows = append(rows, blankLine)
-	rows = append(rows, m.styled(helpFooterStyle, padRightToWidth(footer, innerWidth)))
+	rows = append(rows, m.styled(helpFooterStyle, padRightToWidth(truncateToWidth(footer, innerWidth), innerWidth)))
 
 	helpText := strings.Join(rows, "\n")
 	return m.renderModalFrame(helpText)
+}
+
+func (m *AppModel) renderCompactHelpOverlay() string {
+	w := m.width
+	if w < 1 {
+		w = 1
+	}
+	h := m.height
+	if h < 1 {
+		h = 1
+	}
+	bodyLines := helpPageBodyLines(m.helpPage)
+	rows := make([]string, 0, h)
+	rows = append(rows, m.styled(helpTitleStyle, padRightToWidth(truncateToWidth(helpModalTitle, w), w)))
+	bodyRows := h - 2
+	if bodyRows < 0 {
+		bodyRows = 0
+	}
+	m.clampHelpScroll(len(bodyLines), m.helpVisibleBodyHeight())
+	for i := 0; i < bodyRows; i++ {
+		line := ""
+		idx := m.helpScrollOffset + i
+		if idx >= 0 && idx < len(bodyLines) {
+			line = truncateToWidth(bodyLines[idx], w)
+		}
+		rows = append(rows, m.styled(helpBodyStyle, padRightToWidth(line, w)))
+	}
+	if h >= 2 {
+		rows = append(rows, m.styled(helpFooterStyle, padRightToWidth(truncateToWidth(helpModalScrollFoot, w), w)))
+	}
+	return strings.Join(rows, "\n")
 }

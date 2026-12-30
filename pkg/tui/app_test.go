@@ -2587,3 +2587,105 @@ func TestAppModel_TreePaneCursorRowBackground(t *testing.T) {
 		})
 	}
 }
+
+func TestAppModel_TreeScrollClampsOnFilterAndHeightGrowth(t *testing.T) {
+	makeTallTree := func() *model.TreeReport {
+		children := make([]*model.TreeNode, 0, 30)
+		// Place 19 non-matching files, then target-a.go, then target-keep.go at index 20 (root=0, others=1..19, target-a=20, target-keep=21).
+		for i := 0; i < 18; i++ {
+			name := fmt.Sprintf("other-%02d.go", i)
+			children = append(children, &model.TreeNode{Name: name, Path: name, IsDir: false, Added: 10, Depth: 1})
+		}
+		children = append(children,
+			&model.TreeNode{Name: "target-a.go", Path: "target-a.go", IsDir: false, Added: 10, Depth: 1},
+			&model.TreeNode{Name: "target-keep.go", Path: "target-keep.go", IsDir: false, Added: 10, Depth: 1},
+		)
+		for i := 18; i < 28; i++ {
+			name := fmt.Sprintf("other-%02d.go", i)
+			children = append(children, &model.TreeNode{Name: name, Path: name, IsDir: false, Added: 10, Depth: 1})
+		}
+		return &model.TreeReport{
+			Target: ".",
+			Summary: model.Summary{
+				TotalFiles: len(children),
+				TotalAdded: len(children) * 10,
+			},
+			Root: &model.TreeNode{
+				Name:     "(root)",
+				Path:     "",
+				IsDir:    true,
+				Expanded: true,
+				Files:    len(children),
+				Added:    len(children) * 10,
+				Children: children,
+			},
+		}
+	}
+
+	t.Run("filter_shrink_with_same_selected_path_clamps_scroll_no_blank_pane", func(t *testing.T) {
+		app := NewAppModel(makeTallTree(), Options{NoColor: true})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 14})
+
+		if len(app.visibleNodes) != 31 {
+			t.Fatalf("expected 31 visible nodes, got %d", len(app.visibleNodes))
+		}
+		app.cursor = 20
+		app.scrollOffset = 15
+		if gotPath := app.currentNode().Path; gotPath != "target-keep.go" {
+			t.Fatalf("expected index 20 to be target-keep.go, got %q", gotPath)
+		}
+
+		// Filter interactively via '/' so visibleNodes shrinks to 3 (root, target-a.go, target-keep.go).
+		_, _ = app.Update(keyRune('/'))
+		for _, r := range "target" {
+			_, _ = app.Update(keyRune(r))
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+
+		if len(app.visibleNodes) != 3 {
+			t.Fatalf("expected 3 filtered visible nodes, got %d", len(app.visibleNodes))
+		}
+		if app.currentNode() == nil || app.currentNode().Path != "target-keep.go" {
+			t.Fatalf("expected selected path to remain target-keep.go, got %v", app.currentNode())
+		}
+		if app.scrollOffset != 0 {
+			t.Errorf("scrollOffset = %d after filtering to 3 nodes, want 0", app.scrollOffset)
+		}
+
+		pane := app.renderTreePane(80, 10)
+		for _, want := range []string{"target-a.go", "target-keep.go"} {
+			if !strings.Contains(pane, want) {
+				t.Errorf("tree pane missing %q after filter shrink (blank pane bug):\n%s", want, pane)
+			}
+		}
+	})
+
+	t.Run("height_growth_clamps_scrollOffset", func(t *testing.T) {
+		app := NewAppModel(makeTallTree(), Options{NoColor: true})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 12})
+		totalNodes := len(app.visibleNodes)
+
+		app.cursor = totalNodes - 1
+		app.scrollOffset = totalNodes - 1
+		app.adjustScroll()
+
+		// Grow to moderate height: scrollOffset clamps to totalNodes - visibleRows.
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		contentHeight, _, _, _ := app.paneDimensions()
+		visibleRows := contentHeight - 2
+		wantMax := totalNodes - visibleRows
+		if wantMax < 0 {
+			wantMax = 0
+		}
+		if app.scrollOffset != wantMax {
+			t.Errorf("after height growth to 24: scrollOffset=%d, want %d (total=%d visibleRows=%d)",
+				app.scrollOffset, wantMax, totalNodes, visibleRows)
+		}
+
+		// Grow taller than totalNodes: scrollOffset clamps to 0.
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 50})
+		if app.scrollOffset != 0 {
+			t.Errorf("after height growth to 50: scrollOffset=%d, want 0", app.scrollOffset)
+		}
+	})
+}

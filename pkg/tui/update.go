@@ -74,6 +74,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showSummary = false
 			m.showHelp = !m.showHelp
 			m.helpPage = helpPageKeys
+			m.helpScrollOffset = 0
 			return m, nil
 
 		case "S":
@@ -155,7 +156,7 @@ func (m *AppModel) handleDiffLoaded(msg diffLoadedMsg) tea.Cmd {
 		return nil
 	}
 	m.activeDiffPath = msg.path
-	if m.logMode != logModeNone && m.hasLogLoader() {
+	if (m.logMode != logModeNone && m.hasLogLoader()) || (m.showBlame && m.hasBlameLoader()) {
 		return nil
 	}
 	m.renderActiveDetail(msg.path, cache[msg.path], true)
@@ -362,22 +363,62 @@ func (m *AppModel) updateDetailSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *AppModel) updateHelpModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	bodyHeight := m.helpVisibleBodyHeight()
+	bodyLines := helpPageBodyLines(m.helpPage)
 	switch msg.String() {
 	case "tab":
 		m.helpPage = (m.helpPage + 1) % helpPageCount
+		m.helpScrollOffset = 0
 	case "shift+tab":
 		m.helpPage = (m.helpPage - 1 + helpPageCount) % helpPageCount
+		m.helpScrollOffset = 0
 	case "esc":
 		m.showHelp = false
 		m.helpPage = helpPageKeys
+		m.helpScrollOffset = 0
 	case "right", "l":
 		m.helpPage = (m.helpPage + 1) % helpPageCount
+		m.helpScrollOffset = 0
 	case "left", "h":
 		m.helpPage = (m.helpPage - 1 + helpPageCount) % helpPageCount
+		m.helpScrollOffset = 0
 	case "1":
 		m.helpPage = helpPageKeys
+		m.helpScrollOffset = 0
 	case "2":
 		m.helpPage = helpPageRisk
+		m.helpScrollOffset = 0
+	case "up", "k":
+		m.helpScrollOffset--
+		m.clampHelpScroll(len(bodyLines), bodyHeight)
+	case "down", "j":
+		m.helpScrollOffset++
+		m.clampHelpScroll(len(bodyLines), bodyHeight)
+	case "u", "ctrl+u":
+		step := bodyHeight / 2
+		if step < 1 {
+			step = 1
+		}
+		m.helpScrollOffset -= step
+		m.clampHelpScroll(len(bodyLines), bodyHeight)
+	case "d", "ctrl+d":
+		step := bodyHeight / 2
+		if step < 1 {
+			step = 1
+		}
+		m.helpScrollOffset += step
+		m.clampHelpScroll(len(bodyLines), bodyHeight)
+	case "pgup":
+		m.helpScrollOffset -= bodyHeight
+		m.clampHelpScroll(len(bodyLines), bodyHeight)
+	case "pgdown":
+		m.helpScrollOffset += bodyHeight
+		m.clampHelpScroll(len(bodyLines), bodyHeight)
+	case "g", "home":
+		m.helpScrollOffset = 0
+	case "G", "end":
+		m.helpScrollOffset = len(bodyLines) - bodyHeight
+		m.clampHelpScroll(len(bodyLines), bodyHeight)
 	}
 	return m, nil
 }

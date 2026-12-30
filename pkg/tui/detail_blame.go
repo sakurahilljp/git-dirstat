@@ -104,8 +104,8 @@ func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 
 	if bEntry.err != nil {
 		var rows []string
-		errText := fmt.Sprintf("Failed to load blame: %v", bEntry.err)
-		for _, wrapped := range wrapLine(expandTabs(errText), width) {
+		errText := sanitizeBlameField(fmt.Sprintf("Failed to load blame: %v", bEntry.err))
+		for _, wrapped := range wrapLine(errText, width) {
 			rows = append(rows, m.styled(diffDeletedStyle, wrapped))
 		}
 		m.detailViewport.SetContent(strings.Join(rows, "\n"))
@@ -121,7 +121,7 @@ func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 			msg = "Blame unavailable for this file"
 		}
 		var rows []string
-		for _, wrapped := range wrapLine(expandTabs(msg), width) {
+		for _, wrapped := range wrapLine(sanitizeBlameField(msg), width) {
 			rows = append(rows, m.styled(diffMetaStyle, wrapped))
 		}
 		m.detailViewport.SetContent(strings.Join(rows, "\n"))
@@ -137,7 +137,7 @@ func (m *AppModel) renderBlameSourceContent(path string, resetScroll bool) {
 		if msg == "" {
 			msg = "No source content available"
 		}
-		m.detailViewport.SetContent(m.styled(diffMetaStyle, msg))
+		m.detailViewport.SetContent(m.styled(diffMetaStyle, sanitizeBlameField(msg)))
 		if resetScroll {
 			m.detailViewport.SetYOffset(0)
 		}

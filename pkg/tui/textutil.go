@@ -3,21 +3,62 @@ package tui
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 )
 
-var ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+var (
+	// String-terminated escape sequences: OSC (]), DCS (P), SOS (X), PM (^), APC (_).
+	ansiStringEscPattern = regexp.MustCompile(`\x1b[\]PX^_](?:[^\x07\x1b]|\x1b[^\\])*(?:\x07|\x1b\\)`)
+	// CSI sequences (ESC [ ... final byte).
+	ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	// Charset / 2-byte ESC sequences (e.g., ESC ( 0, ESC c).
+	ansiSingleEscPattern = regexp.MustCompile(`\x1b[ -/]*[0-~]`)
+)
 
-var oscEscapePattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+func isUnsafeControlOrRawC1(s string, i int, r rune, size int) bool {
+	if r == utf8.RuneError && size == 1 {
+		b := s[i]
+		return b >= 0x80 && b <= 0x9f
+	}
+	return r == '\x1b' || r == '\r' || r == 0x7f || (r < 0x20 && r != '\t' && r != '\n') || (r >= 0x80 && r <= 0x9f)
+}
+
+func hasControlOrEscape(s string) bool {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if isUnsafeControlOrRawC1(s, i, r, size) {
+			return true
+		}
+		i += size
+	}
+	return false
+}
 
 func sanitizeDiffLine(s string) string {
 	s = strings.TrimSuffix(s, "\r")
-	if strings.ContainsRune(s, '\x1b') {
-		s = oscEscapePattern.ReplaceAllString(s, "")
-		s = ansiEscapePattern.ReplaceAllString(s, "")
+	if !hasControlOrEscape(s) {
+		return s
 	}
-	return s
+	if strings.ContainsRune(s, '\x1b') {
+		s = ansiStringEscPattern.ReplaceAllString(s, "")
+		s = ansiEscapePattern.ReplaceAllString(s, "")
+		s = ansiSingleEscPattern.ReplaceAllString(s, "")
+		s = strings.ReplaceAll(s, "\x1b", "")
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == '\r' {
+			b.WriteByte(' ')
+		} else if !isUnsafeControlOrRawC1(s, i, r, size) {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
 }
 
 func truncateToWidth(s string, maxWidth int) string {

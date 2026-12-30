@@ -333,6 +333,7 @@ func (m *AppModel) rebuildVisibleNodes() {
 	if m.cursor < 0 {
 		m.cursor = 0
 	}
+	m.adjustScroll()
 }
 
 func (m *AppModel) setThresholdMode(mode thresholdMode) tea.Cmd {
@@ -368,6 +369,13 @@ func (m *AppModel) adjustScroll() {
 		m.scrollOffset = m.cursor
 	} else if m.cursor >= m.scrollOffset+visibleRows {
 		m.scrollOffset = m.cursor - visibleRows + 1
+	}
+	maxOffset := len(m.visibleNodes) - visibleRows
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if m.scrollOffset > maxOffset {
+		m.scrollOffset = maxOffset
 	}
 	if m.scrollOffset < 0 {
 		m.scrollOffset = 0

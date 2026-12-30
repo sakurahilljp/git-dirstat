@@ -1264,7 +1264,8 @@ func TestAppModel_BlameHelpAndFooterKeybindings(t *testing.T) {
 		t.Errorf("expected blame bindings omitted when BlameLoader==nil: %q", f)
 	}
 
-	// Help modal
+	// Help modal (resize tall enough so the full Keybindings page fits without scrolling)
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 70})
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	helpView := app.View()
 	for _, want := range []string{
@@ -1853,4 +1854,153 @@ func TestAppModel_BlameFooterAndBKeyTransitions(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestDetailBlame_SanitizesErrBinaryAndEmptyMessages(t *testing.T) {
+	dirty := "msg\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\\x1b[31m\x1bXsos\x1b\\\x1b^pm\x1b\\\x1b_apc\x1b\\\rline\nnext\tcol\x7f\u009b\x02\x1b"
+	wantClean := "msglink line next    col"
+
+	cases := []struct {
+		name  string
+		entry blameCacheEntry
+		want  string
+	}{
+		{
+			name:  "error message",
+			entry: blameCacheEntry{err: errors.New(dirty)},
+			want:  "Failed to load blame: " + wantClean,
+		},
+		{
+			name:  "binary file message",
+			entry: blameCacheEntry{blame: model.FileBlame{Path: "pkg/tree.go", IsBinary: true, Message: dirty}},
+			want:  wantClean,
+		},
+		{
+			name:  "skipped file message",
+			entry: blameCacheEntry{blame: model.FileBlame{Path: "pkg/tree.go", Skipped: true, Message: dirty}},
+			want:  wantClean,
+		},
+		{
+			name:  "empty source message",
+			entry: blameCacheEntry{blame: model.FileBlame{Path: "pkg/tree.go", SourceLines: nil, Message: dirty}},
+			want:  wantClean,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+			app.detailViewport.Width = 100
+			app.detailViewport.Height = 10
+			app.blameCache["pkg/tree.go"] = tc.entry
+
+			app.renderBlameSourceContent("pkg/tree.go", true)
+			got := app.detailViewport.View()
+			assertNoUnsafeControls(t, tc.name, got)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("got %q, want substring %q", got, tc.want)
+			}
+			if total := app.detailViewport.TotalLineCount(); total != 1 {
+				t.Errorf("expected flattened single row (TotalLineCount=1), got %d: %q", total, got)
+			}
+		})
+	}
+}
+
+func TestAppModel_SwitchToBlameCancelsInFlightDiffAndIgnoresStaleDiff(t *testing.T) {
+	sourceLines := make([]model.SourceBlameLine, 40)
+	for i := range sourceLines {
+		sourceLines[i] = model.SourceBlameLine{
+			LineNo: i + 1,
+			Text:   fmt.Sprintf("blame source line %d", i+1),
+			Blame:  model.BlameLine{Hash: "bbbbbbb", FullHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", AuthorName: "Bob"},
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		blameKey rune
+		wantDate bool
+	}{
+		{name: "blame_with_date_b", blameKey: 'b', wantDate: true},
+		{name: "blame_compact_B", blameKey: 'B', wantDate: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var diffCtx context.Context
+			var diffCalls int
+			app := NewAppModel(createTestTreeReport(), Options{
+				NoColor: true,
+				DiffLoader: func(ctx context.Context, path string, _ bool) (model.FilePatch, error) {
+					diffCalls++
+					diffCtx = ctx
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n+stale diff marker\n"}, ctx.Err()
+				},
+				BlameLoader: func(_ context.Context, path string) (model.FileBlame, error) {
+					return model.FileBlame{Path: path, SourceLines: sourceLines}, nil
+				},
+			})
+			_, _ = app.Update(tea.WindowSizeMsg{Width: 140, Height: 20})
+
+			// Start an in-flight diff load for pkg/tree.go (do NOT deliver diffCmd yet).
+			diffCmd := moveToFilePath(t, app, "pkg/tree.go")
+			if diffCmd == nil || !app.diffLoading {
+				t.Fatalf("expected in-flight diff load to start")
+			}
+
+			// Enter Detail focus and switch to Blame while the diff load is still in flight.
+			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+			_, blameCmd := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{tc.blameKey}})
+			if !app.showBlame || app.opts.ShowBlameDate != tc.wantDate {
+				t.Fatalf("expected showBlame=true showDate=%v, got %v/%v", tc.wantDate, app.showBlame, app.opts.ShowBlameDate)
+			}
+
+			// Invoke the diffCmd AFTER entering Blame (or inspect captured diffCtx if already running).
+			// Note: app.diffCancel must already have been called by setBlameMode -> invalidateDiffLoad.
+			inFlightMsg := diffCmd()
+			if diffCalls != 1 || diffCtx == nil || !errors.Is(diffCtx.Err(), context.Canceled) {
+				var err error
+				if diffCtx != nil {
+					err = diffCtx.Err()
+				}
+				t.Fatalf("expected in-flight diff context canceled on entering Blame, calls=%d err=%v", diffCalls, err)
+			}
+
+			// Deliver Blame data, then move cursor & scroll deep into the blame file.
+			deliverLogTestCmd(app, blameCmd)
+			_ = app.setDetailCursor(30)
+			app.ensureDetailCursorVisible()
+			wantCursor := app.detailCursor
+			wantYOffset := app.detailViewport.YOffset
+			if wantCursor != 30 || wantYOffset <= 0 {
+				t.Fatalf("expected blame scrolled down before stale diff arrives: cursor=%d yOffset=%d", wantCursor, wantYOffset)
+			}
+
+			// 1. Deliver the canceled stale diffLoadedMsg from the invalidated load.
+			_, _ = app.Update(inFlightMsg)
+			if app.detailCursor != wantCursor || app.detailViewport.YOffset != wantYOffset {
+				t.Errorf("canceled stale diffLoadedMsg mutated Blame position: cursor=%d/%d yOffset=%d/%d",
+					app.detailCursor, wantCursor, app.detailViewport.YOffset, wantYOffset)
+			}
+			if vp := app.detailViewport.View(); strings.Contains(vp, "stale diff marker") || !strings.Contains(vp, "blame source line 31") {
+				t.Errorf("canceled stale diffLoadedMsg overwrote Blame viewport: %q", vp)
+			}
+
+			// 2. Even a non-canceled diffLoadedMsg matching the current seq must not reset Blame cursor/YOffset.
+			_, _ = app.Update(diffLoadedMsg{
+				path:  "pkg/tree.go",
+				patch: model.FilePatch{Path: "pkg/tree.go", Diff: "@@ -1 +1 @@\n+late same-seq diff marker\n"},
+				seq:   app.loadSeq,
+			})
+			if app.detailCursor != wantCursor || app.detailViewport.YOffset != wantYOffset {
+				t.Errorf("same-seq diffLoadedMsg reset Blame position: cursor=%d/%d yOffset=%d/%d",
+					app.detailCursor, wantCursor, app.detailViewport.YOffset, wantYOffset)
+			}
+			if vp := app.detailViewport.View(); strings.Contains(vp, "late same-seq diff marker") || !strings.Contains(vp, "blame source line 31") {
+				t.Errorf("same-seq diffLoadedMsg overwrote Blame viewport: %q", vp)
+			}
+			if cached, ok := app.diffCache["pkg/tree.go"]; !ok || !strings.Contains(cached.patch.Diff, "late same-seq diff marker") {
+				t.Errorf("expected same-seq diffLoadedMsg to still populate diffCache for later switch back to Diff")
+			}
+		})
+	}
 }

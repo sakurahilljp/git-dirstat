@@ -1190,7 +1190,7 @@ func TestCommitList_SummaryModalOpensAndAuthorFilterExits(t *testing.T) {
 }
 
 func TestCommitList_HelpModalDocumentsCAndM(t *testing.T) {
-	app := newCommitListTestApp(true, 160, 45, nil, nil)
+	app := newCommitListTestApp(true, 160, 70, nil, nil)
 	_, _ = app.Update(keyRune('?'))
 	view := app.View()
 	for _, want := range []string{

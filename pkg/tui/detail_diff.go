@@ -131,8 +131,8 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 
 	if entry.err != nil {
 		var rows []string
-		errText := fmt.Sprintf("Failed to load diff: %v", entry.err)
-		for _, wrapped := range wrapLine(expandTabs(errText), width) {
+		errText := sanitizeBlameField(fmt.Sprintf("Failed to load diff: %v", entry.err))
+		for _, wrapped := range wrapLine(errText, width) {
 			rows = append(rows, m.styled(diffDeletedStyle, wrapped))
 		}
 		m.detailViewport.SetContent(strings.Join(rows, "\n"))
@@ -147,7 +147,7 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 		if msg == "" {
 			msg = "No diff available"
 		}
-		for _, wrapped := range wrapLine(expandTabs(msg), width) {
+		for _, wrapped := range wrapLine(sanitizeBlameField(msg), width) {
 			rows = append(rows, m.styled(diffMetaStyle, wrapped))
 		}
 		m.detailViewport.SetContent(strings.Join(rows, "\n"))
@@ -209,7 +209,7 @@ func (m *AppModel) setDetailDiffContent(path string, entry diffCacheEntry, reset
 	logicalEnd := totalRows
 	var truncRows []string
 	if entry.patch.Truncated && entry.patch.Message != "" {
-		for _, wrapped := range wrapLine(expandTabs(sanitizeDiffLine(entry.patch.Message)), bodyWidth) {
+		for _, wrapped := range wrapLine(sanitizeBlameField(entry.patch.Message), bodyWidth) {
 			prefix := m.cursorPrefixForLine(rowHighlightNone, false)
 			truncRows = append(truncRows, prefix+m.styled(diffMetaStyle, wrapped))
 		}

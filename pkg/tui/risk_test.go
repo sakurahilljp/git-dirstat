@@ -1098,6 +1098,7 @@ func TestAppModel_RiskNoColorAndHelpOverlay(t *testing.T) {
 	}
 
 	// Help overlay: zero ANSI escapes and documents 'c' 3-stage cycle and 'risk, commits' sort fields.
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 70})
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	helpView := app.View()
 	if ansiEscapePattern.MatchString(helpView) {

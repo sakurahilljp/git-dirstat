@@ -235,6 +235,7 @@ func TestSummaryModal_OpenCloseTabSwitchAndMutualExclusion(t *testing.T) {
 	}
 
 	// Mutual exclusion: ? closes Summary & opens Help on page 0.
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 70})
 	_, _ = app.Update(keyRune('?'))
 	if app.showSummary || !app.showHelp || app.helpPage != helpPageKeys {
 		t.Fatalf("after ? while Summary open: showSummary=%v showHelp=%v helpPage=%d", app.showSummary, app.showHelp, app.helpPage)
@@ -243,6 +244,7 @@ func TestSummaryModal_OpenCloseTabSwitchAndMutualExclusion(t *testing.T) {
 	if !strings.Contains(app.View(), "Toggle release summary dashboard") {
 		t.Errorf("expected Help Keybindings tab to document S shortcut")
 	}
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 
 	// S closes Help & opens Summary on Overview tab.
 	_, _ = app.Update(keyRune('S'))

@@ -968,6 +968,7 @@ func TestSignalFooterHintsAndHelpModal(t *testing.T) {
 
 	// Help modal Keybindings page documents signal keys and all 7 keywords.
 	app.exitCommitDrilldown()
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 200, Height: 70})
 	_, _ = app.Update(keyRune('?'))
 	helpView := app.View()
 	for _, want := range []string{

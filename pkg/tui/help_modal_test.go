@@ -77,7 +77,7 @@ func TestAppModel_HelpOverlayTwoPages(t *testing.T) {
 
 	t.Run("navigation_connected_tabs_fixed_size_nocolor", func(t *testing.T) {
 		app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
-		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 50})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 70})
 
 		// Open help: starts on Tab 1 (Keybindings).
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
@@ -181,7 +181,7 @@ func TestAppModel_HelpOverlayTwoPages(t *testing.T) {
 	t.Run("color_mode_valid_ansi_and_fixed_size", func(t *testing.T) {
 		setTrueColorProfile(t)
 		app := NewAppModel(createTestTreeReport(), Options{NoColor: false})
-		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 50})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 70})
 
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 		v1 := app.View()
@@ -294,6 +294,273 @@ func TestAppModel_HelpTabBarAndPageWrapping(t *testing.T) {
 			if app.focus != focusTree {
 				t.Errorf("%s: focus changed unexpectedly to %v", st.name, app.focus)
 			}
+		}
+	})
+}
+
+func TestAppModel_HelpModalClampingAndBounds(t *testing.T) {
+	sizes := []struct {
+		width  int
+		height int
+	}{
+		{80, 24},
+		{100, 30},
+		{30, 14},
+		{10, 8},
+	}
+
+	for _, sz := range sizes {
+		for _, page := range []int{helpPageKeys, helpPageRisk} {
+			for _, noColor := range []bool{true, false} {
+				name := fmt.Sprintf("%dx%d_page%d_noColor_%v", sz.width, sz.height, page, noColor)
+				t.Run(name, func(t *testing.T) {
+					if !noColor {
+						setTrueColorProfile(t)
+					}
+					app := NewAppModel(createTestTreeReport(), Options{NoColor: noColor})
+					_, _ = app.Update(tea.WindowSizeMsg{Width: sz.width, Height: sz.height})
+					app.showHelp = true
+					app.helpPage = page
+
+					overlay := app.renderHelpOverlay()
+					if noColor {
+						if strings.ContainsRune(overlay, '\x1b') {
+							t.Errorf("unexpected ESC in NoColor help overlay")
+						}
+					} else {
+						assertValidANSISequences(t, overlay)
+					}
+
+					lines := strings.Split(overlay, "\n")
+					if len(lines) > sz.height {
+						t.Errorf("help overlay height = %d lines, exceeds terminal height %d", len(lines), sz.height)
+					}
+					for i, raw := range lines {
+						plain := ansiEscapePattern.ReplaceAllString(raw, "")
+						if w := lipgloss.Width(plain); w > sz.width {
+							t.Errorf("line %d display width = %d, exceeds terminal width %d (%q)", i, w, sz.width, plain)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestAppModel_HelpModalScrollingAndFooter(t *testing.T) {
+	extractModalText := func(t *testing.T, view string) string {
+		t.Helper()
+		return ansiEscapePattern.ReplaceAllString(view, "")
+	}
+
+	t.Run("scrollable_keys_and_bounds_clamping", func(t *testing.T) {
+		app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+
+		_, bodyHeight := app.helpModalDims()
+		keysLines := helpPageBodyLines(helpPageKeys)
+		riskLines := helpPageBodyLines(helpPageRisk)
+		maxKeysScroll := len(keysLines) - bodyHeight
+		maxRiskScroll := len(riskLines) - bodyHeight
+		if maxKeysScroll <= 0 || maxRiskScroll <= 0 {
+			t.Fatalf("expected both pages scrollable at 100x24: bodyHeight=%d keys=%d risk=%d",
+				bodyHeight, len(keysLines), len(riskLines))
+		}
+
+		// Footer switches to helpModalScrollFoot when scrollable.
+		initial := extractModalText(t, app.renderHelpOverlay())
+		if !strings.Contains(initial, helpModalScrollFoot) {
+			t.Errorf("expected scroll footer %q when scrollable:\n%s", helpModalScrollFoot, initial)
+		}
+		if strings.Contains(initial, helpModalFooter) {
+			t.Errorf("did not expect non-scroll footer when scrollable:\n%s", initial)
+		}
+
+		// Cannot scroll above 0.
+		for _, k := range []tea.KeyMsg{
+			{Type: tea.KeyRunes, Runes: []rune{'k'}},
+			{Type: tea.KeyUp},
+			{Type: tea.KeyRunes, Runes: []rune{'u'}},
+			{Type: tea.KeyCtrlU},
+			{Type: tea.KeyPgUp},
+			{Type: tea.KeyRunes, Runes: []rune{'g'}},
+			{Type: tea.KeyHome},
+		} {
+			_, _ = app.Update(k)
+			if app.helpScrollOffset != 0 {
+				t.Errorf("key %q scrolled above 0: offset=%d", k.String(), app.helpScrollOffset)
+			}
+		}
+
+		// Line-by-line down: j, down; back up: k, up.
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		if app.helpScrollOffset != 1 {
+			t.Errorf("after j: offset=%d, want 1", app.helpScrollOffset)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyDown})
+		if app.helpScrollOffset != 2 {
+			t.Errorf("after down: offset=%d, want 2", app.helpScrollOffset)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+		if app.helpScrollOffset != 1 {
+			t.Errorf("after k: offset=%d, want 1", app.helpScrollOffset)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyUp})
+		if app.helpScrollOffset != 0 {
+			t.Errorf("after up: offset=%d, want 0", app.helpScrollOffset)
+		}
+
+		// Half-page: d, ctrl+d, u, ctrl+u.
+		half := bodyHeight / 2
+		if half < 1 {
+			half = 1
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+		if app.helpScrollOffset != half {
+			t.Errorf("after d: offset=%d, want %d", app.helpScrollOffset, half)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+		if app.helpScrollOffset != 2*half {
+			t.Errorf("after ctrl+d: offset=%d, want %d", app.helpScrollOffset, 2*half)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		if app.helpScrollOffset != half {
+			t.Errorf("after u: offset=%d, want %d", app.helpScrollOffset, half)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+		if app.helpScrollOffset != 0 {
+			t.Errorf("after ctrl+u: offset=%d, want 0", app.helpScrollOffset)
+		}
+
+		// Full-page: pgdown, pgup.
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+		if app.helpScrollOffset != bodyHeight {
+			t.Errorf("after pgdown: offset=%d, want %d", app.helpScrollOffset, bodyHeight)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+		if app.helpScrollOffset != 0 {
+			t.Errorf("after pgup: offset=%d, want 0", app.helpScrollOffset)
+		}
+
+		// G reaches bottom line and clamps; extra j/d/pgdown stay clamped.
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+		if app.helpScrollOffset != maxKeysScroll {
+			t.Errorf("after G: offset=%d, want %d", app.helpScrollOffset, maxKeysScroll)
+		}
+		bottomView := extractModalText(t, app.renderHelpOverlay())
+		lastKeyLine := strings.TrimSpace(keysLines[len(keysLines)-1])
+		if !strings.Contains(bottomView, lastKeyLine) {
+			t.Errorf("bottom view missing last keybindings line %q:\n%s", lastKeyLine, bottomView)
+		}
+		for _, k := range []tea.KeyMsg{
+			{Type: tea.KeyRunes, Runes: []rune{'j'}},
+			{Type: tea.KeyRunes, Runes: []rune{'d'}},
+			{Type: tea.KeyPgDown},
+			{Type: tea.KeyEnd},
+		} {
+			_, _ = app.Update(k)
+			if app.helpScrollOffset != maxKeysScroll {
+				t.Errorf("key %q exceeded maxKeysScroll=%d: offset=%d", k.String(), maxKeysScroll, app.helpScrollOffset)
+			}
+		}
+
+		// g and home reset to 0; end reaches bottom.
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+		if app.helpScrollOffset != 0 {
+			t.Errorf("after g: offset=%d, want 0", app.helpScrollOffset)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEnd})
+		if app.helpScrollOffset != maxKeysScroll {
+			t.Errorf("after end: offset=%d, want %d", app.helpScrollOffset, maxKeysScroll)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyHome})
+		if app.helpScrollOffset != 0 {
+			t.Errorf("after home: offset=%d, want 0", app.helpScrollOffset)
+		}
+
+		// Tab-switching keys reset helpScrollOffset to 0.
+		tabResetKeys := []tea.KeyMsg{
+			{Type: tea.KeyTab},
+			{Type: tea.KeyShiftTab},
+			{Type: tea.KeyRight},
+			{Type: tea.KeyLeft},
+			{Type: tea.KeyRunes, Runes: []rune{'l'}},
+			{Type: tea.KeyRunes, Runes: []rune{'h'}},
+			{Type: tea.KeyRunes, Runes: []rune{'2'}},
+			{Type: tea.KeyRunes, Runes: []rune{'1'}},
+		}
+		for _, tk := range tabResetKeys {
+			_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+			if app.helpScrollOffset == 0 {
+				t.Fatalf("expected non-zero offset before tab switch key %q", tk.String())
+			}
+			_, _ = app.Update(tk)
+			if app.helpScrollOffset != 0 {
+				t.Errorf("tab switch key %q did not reset helpScrollOffset: got %d", tk.String(), app.helpScrollOffset)
+			}
+		}
+
+		// Risk page also scrolls all the way to its final reference line.
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+		if app.helpScrollOffset != maxRiskScroll {
+			t.Errorf("risk page G: offset=%d, want %d", app.helpScrollOffset, maxRiskScroll)
+		}
+		riskBottom := extractModalText(t, app.renderHelpOverlay())
+		if !strings.Contains(riskBottom, "Reference: docs/tui-risk-guide.md") {
+			t.Errorf("risk page bottom missing reference line:\n%s", riskBottom)
+		}
+
+		// Esc resets offset to 0.
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if app.showHelp || app.helpScrollOffset != 0 {
+			t.Errorf("after esc: showHelp=%v offset=%d, want false/0", app.showHelp, app.helpScrollOffset)
+		}
+
+		// ? toggle resets offset to 0 both on close and re-open.
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+		if app.showHelp || app.helpScrollOffset != 0 {
+			t.Errorf("after closing with '?': showHelp=%v offset=%d, want false/0", app.showHelp, app.helpScrollOffset)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+		if !app.showHelp || app.helpScrollOffset != 0 {
+			t.Errorf("after reopening with '?': showHelp=%v offset=%d, want true/0", app.showHelp, app.helpScrollOffset)
+		}
+
+		// Growing window clamps offset down on render.
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 70})
+		tall := extractModalText(t, app.renderHelpOverlay())
+		if app.helpScrollOffset != 0 {
+			t.Errorf("expected helpScrollOffset clamped to 0 after growing window, got %d", app.helpScrollOffset)
+		}
+		if !strings.Contains(tall, helpModalFooter) || strings.Contains(tall, helpModalScrollFoot) {
+			t.Errorf("expected non-scroll footer when entire page fits:\n%s", tall)
+		}
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+		if app.helpScrollOffset != 0 {
+			t.Errorf("expected G to keep offset=0 when page fits, got %d", app.helpScrollOffset)
+		}
+	})
+
+	t.Run("footer_reflects_active_page_scrollability", func(t *testing.T) {
+		app := NewAppModel(createTestTreeReport(), Options{NoColor: true})
+		// At height 45 (bodyHeight=33): Keys (~49 lines) scrolls, Risk (~30 lines) fits.
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 45})
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+
+		keysView := extractModalText(t, app.renderHelpOverlay())
+		if !strings.Contains(keysView, helpModalScrollFoot) {
+			t.Errorf("expected keys page at height 45 to show scroll footer:\n%s", keysView)
+		}
+
+		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+		riskView := extractModalText(t, app.renderHelpOverlay())
+		if !strings.Contains(riskView, helpModalFooter) || strings.Contains(riskView, helpModalScrollFoot) {
+			t.Errorf("expected risk page at height 45 to show non-scroll footer:\n%s", riskView)
 		}
 	})
 }

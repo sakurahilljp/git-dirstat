@@ -1052,7 +1052,8 @@ func TestCommitDrill_GlobalQuitAndHelpModal(t *testing.T) {
 	app.drill.filterInput.Cursor.BlinkSpeed = time.Millisecond
 	app.drill.searchInput.Cursor.BlinkSpeed = time.Millisecond
 
-	// ? opens help modal while drill is active
+	// ? opens help modal while drill is active (use tall height so full keybindings page fits)
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 70})
 	_, _ = app.Update(keyRune('?'))
 	if !app.showHelp || app.helpPage != helpPageKeys {
 		t.Fatalf("expected help modal open on page Keys")
@@ -1060,6 +1061,7 @@ func TestCommitDrill_GlobalQuitAndHelpModal(t *testing.T) {
 	if !strings.Contains(app.View(), "Open commit drill-down") {
 		t.Errorf("expected drill-down help entry in modal")
 	}
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 
 	// Tab switches help tab without changing drill focus
 	_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
@@ -2137,5 +2139,138 @@ func TestCommitDrill_TreePaneCursorRowBackground(t *testing.T) {
 				t.Errorf("NoColor drill cursor row = %q, want %q", ncLines[rowIdx], tc.wantPlain)
 			}
 		})
+	}
+}
+
+func TestCommitDrill_SanitizesErrEmptyAndTruncatedMessages(t *testing.T) {
+	dirty := "drill\x1b]0;title\x07\x1b[33m\x1bPdcs\x1b\\\x1b(0\rline\nnext\tcol\x7f\u0085\x03\x1b"
+	wantClean := "drill line next    col"
+
+	hash := strings.Repeat("d", 40)
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, false, 1, false), nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	app.drill.detailViewport.Width = 100
+	app.drill.detailViewport.Height = 10
+
+	t.Run("error message sanitized and flattened", func(t *testing.T) {
+		app.renderDrillDiffContent("pkg/add.go", diffCacheEntry{err: errors.New(dirty)}, true)
+		got := app.drill.detailViewport.View()
+		assertNoUnsafeControls(t, "drill diff err", got)
+		if !strings.Contains(got, "Failed to load diff: "+wantClean) {
+			t.Errorf("unexpected sanitized drill err: %q", got)
+		}
+		if total := app.drill.detailViewport.TotalLineCount(); total != 1 {
+			t.Errorf("expected flattened single row (TotalLineCount=1), got %d: %q", total, got)
+		}
+	})
+
+	t.Run("empty diff message sanitized and flattened", func(t *testing.T) {
+		app.renderDrillDiffContent("pkg/add.go", diffCacheEntry{
+			patch: model.FilePatch{Path: "pkg/add.go", Diff: "", Message: dirty},
+		}, true)
+		got := app.drill.detailViewport.View()
+		assertNoUnsafeControls(t, "drill diff empty message", got)
+		if !strings.Contains(got, wantClean) {
+			t.Errorf("unexpected sanitized drill empty message: %q", got)
+		}
+		if total := app.drill.detailViewport.TotalLineCount(); total != 1 {
+			t.Errorf("expected flattened single row (TotalLineCount=1), got %d: %q", total, got)
+		}
+	})
+
+	t.Run("truncated diff message sanitized and keeps exact totalRows", func(t *testing.T) {
+		app.renderDrillDiffContent("pkg/add.go", diffCacheEntry{
+			patch: model.FilePatch{
+				Path:      "pkg/add.go",
+				Diff:      "@@ -1 +1 @@\n+ok",
+				Truncated: true,
+				Message:   dirty,
+			},
+		}, true)
+		got := app.drill.detailViewport.View()
+		assertNoUnsafeControls(t, "drill diff truncated message", got)
+		if !strings.Contains(got, wantClean) {
+			t.Errorf("unexpected sanitized drill truncated message: %q", got)
+		}
+		if total := app.drill.detailViewport.TotalLineCount(); total != 3 {
+			t.Errorf("drill detailViewport.TotalLineCount() = %d, want 3", total)
+		}
+	})
+}
+
+func TestCommitDrill_ScrollOffsetClampsOnHeightGrowth(t *testing.T) {
+	hash := strings.Repeat("e", 40)
+	files := make([]*model.TreeNode, 0, 25)
+	for i := 0; i < 25; i++ {
+		files = append(files, &model.TreeNode{
+			Name:  fmt.Sprintf("file-%02d.go", i),
+			Path:  fmt.Sprintf("file-%02d.go", i),
+			IsDir: false,
+			Added: 10,
+			Depth: 1,
+		})
+	}
+	rep := model.CommitFilesReport{
+		Commit: model.CommitInfo{
+			Hash:      hash,
+			ShortHash: hash[:7],
+		},
+		Tree: &model.TreeReport{
+			Target: hash,
+			Root: &model.TreeNode{
+				Name:     "(root)",
+				Path:     "",
+				IsDir:    true,
+				Expanded: true,
+				Files:    len(files),
+				Added:    250,
+				Children: files,
+			},
+		},
+	}
+
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
+			return rep, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 12})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+
+	totalNodes := len(app.drill.visibleNodes)
+	if totalNodes != 26 {
+		t.Fatalf("expected 26 drill visible nodes, got %d", totalNodes)
+	}
+	app.drill.cursor = 22
+	app.drill.scrollOffset = 18
+	app.drillAdjustScroll()
+
+	// Grow height so maxOffset shrinks from >15 down to totalNodes-visibleRows.
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	contentHeight, _, _, _ := app.paneDimensionsForFocus(app.drill.focus)
+	visibleRows := contentHeight - 2
+	wantMax := totalNodes - visibleRows
+	if wantMax < 0 {
+		wantMax = 0
+	}
+	if app.drill.scrollOffset > wantMax {
+		t.Errorf("after height growth to 24: drill.scrollOffset=%d > maxOffset=%d (visibleRows=%d total=%d)",
+			app.drill.scrollOffset, wantMax, visibleRows, totalNodes)
+	}
+	if app.drill.scrollOffset != wantMax {
+		t.Errorf("after height growth to 24: drill.scrollOffset=%d, want %d", app.drill.scrollOffset, wantMax)
+	}
+
+	// Grow height past totalNodes -> scrollOffset must clamp all the way to 0.
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 50})
+	if app.drill.scrollOffset != 0 {
+		t.Errorf("after height growth to 50: drill.scrollOffset=%d, want 0", app.drill.scrollOffset)
 	}
 }

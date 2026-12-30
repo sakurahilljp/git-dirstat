@@ -934,7 +934,8 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 			t.Errorf("unexpected detail log color footer (rows=%d w=%d): %q", len(detailRows), lipgloss.Width(fDetail), fDetail)
 		}
 
-		// Help modal documents l, L, Space, and →.
+		// Help modal documents l, L, Space, and → (resize tall enough so full page fits).
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 70})
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 		helpView := app.View()
 		for _, want := range []string{
@@ -949,6 +950,7 @@ func TestAppModel_LogHelpAndFooterStrings(t *testing.T) {
 		}
 
 		// Close help and move back to a directory: [b/B] Blame hint should be hidden in Log mode on directories.
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
 		_, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
 		app.cursor = 0

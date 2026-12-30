@@ -883,7 +883,7 @@ func TestAppModel_PaneWidthDrillViewportResync(t *testing.T) {
 }
 
 func TestAppModel_HelpModalListsPaneWidthKeys(t *testing.T) {
-	app := newPaneResizeTestApp(true, 120, 40)
+	app := newPaneResizeTestApp(true, 120, 70)
 	lines := helpPageBodyLines(helpPageKeys)
 	joined := strings.Join(lines, "\n")
 	if !strings.Contains(joined, "<, >") {
