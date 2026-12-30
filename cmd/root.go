@@ -98,9 +98,9 @@ func NewRootCommand() *cobra.Command {
 				return err
 			}
 
-			// If interactive mode requested, invoke TUI handler
+			// If interactive mode requested, invoke TUI handler with the already-validated config.
 			if cfg.Interactive {
-				return RunInteractiveTUI(cmd, args)
+				return runInteractiveTUI(cmd, cfg)
 			}
 
 			cwd, err := os.Getwd()

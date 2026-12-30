@@ -53,17 +53,9 @@ func NewTUICommand() *cobra.Command {
 
 // RunInteractiveTUI parses config and runs the interactive TUI.
 func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
-	ctx := cmd.Context()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
+	ctx, err := prepareInteractiveTUI(cmd)
+	if err != nil {
 		return err
-	}
-
-	// Verify terminal environment
-	if !isatty.IsTerminal(os.Stdin.Fd()) && !isatty.IsCygwinTerminal(os.Stdin.Fd()) {
-		return model.NewInputError("cannot run interactive TUI in non-terminal environment")
 	}
 
 	cfg, err := ParseAndValidate(cmd, args)
@@ -71,6 +63,36 @@ func RunInteractiveTUI(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	return runInteractiveTUIWithContext(ctx, cmd, cfg)
+}
+
+func runInteractiveTUI(cmd *cobra.Command, cfg *model.Config) error {
+	ctx, err := prepareInteractiveTUI(cmd)
+	if err != nil {
+		return err
+	}
+
+	return runInteractiveTUIWithContext(ctx, cmd, cfg)
+}
+
+func prepareInteractiveTUI(cmd *cobra.Command) (context.Context, error) {
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Verify terminal environment
+	if !isatty.IsTerminal(os.Stdin.Fd()) && !isatty.IsCygwinTerminal(os.Stdin.Fd()) {
+		return nil, model.NewInputError("cannot run interactive TUI in non-terminal environment")
+	}
+
+	return ctx, nil
+}
+
+func runInteractiveTUIWithContext(ctx context.Context, cmd *cobra.Command, cfg *model.Config) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return model.NewRuntimeError("failed to get current working directory: %w", err)

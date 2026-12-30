@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -550,4 +551,98 @@ func TestRootCommand_ThresholdFlags(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRootCommand_InteractiveValidationAndDelegation(t *testing.T) {
+	excludeFile := filepath.Join(t.TempDir(), "exclude.txt")
+	if err := os.WriteFile(excludeFile, []byte("vendor/\n"), 0o644); err != nil {
+		t.Fatalf("failed to write exclude file: %v", err)
+	}
+
+	t.Run("invalid_depth_rejected_by_root_ParseAndValidate", func(t *testing.T) {
+		setNonTTYStdin(t)
+
+		c := NewRootCommand()
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		c.SetArgs([]string{"-i", "--depth", "0"})
+		err := c.Execute()
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "depth must be greater than or equal to 1") {
+			t.Errorf("error %q missing depth validation message", err.Error())
+		}
+	})
+
+	t.Run("missing_exclude_from_rejected_by_root_ParseAndValidate", func(t *testing.T) {
+		setNonTTYStdin(t)
+
+		c := NewRootCommand()
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		c.SetArgs([]string{"-i", "--exclude-from", filepath.Join(t.TempDir(), "missing.txt")})
+		err := c.Execute()
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "failed to read exclude file") {
+			t.Errorf("error %q missing exclude file error message", err.Error())
+		}
+	})
+
+	t.Run("valid_flags_with_exclude_from_reach_non_TTY_guard", func(t *testing.T) {
+		setNonTTYStdin(t)
+
+		c := NewRootCommand()
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		c.SetArgs([]string{"-i", "--exclude-from", excludeFile})
+		err := c.Execute()
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "non-terminal environment") {
+			t.Errorf("error %q missing non-terminal message", err.Error())
+		}
+	})
+
+	t.Run("valid_flags_with_canceled_context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		c := NewRootCommand()
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		c.SetArgs([]string{"-i", "--exclude-from", excludeFile})
+		err := c.ExecuteContext(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err=%v, want context.Canceled", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.Canceled, got ExitCodeError: %v", err)
+		}
+	})
+
+	t.Run("valid_flags_with_deadline_exceeded", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+
+		c := NewRootCommand()
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		c.SetArgs([]string{"-i", "--exclude-from", excludeFile})
+		err := c.ExecuteContext(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.DeadlineExceeded, got ExitCodeError: %v", err)
+		}
+	})
 }

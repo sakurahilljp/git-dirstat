@@ -610,7 +610,10 @@ func normalizeRiskFileChanges(fileChanges map[string]int) map[string]int {
 		if clean == "" {
 			continue
 		}
-		if lines > out[clean] {
+		if lines < 0 {
+			lines = 0
+		}
+		if cur, exists := out[clean]; !exists || lines > cur {
 			out[clean] = lines
 		}
 	}

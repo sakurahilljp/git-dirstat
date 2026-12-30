@@ -2139,3 +2139,226 @@ func TestFileLogProvider_LoadPageContext_RangeAndMergeStats(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildGitLogArgs_DiffConfigIsolation(t *testing.T) {
+	t.Parallel()
+	const (
+		fromHash = "1111111111111111111111111111111111111111"
+		toHash   = "2222222222222222222222222222222222222222"
+	)
+
+	wantDiffPrefix := []string{
+		"-c", "diff.algorithm=myers",
+		"-c", "diff.noprefix=false",
+		"-c", "diff.mnemonicPrefix=false",
+		"-c", "diff.relative=false",
+		"-c", "diff.renames=false",
+		"-c", "diff.interHunkContext=0",
+	}
+	containsArg := func(args []string, want string) bool {
+		for _, a := range args {
+			if a == want {
+				return true
+			}
+		}
+		return false
+	}
+	hasPrefix := func(args, prefix []string) bool {
+		if len(args) < len(prefix) {
+			return false
+		}
+		for i := range prefix {
+			if args[i] != prefix[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	for _, isRange := range []bool{false, true} {
+		for _, withDiffMerges := range []bool{true, false} {
+			name := fmt.Sprintf("includeStats_true_range_%v_diffMerges_%v", isRange, withDiffMerges)
+			t.Run(name, func(t *testing.T) {
+				args := buildGitLogArgs(toHash, fromHash, isRange, "pkg/a.go", 0, 10, true, withDiffMerges)
+				if !hasPrefix(args, wantDiffPrefix) {
+					t.Errorf("expected prefix %v, got %v", wantDiffPrefix, args)
+				}
+				if len(args) <= len(wantDiffPrefix) || args[len(wantDiffPrefix)] != "log" {
+					t.Errorf("expected 'log' immediately after diff config prefix, got %v", args)
+				}
+				for _, wantFlag := range []string{"--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--root", "--full-diff", "--numstat"} {
+					if !containsArg(args, wantFlag) {
+						t.Errorf("expected %q in args %v", wantFlag, args)
+					}
+				}
+				if containsArg(args, "--no-renames") {
+					t.Errorf("must NOT contain --no-renames (Git >= 2.0.0 compat), got %v", args)
+				}
+				if containsArg(args, "--diff-merges=first-parent") != withDiffMerges {
+					t.Errorf("--diff-merges=first-parent presence = %v, want %v in %v", containsArg(args, "--diff-merges=first-parent"), withDiffMerges, args)
+				}
+			})
+
+			leanName := fmt.Sprintf("includeStats_false_range_%v_diffMerges_%v", isRange, withDiffMerges)
+			t.Run(leanName, func(t *testing.T) {
+				args := buildGitLogArgs(toHash, fromHash, isRange, "pkg/a.go", 0, 10, false, withDiffMerges)
+				if len(args) == 0 || args[0] != "log" {
+					t.Errorf("expected lean args starting with 'log', got %v", args)
+				}
+				for _, forbidden := range []string{
+					"-c",
+					"diff.algorithm=myers",
+					"diff.noprefix=false",
+					"diff.mnemonicPrefix=false",
+					"diff.relative=false",
+					"diff.renames=false",
+					"diff.interHunkContext=0",
+					"--ignore-submodules=none",
+					"--no-ext-diff",
+					"--no-textconv",
+					"--root",
+					"--full-diff",
+					"--numstat",
+					"--diff-merges=first-parent",
+					"--no-renames",
+				} {
+					if containsArg(args, forbidden) {
+						t.Errorf("lean args must NOT contain %q, got %v", forbidden, args)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestFileLogProvider_ResistsHostileDiffConfigAndRenames(t *testing.T) {
+	t.Parallel()
+	dir, _ := initTempRepoForFileDiff(t)
+	base := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+
+	content := []byte("line 1\nline 2\nline 3\nline 4\nline 5\n")
+	hInit := addCommitWithAuthor(t, dir, "pkg/old.txt", content, "init old file", "Alice", "alice@example.com", base)
+
+	// Pure 100% rename: under diff.renames=true git emits 1 file (+0/-0);
+	// under diff.renames=false git emits 2 files (+5/-5).
+	runTestGit(t, dir, "mv", "pkg/old.txt", "pkg/new.txt")
+	treeRename := runTestGit(t, dir, "write-tree")
+	hRename := writeTestCommit(t, dir, treeRename, "Bob", "bob@example.com", base.Add(time.Minute), "rename old to new", hInit)
+	setTestRef(t, dir, "HEAD", hRename)
+
+	// Pure copy: under diff.renames=copies git emits 1 file (+0/-0);
+	// under diff.renames=false git emits 1 file (+5/-0).
+	stageTestFile(t, dir, "pkg/copy.txt", content)
+	treeCopy := runTestGit(t, dir, "write-tree")
+	hCopy := writeTestCommit(t, dir, treeCopy, "Carol", "carol@example.com", base.Add(2*time.Minute), "copy new to copy", hRename)
+	setTestRef(t, dir, "HEAD", hCopy)
+
+	hostileConfig := []struct{ k, v string }{
+		{"diff.renames", "copies"},
+		{"diff.noprefix", "true"},
+		{"diff.mnemonicPrefix", "true"},
+		{"diff.relative", "true"},
+		{"diff.algorithm", "patience"},
+		{"diff.interHunkContext", "5"},
+		{"diff.ignoreSubmodules", "all"},
+		{"color.diff", "always"},
+		{"color.ui", "always"},
+	}
+	for _, kv := range hostileConfig {
+		runTestGit(t, dir, "config", kv.k, kv.v)
+	}
+
+	// Sanity check: unguarded git log with repo-local diff.renames=copies collapses the rename to 0/0.
+	rawRenameStat := runTestGit(t, dir, "log", "-n", "1", "--format=", "--numstat", hRename)
+	if !strings.Contains(rawRenameStat, "0\t0\t") {
+		t.Fatalf("expected unguarded git log to detect rename (0\\t0), got %q", rawRenameStat)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		renames   string
+		resolved  *ResolvedCommits
+		target    string
+		isDir     bool
+		wantEntry map[string]struct{ files, added, deleted int }
+	}{
+		{
+			name:     "working_tree_root_with_diff_renames_true",
+			renames:  "true",
+			resolved: &ResolvedCommits{IsWorkingTree: true, HeadHash: hCopy},
+			target:   "",
+			isDir:    true,
+			wantEntry: map[string]struct{ files, added, deleted int }{
+				hInit:   {files: 1, added: 5, deleted: 0},
+				hRename: {files: 2, added: 5, deleted: 5},
+				hCopy:   {files: 1, added: 5, deleted: 0},
+			},
+		},
+		{
+			name:     "working_tree_root_with_diff_renames_copies",
+			renames:  "copies",
+			resolved: &ResolvedCommits{IsWorkingTree: true, HeadHash: hCopy},
+			target:   "",
+			isDir:    true,
+			wantEntry: map[string]struct{ files, added, deleted int }{
+				hInit:   {files: 1, added: 5, deleted: 0},
+				hRename: {files: 2, added: 5, deleted: 5},
+				hCopy:   {files: 1, added: 5, deleted: 0},
+			},
+		},
+		{
+			name:     "range_with_diff_renames_true",
+			renames:  "true",
+			resolved: &ResolvedCommits{IsWorkingTree: false, FromHash: hInit, ToHash: hRename},
+			target:   "pkg/old.txt",
+			isDir:    false,
+			wantEntry: map[string]struct{ files, added, deleted int }{
+				hRename: {files: 2, added: 5, deleted: 5},
+			},
+		},
+		{
+			name:     "file_new_with_diff_renames_copies",
+			renames:  "copies",
+			resolved: &ResolvedCommits{IsWorkingTree: true, HeadHash: hCopy},
+			target:   "pkg/new.txt",
+			isDir:    false,
+			wantEntry: map[string]struct{ files, added, deleted int }{
+				hRename: {files: 2, added: 5, deleted: 5},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runTestGit(t, dir, "config", "diff.renames", tc.renames)
+			p, err := NewFileLogProvider(tc.resolved, testRepoContext(dir), FileLogOptions{})
+			if err != nil {
+				t.Fatalf("NewFileLogProvider failed: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+
+			res, err := p.Load(tc.target, tc.isDir, true)
+			if err != nil {
+				t.Fatalf("Load(%q) failed: %v", tc.target, err)
+			}
+			if !res.HasStats {
+				t.Errorf("expected HasStats=true")
+			}
+			if len(res.Entries) != len(tc.wantEntry) {
+				t.Fatalf("got %d entries, want %d: %+v", len(res.Entries), len(tc.wantEntry), res.Entries)
+			}
+			for _, e := range res.Entries {
+				want, ok := tc.wantEntry[e.Hash]
+				if !ok {
+					t.Errorf("unexpected commit %s in result", e.Hash)
+					continue
+				}
+				if !e.StatsLoaded {
+					t.Errorf("commit %s: expected StatsLoaded=true", e.ShortHash)
+				}
+				if e.FilesChanged != want.files || e.Added != want.added || e.Deleted != want.deleted {
+					t.Errorf("commit %s: got (%d files, +%d/-%d), want (%d files, +%d/-%d)",
+						e.ShortHash, e.FilesChanged, e.Added, e.Deleted, want.files, want.added, want.deleted)
+				}
+			}
+		})
+	}
+}

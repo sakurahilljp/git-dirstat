@@ -1907,3 +1907,248 @@ func TestRiskProvider_TruncationWithRecordSepInExtraCommit(t *testing.T) {
 		t.Errorf("Files[a.go].Commits = %d, want 2", rep.Files["a.go"].Commits)
 	}
 }
+
+func TestNormalizeRiskFileChanges(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   map[string]int
+		want map[string]int
+	}{
+		{
+			name: "nil_input",
+			in:   nil,
+			want: nil,
+		},
+		{
+			name: "empty_input",
+			in:   map[string]int{},
+			want: nil,
+		},
+		{
+			name: "only_empty_and_invalid_paths_skipped",
+			in: map[string]int{
+				"":    10,
+				"   ": 20,
+				".":   30,
+				"./":  40,
+				"/":   50,
+				"///": 60,
+			},
+			want: map[string]int{},
+		},
+		{
+			name: "zero_line_files_preserved",
+			in: map[string]int{
+				"assets/logo.bin": 0,
+				"empty_added.txt": 0,
+				"empty_del.txt":   0,
+				"tools/run.sh":    0,
+			},
+			want: map[string]int{
+				"assets/logo.bin": 0,
+				"empty_added.txt": 0,
+				"empty_del.txt":   0,
+				"tools/run.sh":    0,
+			},
+		},
+		{
+			name: "negative_line_counts_clamped_to_zero_and_preserved",
+			in: map[string]int{
+				"neg_one.go":   -1,
+				"neg_large.go": -500,
+			},
+			want: map[string]int{
+				"neg_one.go":   0,
+				"neg_large.go": 0,
+			},
+		},
+		{
+			name: "duplicate_paths_keep_max_including_zero_negative_and_invalid_skipped",
+			in: map[string]int{
+				"":            999,
+				".":           500,
+				"///":         100,
+				"a.go":        0,
+				"./a.go":      15,
+				"/a.go":       0,
+				"b.go":        -10,
+				"./b.go":      0,
+				"c.go":        -5,
+				"./c.go":      -2,
+				"d.go":        -5,
+				"./d.go":      7,
+				"/d.go":       3,
+				"e.go":        0,
+				"./e.go":      0,
+				"pkg/zero.go": 0,
+			},
+			want: map[string]int{
+				"a.go":        15,
+				"b.go":        0,
+				"c.go":        0,
+				"d.go":        7,
+				"e.go":        0,
+				"pkg/zero.go": 0,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizeRiskFileChanges(tc.in)
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("normalizeRiskFileChanges() = %#v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("normalizeRiskFileChanges() = nil, want %#v", tc.want)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("normalizeRiskFileChanges() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("duplicate_zero_vs_positive_both_insertion_orders", func(t *testing.T) {
+		input := map[string]int{
+			"pkg/a.go":   0,
+			"./pkg/a.go": 42,
+		}
+		want := map[string]int{"pkg/a.go": 42}
+		// Repeated iterations exercise randomized Go map traversal across both orders (0 then 42, 42 then 0).
+		for i := 0; i < 64; i++ {
+			got := normalizeRiskFileChanges(input)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("iteration %d: got %v, want %v", i, got, want)
+			}
+		}
+	})
+
+	t.Run("duplicate_negative_vs_zero_both_insertion_orders", func(t *testing.T) {
+		input := map[string]int{
+			"pkg/neg.go":   -7,
+			"./pkg/neg.go": 0,
+		}
+		want := map[string]int{"pkg/neg.go": 0}
+		for i := 0; i < 64; i++ {
+			got := normalizeRiskFileChanges(input)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("iteration %d: got %v, want %v", i, got, want)
+			}
+		}
+	})
+}
+
+func TestRiskProvider_ZeroAndNegativeChangedLines(t *testing.T) {
+	t.Parallel()
+	dir, _ := initTempRepoForFileDiff(t)
+	base := time.Date(2026, 10, 15, 10, 0, 0, 0, time.UTC)
+
+	// Commit 1 (Alice): binary file, empty added file, empty file to be deleted, script (0644), clamped negative target, dup target.
+	commitMultipleFiles(t, "", dir, map[string][]byte{
+		"assets/icon.bin": {0x89, 0x50, 0x4e, 0x47, 0x00, 0x01},
+		"empty_new.txt":   {},
+		"empty_del.txt":   {},
+		"tools/run.sh":    []byte("#!/bin/sh\necho ok\n"),
+		"neg/clamped.go":  []byte("package neg\n"),
+		"dup/file.go":     []byte("package dup\n"),
+	}, "feat: add zero-line fixtures", "Alice", "alice@example.com", base)
+
+	// Commit 2 (Bob): modify binary, delete empty file, mode-only chmod +x on script.
+	stageTestFile(t, dir, "assets/icon.bin", []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0x03})
+	deleteAndStageTestFile(t, dir, "empty_del.txt")
+	runTestGit(t, dir, "update-index", "--chmod=+x", "tools/run.sh")
+	tree2 := runTestGit(t, dir, "write-tree")
+	parent1 := runTestGit(t, dir, "rev-parse", "HEAD")
+	headHash := writeTestCommit(t, dir, tree2, "Bob", "bob@example.com", base.Add(time.Minute), "fix: binary delete empty and chmod", parent1)
+	setTestRef(t, dir, "HEAD", headHash)
+
+	p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: headHash}, testRepoContext(dir), RiskOptions{
+		Now: func() time.Time { return base.Add(time.Hour) },
+	})
+	if err != nil {
+		t.Fatalf("NewRiskProvider failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	rep, err := p.LoadContext(context.Background(), map[string]int{
+		"":                    99,
+		".":                   50,
+		"assets/icon.bin":     0,
+		"empty_new.txt":       0,
+		"empty_del.txt":       0,
+		"tools/run.sh":        0,
+		"neg/clamped.go":      -42,
+		"dup/file.go":         0,
+		"./dup/file.go":       350,
+		"no_history_zero.bin": 0,
+	})
+	if err != nil {
+		t.Fatalf("LoadContext failed: %v", err)
+	}
+
+	if rep.AnalyzedCommits != 2 {
+		t.Errorf("AnalyzedCommits = %d, want 2", rep.AnalyzedCommits)
+	}
+	if len(rep.Files) != 7 {
+		t.Fatalf("len(report.Files) = %d (%v), want 7", len(rep.Files), rep.Files)
+	}
+
+	// Score breakdown:
+	// - 2c (+1) + 2a (+2) + 1fix (+2) + 0 lines (+0) = 5 (MED)
+	// - 1c (+0) + 1a (+0) + 0fix (+0) + 0 lines (+0) = 0 (LOW)
+	// - 1c (+0) + 1a (+0) + 0fix (+0) + 350 lines (+2) = 2 (LOW)
+	wantFiles := map[string]model.NodeRisk{
+		"assets/icon.bin":     {Commits: 2, Authors: 2, AuthorNames: []string{"Alice", "Bob"}, FixCommits: 1, Score: 5, Level: model.RiskMedium},
+		"empty_new.txt":       {Commits: 1, Authors: 1, AuthorNames: []string{"Alice"}, FixCommits: 0, Score: 0, Level: model.RiskLow},
+		"empty_del.txt":       {Commits: 2, Authors: 2, AuthorNames: []string{"Alice", "Bob"}, FixCommits: 1, Score: 5, Level: model.RiskMedium},
+		"tools/run.sh":        {Commits: 2, Authors: 2, AuthorNames: []string{"Alice", "Bob"}, FixCommits: 1, Score: 5, Level: model.RiskMedium},
+		"neg/clamped.go":      {Commits: 1, Authors: 1, AuthorNames: []string{"Alice"}, FixCommits: 0, Score: 0, Level: model.RiskLow},
+		"dup/file.go":         {Commits: 1, Authors: 1, AuthorNames: []string{"Alice"}, FixCommits: 0, Score: 2, Level: model.RiskLow},
+		"no_history_zero.bin": {Commits: 0, Authors: 0, AuthorNames: nil, FixCommits: 0, Score: 0, Level: model.RiskLow},
+	}
+	for fp, want := range wantFiles {
+		got, ok := rep.Files[fp]
+		if !ok {
+			t.Errorf("missing file %q in report.Files", fp)
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("report.Files[%q] = %+v, want %+v", fp, got, want)
+		}
+	}
+
+	wantDirs := map[string]model.NodeRisk{
+		"assets": {Commits: 2, Authors: 2, AuthorNames: []string{"Alice", "Bob"}, FixCommits: 1, Score: 5, Level: model.RiskMedium, MedFiles: 1},
+		"tools":  {Commits: 2, Authors: 2, AuthorNames: []string{"Alice", "Bob"}, FixCommits: 1, Score: 5, Level: model.RiskMedium, MedFiles: 1},
+		"neg":    {Commits: 1, Authors: 1, AuthorNames: []string{"Alice"}, FixCommits: 0, Score: 0, Level: model.RiskLow},
+		"dup":    {Commits: 1, Authors: 1, AuthorNames: []string{"Alice"}, FixCommits: 0, Score: 2, Level: model.RiskLow},
+		"":       {Commits: 2, Authors: 2, AuthorNames: []string{"Alice", "Bob"}, FixCommits: 1, Score: 5, Level: model.RiskMedium, MedFiles: 3},
+	}
+	for dk, want := range wantDirs {
+		got, ok := rep.Dirs[dk]
+		if !ok {
+			t.Errorf("missing dir %q in report.Dirs", dk)
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("report.Dirs[%q] = %+v, want %+v", dk, got, want)
+		}
+	}
+
+	if len(rep.Authors) != 2 {
+		t.Fatalf("len(report.Authors) = %d, want 2 (%+v)", len(rep.Authors), rep.Authors)
+	}
+	alice := rep.Authors[0]
+	if alice.Key != "alice@example.com" || alice.Commits != 1 || alice.Files != 6 || alice.FixCommits != 0 {
+		t.Errorf("alice summary = %+v, want 1c/6f/0fix", alice)
+	}
+	bob := rep.Authors[1]
+	if bob.Key != "bob@example.com" || bob.Commits != 1 || bob.Files != 3 || bob.FixCommits != 1 {
+		t.Errorf("bob summary = %+v, want 1c/3f/1fix", bob)
+	}
+}

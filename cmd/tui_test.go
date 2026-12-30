@@ -4,12 +4,29 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
+
+func setNonTTYStdin(t *testing.T) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() failed: %v", err)
+	}
+	orig := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() {
+		os.Stdin = orig
+		_ = r.Close()
+		_ = w.Close()
+	})
+}
 
 func TestCollectTreeFileChanges(t *testing.T) {
 	t.Run("nil_root", func(t *testing.T) {
@@ -219,4 +236,144 @@ func TestTUICommand_NoThresholdFlags(t *testing.T) {
 	if cfg.MinPercent != 0 || cfg.MinLines != 0 {
 		t.Errorf("got MinPercent=%v MinLines=%d, want 0/0", cfg.MinPercent, cfg.MinLines)
 	}
+}
+
+func TestRunInteractiveTUI_GuardsAndHelper(t *testing.T) {
+	t.Run("RunInteractiveTUI_checks_canceled_context_before_ParseAndValidate", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		cmd := NewTUICommand()
+		cmd.SetContext(ctx)
+		if err := cmd.ParseFlags([]string{"--depth", "0", "--exclude-from", "/nonexistent/exclude-file"}); err != nil {
+			t.Fatalf("ParseFlags failed: %v", err)
+		}
+
+		err := RunInteractiveTUI(cmd, cmd.Flags().Args())
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err=%v, want context.Canceled", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.Canceled before ParseAndValidate, got ExitCodeError: %v", err)
+		}
+	})
+
+	t.Run("RunInteractiveTUI_checks_deadline_exceeded_before_ParseAndValidate", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+
+		cmd := NewTUICommand()
+		cmd.SetContext(ctx)
+		if err := cmd.ParseFlags([]string{"--depth", "0", "--exclude-from", "/nonexistent/exclude-file"}); err != nil {
+			t.Fatalf("ParseFlags failed: %v", err)
+		}
+
+		err := RunInteractiveTUI(cmd, cmd.Flags().Args())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.DeadlineExceeded before ParseAndValidate, got ExitCodeError: %v", err)
+		}
+	})
+
+	t.Run("RunInteractiveTUI_checks_non_TTY_before_ParseAndValidate", func(t *testing.T) {
+		setNonTTYStdin(t)
+
+		cmd := NewTUICommand()
+		cmd.SetContext(context.Background())
+		if err := cmd.ParseFlags([]string{"--depth", "0", "--exclude-from", "/nonexistent/exclude-file"}); err != nil {
+			t.Fatalf("ParseFlags failed: %v", err)
+		}
+
+		err := RunInteractiveTUI(cmd, cmd.Flags().Args())
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "non-terminal environment") {
+			t.Errorf("error %q missing %q", err.Error(), "non-terminal environment")
+		}
+	})
+
+	t.Run("RunInteractiveTUI_nil_context_and_non_TTY_before_ParseAndValidate", func(t *testing.T) {
+		setNonTTYStdin(t)
+
+		cmd := NewTUICommand()
+		if err := cmd.ParseFlags([]string{"--depth", "0"}); err != nil {
+			t.Fatalf("ParseFlags failed: %v", err)
+		}
+
+		err := RunInteractiveTUI(cmd, cmd.Flags().Args())
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "non-terminal environment") {
+			t.Errorf("error %q missing %q", err.Error(), "non-terminal environment")
+		}
+	})
+
+	t.Run("runInteractiveTUI_canceled_context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		cmd := NewRootCommand()
+		cmd.SetContext(ctx)
+		err := runInteractiveTUI(cmd, &model.Config{Interactive: true})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err=%v, want context.Canceled", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.Canceled, got ExitCodeError: %v", err)
+		}
+	})
+
+	t.Run("runInteractiveTUI_deadline_exceeded", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+
+		cmd := NewRootCommand()
+		cmd.SetContext(ctx)
+		err := runInteractiveTUI(cmd, &model.Config{Interactive: true})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
+		}
+		var exitErr *model.ExitCodeError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("expected raw context.DeadlineExceeded, got ExitCodeError: %v", err)
+		}
+	})
+
+	t.Run("runInteractiveTUI_non_TTY_stdin", func(t *testing.T) {
+		setNonTTYStdin(t)
+
+		cmd := NewRootCommand()
+		cmd.SetContext(context.Background())
+		err := runInteractiveTUI(cmd, &model.Config{Interactive: true})
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "non-terminal environment") {
+			t.Errorf("error %q missing %q", err.Error(), "non-terminal environment")
+		}
+	})
+
+	t.Run("runInteractiveTUI_nil_context_and_non_TTY_stdin", func(t *testing.T) {
+		setNonTTYStdin(t)
+
+		cmd := NewRootCommand()
+		err := runInteractiveTUI(cmd, &model.Config{Interactive: true})
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 2 {
+			t.Fatalf("expected ExitCodeError(2), got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "non-terminal environment") {
+			t.Errorf("error %q missing %q", err.Error(), "non-terminal environment")
+		}
+	})
 }

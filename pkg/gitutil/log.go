@@ -231,7 +231,7 @@ func buildGitLogArgs(
 		if withDiffMerges {
 			args = append(args, "--diff-merges=first-parent")
 		}
-		args = append(args, "--no-ext-diff", "--no-textconv", "--root", "--full-diff", "--numstat")
+		args = append(args, "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--root", "--full-diff", "--numstat")
 	}
 	if isRange {
 		args = append(args, fromHash+".."+targetHash)
@@ -241,6 +241,9 @@ func buildGitLogArgs(
 	args = append(args, "--")
 	if normPath != "" {
 		args = append(args, ":(literal)"+normPath)
+	}
+	if includeStats {
+		return withGitDiffConfigArgs(args...)
 	}
 	return args
 }
