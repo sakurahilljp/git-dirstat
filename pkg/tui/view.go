@@ -179,7 +179,7 @@ func (m *AppModel) renderMainPanes() string {
 	// Two pane layout: Left = Tree, Right = File Details / Diff
 	// If width is tight, tree gets full width
 	if m.width < minTwoPaneWidth {
-		treeContent := m.renderTreePane(leftWidth, contentHeight)
+		treeContent := m.renderTreePane(max(1, leftWidth-4), contentHeight)
 		return m.paneBoxStyle(true).Width(leftWidth).Height(contentHeight).Render(treeContent)
 	}
 

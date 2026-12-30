@@ -323,8 +323,10 @@ func (m *AppModel) sortFileDiffsForDetail(diffs []model.FileDiff) {
 				cmp = ra.Commits > rb.Commits
 			} else if aChanges, bChanges := diffs[i].Added+diffs[i].Deleted, diffs[j].Added+diffs[j].Deleted; aChanges != bChanges {
 				cmp = aChanges > bChanges
-			} else {
+			} else if diffs[i].Path != diffs[j].Path {
 				cmp = diffs[i].Path < diffs[j].Path
+			} else {
+				return false
 			}
 			if m.opts.Reverse {
 				return !cmp
@@ -342,8 +344,10 @@ func (m *AppModel) sortFileDiffsForDetail(diffs []model.FileDiff) {
 				cmp = ra.Authors > rb.Authors
 			} else if ra.Score != rb.Score {
 				cmp = ra.Score > rb.Score
-			} else {
+			} else if diffs[i].Path != diffs[j].Path {
 				cmp = diffs[i].Path < diffs[j].Path
+			} else {
+				return false
 			}
 			if m.opts.Reverse {
 				return !cmp

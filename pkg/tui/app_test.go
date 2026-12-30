@@ -2689,3 +2689,94 @@ func TestAppModel_TreeScrollClampsOnFilterAndHeightGrowth(t *testing.T) {
 		}
 	})
 }
+
+func TestAppModel_TreeSortPreservesCursorPathAndUpdatesScroll(t *testing.T) {
+	children := make([]*model.TreeNode, 0, 25)
+	for i := 1; i <= 24; i++ {
+		name := fmt.Sprintf("z%02d.go", i)
+		children = append(children, &model.TreeNode{
+			Name:    name,
+			Path:    name,
+			IsDir:   false,
+			Files:   1,
+			Added:   i * 10,
+			Deleted: 0,
+			Net:     i * 10,
+			Depth:   1,
+		})
+	}
+	// Under SortAdded (initial default), target sits at the very bottom (Added=1).
+	// Under SortDeleted, target jumps to index 1 right below root (Deleted=500).
+	children = append(children, &model.TreeNode{
+		Name:    "aaa_target.go",
+		Path:    "aaa_target.go",
+		IsDir:   false,
+		Files:   1,
+		Added:   1,
+		Deleted: 500,
+		Net:     -499,
+		Depth:   1,
+	})
+	rep := &model.TreeReport{
+		Target:  ".",
+		Summary: model.Summary{TotalFiles: len(children), TotalAdded: 3001, TotalDeleted: 500},
+		Root: &model.TreeNode{
+			Name:     "(root)",
+			Path:     "",
+			IsDir:    true,
+			Expanded: true,
+			Files:    len(children),
+			Added:    3001,
+			Deleted:  500,
+			Children: children,
+		},
+	}
+
+	app := NewAppModel(rep, Options{NoColor: true, SortField: model.SortAdded})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 12})
+
+	targetIdx := -1
+	for i, fn := range app.visibleNodes {
+		if fn.node != nil && fn.node.Path == "aaa_target.go" {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx != len(app.visibleNodes)-1 {
+		t.Fatalf("expected aaa_target.go at bottom index %d under SortAdded, got %d", len(app.visibleNodes)-1, targetIdx)
+	}
+	app.cursor = targetIdx
+	app.adjustScroll()
+	initialScroll := app.scrollOffset
+	if initialScroll <= 0 {
+		t.Fatalf("expected initial scrollOffset > 0 at height 12, got %d", initialScroll)
+	}
+
+	// Cycle SortAdded -> SortDeleted: cursor must stay on aaa_target.go at index 1 and scrollOffset updates from initialScroll down to 1.
+	_, _ = app.Update(keyRune('s'))
+	if app.opts.SortField != model.SortDeleted {
+		t.Fatalf("after first 's': SortField = %q, want %q", app.opts.SortField, model.SortDeleted)
+	}
+	if curr := app.currentNode(); curr == nil || curr.Path != "aaa_target.go" {
+		t.Fatalf("after SortDeleted: currentNode = %v, want aaa_target.go", curr)
+	}
+	if app.cursor != 1 || app.scrollOffset != 1 {
+		t.Errorf("after SortDeleted: cursor=%d scrollOffset=%d, want 1, 1 (initialScroll=%d)",
+			app.cursor, app.scrollOffset, initialScroll)
+	}
+
+	// Continue cycling all remaining sort fields back to SortAdded; path stays preserved throughout.
+	for step := 1; step < len(defaultSortFields); step++ {
+		_, _ = app.Update(keyRune('s'))
+		if curr := app.currentNode(); curr == nil || curr.Path != "aaa_target.go" {
+			t.Fatalf("step %d (%s): currentNode = %v, want aaa_target.go", step, app.opts.SortField, curr)
+		}
+	}
+	if app.opts.SortField != model.SortAdded {
+		t.Fatalf("expected full cycle back to SortAdded, got %q", app.opts.SortField)
+	}
+	if app.cursor != len(app.visibleNodes)-1 || app.scrollOffset != initialScroll {
+		t.Errorf("after full cycle back to SortAdded: cursor=%d scrollOffset=%d, want %d, %d",
+			app.cursor, app.scrollOffset, len(app.visibleNodes)-1, initialScroll)
+	}
+}

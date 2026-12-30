@@ -573,6 +573,7 @@ func (m *AppModel) syncDrillLayout() {
 			d.searchPrevQuery = ""
 			d.searchPrevCursor = 0
 			d.searchAnchorCursor = 0
+			d.searchPendingJump = false
 			d.clampDetailCursor()
 			d.lastDiffWidth = 0
 		}
@@ -594,6 +595,7 @@ func (m *AppModel) syncDrillLayout() {
 	if prevWidth != rightInnerWidth || d.lastDiffWidth == 0 {
 		m.refreshDrillDetailViewport(false)
 	}
+	d.detailViewport.SetYOffset(d.detailViewport.YOffset)
 	d.ensureDetailCursorVisible()
 	m.drillAdjustScroll()
 }
@@ -604,7 +606,7 @@ func (m *AppModel) paneDimensionsForFocus(focus paneFocus) (contentHeight, leftW
 		contentHeight = 5
 	}
 	if m.width < minTwoPaneWidth {
-		return contentHeight, m.width - 4, 0, 0
+		return contentHeight, max(1, m.width-4), 0, 0
 	}
 	minLeft, maxLeft := m.paneLeftWidthBounds()
 	leftWidth = clampInt(m.baseLeftPaneWidthForFocus(focus)+m.paneWidthOffset, minLeft, maxLeft)
@@ -1477,7 +1479,7 @@ func (m *AppModel) renderDrillMainPanes() string {
 	d := m.drill
 	contentHeight, leftWidth, rightWidth, rightInnerWidth := m.paneDimensionsForFocus(d.focus)
 	if m.width < minTwoPaneWidth {
-		treeContent := m.renderDrillTreePane(leftWidth, contentHeight)
+		treeContent := m.renderDrillTreePane(max(1, leftWidth-4), contentHeight)
 		return m.paneBoxStyle(true).Width(leftWidth).Height(contentHeight).Render(treeContent)
 	}
 
@@ -1864,6 +1866,9 @@ func (m *AppModel) renderDrillFooter() string {
 			displayQuery := truncateToWidth(sanitizeBlameField(d.searchQuery), 20)
 			badge := m.detailSearchStatusBadgeFor(d.searchQuery, d.searchMatches, d.detailCursor, false)
 			statusLine = fmt.Sprintf("Commit Diff  |  /%s %s", displayQuery, badge)
+			if m.effectiveDrillIgnoreWhitespace() {
+				statusLine += "  |  IgnoreWS: on"
+			}
 			hints = []footerHint{
 				{text: "[n/N] Match", priority: 1},
 				{text: "[Esc] Clear", priority: 1},
@@ -1915,6 +1920,11 @@ func (m *AppModel) renderDrillFooter() string {
 		if d.filterQuery != "" {
 			statusLine += fmt.Sprintf("  |  Filter: %q ([Esc] Clear)", truncateToWidth(sanitizeBlameField(d.filterQuery), 20))
 		}
+		curr := d.currentNode()
+		diffActive := curr != nil && !curr.IsDir
+		if diffActive && m.effectiveDrillIgnoreWhitespace() {
+			statusLine += "  |  IgnoreWS: on"
+		}
 		if w := m.paneWidthStatusPart(); w != "" {
 			statusLine += "  |  " + w
 		}
@@ -1927,6 +1937,13 @@ func (m *AppModel) renderDrillFooter() string {
 			{text: "[/] Filter", priority: 1},
 			{text: "[Tab] Diff", priority: 1},
 			{text: "[Esc/Bksp] Back", priority: 1},
+		}
+		if diffActive && m.canToggleDrillIgnoreWhitespace() {
+			wsHint := "[w] IgnoreWS"
+			if d.ignoreWhitespace {
+				wsHint = "[w] IgnoreWS:on"
+			}
+			hints = append(hints, footerHint{text: wsHint, priority: 3})
 		}
 	}
 

@@ -570,6 +570,7 @@ func (m *AppModel) syncDetailLayout() {
 	if prevWidth != rightInnerWidth || m.lastDiffWidth == 0 {
 		m.refreshDetailViewport(false)
 	}
+	m.detailViewport.SetYOffset(m.detailViewport.YOffset)
 	m.ensureDetailCursorVisible()
 	m.adjustScroll()
 }

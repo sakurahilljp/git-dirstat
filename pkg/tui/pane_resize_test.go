@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -897,5 +898,161 @@ func TestAppModel_HelpModalListsPaneWidthKeys(t *testing.T) {
 	overlay := app.renderHelpOverlay()
 	if !strings.Contains(overlay, "<, >") || !strings.Contains(overlay, "Reset pane width adjustment") {
 		t.Errorf("help overlay missing pane width key descriptions:\n%s", overlay)
+	}
+}
+
+func TestAppModel_PaneDimensionsTinyWidthClamp(t *testing.T) {
+	cases := []struct {
+		width    int
+		wantLeft int
+	}{
+		{width: 0, wantLeft: 1},
+		{width: 1, wantLeft: 1},
+		{width: 4, wantLeft: 1},
+		{width: 5, wantLeft: 1},
+		{width: 6, wantLeft: 2},
+	}
+
+	app := newPaneResizeTestApp(true, 100, 30)
+	enterLoadedDrill(t, app, "1234567890abcdef1234567890abcdef12345678")
+
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("width_%d", tc.width), func(t *testing.T) {
+			app.width = tc.width
+			app.height = 10
+			for _, focus := range []paneFocus{focusTree, focusDetail} {
+				contentHeight, leftWidth, rightWidth, rightInnerWidth := app.paneDimensionsForFocus(focus)
+				if contentHeight < 5 {
+					t.Errorf("focus=%v width=%d contentHeight=%d, want >= 5", focus, tc.width, contentHeight)
+				}
+				if leftWidth != tc.wantLeft {
+					t.Errorf("focus=%v width=%d leftWidth=%d, want %d", focus, tc.width, leftWidth, tc.wantLeft)
+				}
+				if rightWidth != 0 || rightInnerWidth != 0 {
+					t.Errorf("focus=%v width=%d right=(%d,%d), want (0,0)", focus, tc.width, rightWidth, rightInnerWidth)
+				}
+			}
+			// Rendering in tiny widths must not panic.
+			_ = app.renderMainPanes()
+			_ = app.renderDrillMainPanes()
+		})
+	}
+}
+
+func TestAppModel_SinglePaneLongLineNoOverflowOrWrap(t *testing.T) {
+	assertSinglePaneBox := func(t *testing.T, label, rendered string, leftWidth, contentHeight int) {
+		t.Helper()
+		lines := strings.Split(rendered, "\n")
+		wantLines := contentHeight + 2
+		if len(lines) != wantLines {
+			t.Errorf("%s line count = %d, want %d (line wrapped inside paneBoxStyle padding?):\n%s",
+				label, len(lines), wantLines, rendered)
+		}
+		wantOuterWidth := leftWidth + 2
+		for i, line := range lines {
+			if w := lipgloss.Width(line); w != wantOuterWidth {
+				t.Errorf("%s line %d width = %d, want %d: %q", label, i, w, wantOuterWidth, line)
+			}
+		}
+		// Inside paneBoxStyle (border + 1-space padding on each side), width passed to
+		// renderTreePane / renderDrillTreePane is max(1, leftWidth-4).
+		maxContentWidth := max(1, leftWidth-4)
+		for i := 1; i < len(lines)-1; i++ {
+			inner := strings.TrimPrefix(lines[i], "│ ")
+			inner = strings.TrimSuffix(inner, " │")
+			inner = strings.TrimRight(inner, " ")
+			if w := lipgloss.Width(inner); w > maxContentWidth {
+				t.Errorf("%s row %d content width = %d > %d: %q", label, i, w, maxContentWidth, inner)
+			}
+		}
+	}
+
+	t.Run("main_view_long_title_truncated_to_inner_width", func(t *testing.T) {
+		app := NewAppModel(createTestTreeReport(), Options{NoColor: true, SortField: model.SortAdded})
+		app.authorFilterKey = "alice"
+		app.authorFilterName = strings.Repeat("A", 80)
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 60, Height: 20})
+		contentHeight, leftWidth, _, _ := app.paneDimensions()
+		rendered := app.renderMainPanes()
+		assertSinglePaneBox(t, "main", rendered, leftWidth, contentHeight)
+		// Title row must be truncated to leftWidth-4 (52) rather than leftWidth (56).
+		if !strings.Contains(rendered, "Directory Tree [Author: "+strings.Repeat("A", 27)+"…") {
+			t.Errorf("expected truncated author title fitting 52 cols, got:\n%s", rendered)
+		}
+	})
+
+	t.Run("drill_view_long_error_wrapped_and_empty_msg_truncated", func(t *testing.T) {
+		hash := "1234567890abcdef1234567890abcdef12345678"
+		app := NewAppModel(createTestTreeReport(), Options{
+			NoColor: true,
+			CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
+				return model.CommitFilesReport{
+					Commit:  model.CommitInfo{Hash: h, ShortHash: h[:7], Message: "empty"},
+					Message: strings.Repeat("M", 80),
+					Tree:    &model.TreeReport{Target: h},
+				}, nil
+			},
+		})
+		_, _ = app.Update(tea.WindowSizeMsg{Width: 60, Height: 20})
+		enterLoadedDrill(t, app, hash)
+		contentHeight, leftWidth, _, _ := app.paneDimensionsForFocus(app.drill.focus)
+
+		// Empty message branch uses truncateToWidth(msg, width).
+		app.drill.visibleNodes = nil
+		assertSinglePaneBox(t, "drill_empty", app.renderDrillMainPanes(), leftWidth, contentHeight)
+
+		// Error branch uses wrapLine(errText, width).
+		app.drill.loadErr = fmt.Errorf("%s", strings.Repeat("E", 80))
+		assertSinglePaneBox(t, "drill_err", app.renderDrillMainPanes(), leftWidth, contentHeight)
+	})
+}
+
+func TestAppModel_SyncDetailLayoutClampsViewportYOffsetOnHeightGrowth(t *testing.T) {
+	var diff strings.Builder
+	diff.WriteString("@@ -1,1 +1,60 @@\n")
+	for i := 1; i <= 60; i++ {
+		fmt.Fprintf(&diff, "+line %02d\n", i)
+	}
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor:   true,
+		SortField: model.SortAdded,
+		DiffLoader: func(_ context.Context, path string, _ bool) (model.FilePatch, error) {
+			return model.FilePatch{Path: path, Diff: diff.String()}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 14})
+	deliverLogTestCmd(app, moveToFilePath(t, app, "pkg/tree.go"))
+
+	totalLines := app.detailViewport.TotalLineCount()
+	if totalLines <= 40 {
+		t.Fatalf("expected >40 rendered diff lines, got %d", totalLines)
+	}
+
+	// Move cursor to the final line and scroll to the very bottom at height 14.
+	app.detailCursor = len(app.detailLines) - 1
+	app.detailViewport.SetYOffset(totalLines)
+	initialYOffset := app.detailViewport.YOffset
+	wantInitial := totalLines - app.detailViewport.Height
+	if initialYOffset != wantInitial || initialYOffset <= 0 {
+		t.Fatalf("initial YOffset = %d, want %d (>0)", initialYOffset, wantInitial)
+	}
+
+	// Grow height to 40: cursor remains visible inside [oldYOffset, oldYOffset+newHeight),
+	// so only SetYOffset clamping in syncDetailLayout pulls YOffset down to maxYOffset.
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	wantMid := max(0, totalLines-app.detailViewport.Height)
+	if app.detailViewport.YOffset != wantMid {
+		t.Errorf("after height growth to 40: YOffset = %d, want %d (total=%d height=%d)",
+			app.detailViewport.YOffset, wantMid, totalLines, app.detailViewport.Height)
+	}
+	if app.detailViewport.YOffset >= initialYOffset || app.detailViewport.YOffset <= 0 {
+		t.Errorf("expected YOffset to strictly decrease yet stay > 0: initial=%d got=%d",
+			initialYOffset, app.detailViewport.YOffset)
+	}
+
+	// Grow height past total lines: YOffset must clamp to 0.
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 100})
+	if app.detailViewport.YOffset != 0 {
+		t.Errorf("after height growth to 100: YOffset = %d, want 0", app.detailViewport.YOffset)
 	}
 }

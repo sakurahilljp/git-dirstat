@@ -1120,6 +1120,106 @@ func TestSummaryModal_AuthorsScrollingAndClamp(t *testing.T) {
 	}
 }
 
+func TestSummaryModal_AuthorsPageScrollKeysAndEmpty(t *testing.T) {
+	app := NewAppModel(makeSummaryTreeReport(), Options{
+		NoColor: true,
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
+			return makeSampleRiskReport("last 90d", 25), nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	execCmd(app, keyCmd(app, keyRune('S')))
+
+	_, bodyHeight := app.summaryModalDims()
+	visible := app.summaryAuthorListVisibleRowsForTotal(bodyHeight, 25)
+	halfStep := max(visible/2, 1)
+	pageStep := max(visible, 1)
+	maxScroll := 25 - visible
+
+	keyFor := func(name string) tea.KeyMsg {
+		switch name {
+		case "ctrl+u":
+			return tea.KeyMsg{Type: tea.KeyCtrlU}
+		case "ctrl+d":
+			return tea.KeyMsg{Type: tea.KeyCtrlD}
+		case "pgup":
+			return tea.KeyMsg{Type: tea.KeyPgUp}
+		case "pgdown":
+			return tea.KeyMsg{Type: tea.KeyPgDown}
+		case "home":
+			return tea.KeyMsg{Type: tea.KeyHome}
+		case "end":
+			return tea.KeyMsg{Type: tea.KeyEnd}
+		default:
+			return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(name)}
+		}
+	}
+
+	assertBounds := func(label string) {
+		t.Helper()
+		if app.summaryAuthorCursor < 0 || app.summaryAuthorCursor >= 25 {
+			t.Errorf("%s: cursor=%d out of [0,24]", label, app.summaryAuthorCursor)
+		}
+		if app.summaryAuthorScroll < 0 || app.summaryAuthorScroll > maxScroll {
+			t.Errorf("%s: scroll=%d out of [0,%d]", label, app.summaryAuthorScroll, maxScroll)
+		}
+		if app.summaryAuthorCursor < app.summaryAuthorScroll || app.summaryAuthorCursor >= app.summaryAuthorScroll+visible {
+			t.Errorf("%s: cursor=%d outside visible window [%d,%d]",
+				label, app.summaryAuthorCursor, app.summaryAuthorScroll, app.summaryAuthorScroll+visible-1)
+		}
+	}
+
+	// On Overview tab (1), author scroll keys must be no-ops.
+	for _, k := range []string{"d", "ctrl+d", "pgdown", "G", "end"} {
+		_, _ = app.Update(keyFor(k))
+		if app.summaryAuthorCursor != 0 || app.summaryAuthorScroll != 0 {
+			t.Fatalf("Overview tab key %q moved author cursor/scroll to %d/%d", k, app.summaryAuthorCursor, app.summaryAuthorScroll)
+		}
+	}
+
+	// Switch to Authors tab (2).
+	_, _ = app.Update(keyRune('2'))
+
+	steps := []struct {
+		key        string
+		wantCursor int
+	}{
+		{key: "d", wantCursor: min(24, halfStep)},
+		{key: "ctrl+d", wantCursor: min(24, halfStep*2)},
+		{key: "d", wantCursor: min(24, halfStep*3)},
+		{key: "u", wantCursor: max(0, min(24, halfStep*3)-halfStep)},
+		{key: "ctrl+u", wantCursor: max(0, min(24, halfStep*3)-halfStep*2)},
+		{key: "u", wantCursor: 0},
+		{key: "pgdown", wantCursor: min(24, pageStep)},
+		{key: "pgdown", wantCursor: 24},
+		{key: "pgup", wantCursor: max(0, 24-pageStep)},
+		{key: "pgup", wantCursor: 0},
+		{key: "G", wantCursor: 24},
+		{key: "g", wantCursor: 0},
+		{key: "end", wantCursor: 24},
+		{key: "home", wantCursor: 0},
+	}
+
+	for _, st := range steps {
+		_, _ = app.Update(keyFor(st.key))
+		if app.summaryAuthorCursor != st.wantCursor {
+			t.Errorf("key %q: cursor = %d, want %d (halfStep=%d pageStep=%d)",
+				st.key, app.summaryAuthorCursor, st.wantCursor, halfStep, pageStep)
+		}
+		assertBounds("key " + st.key)
+	}
+
+	// Empty authors list: all navigation keys are safe no-ops at (0, 0).
+	_, _ = app.Update(riskLoadedMsg{report: model.RiskReport{AnalyzedCommits: 0}})
+	for _, k := range []string{"u", "d", "ctrl+u", "ctrl+d", "pgup", "pgdown", "g", "home", "G", "end"} {
+		_, _ = app.Update(keyFor(k))
+		if app.summaryAuthorCursor != 0 || app.summaryAuthorScroll != 0 {
+			t.Errorf("empty authors key %q: cursor=%d scroll=%d, want 0, 0",
+				k, app.summaryAuthorCursor, app.summaryAuthorScroll)
+		}
+	}
+}
+
 func TestSummaryModal_AuthorFilteringAndTwoStageEscUnwind(t *testing.T) {
 	setTrueColorProfile(t)
 	app := NewAppModel(makeSummaryTreeReport(), Options{

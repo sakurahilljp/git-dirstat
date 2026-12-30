@@ -242,7 +242,14 @@ func (m *AppModel) detailFooterParts(blameEnabled, logEnabled bool) (string, []f
 	if m.detailSearchQuery != "" {
 		displayQuery := truncateToWidth(sanitizeBlameField(m.detailSearchQuery), 20)
 		badge := m.detailSearchStatusBadge()
-		statusLine := fmt.Sprintf("Focus: %s  |  /%s %s", focusLabel, displayQuery, badge)
+		statusParts := []string{"Focus: " + focusLabel, fmt.Sprintf("/%s %s", displayQuery, badge)}
+		if m.isDiffViewActive() && m.effectiveIgnoreWhitespace() {
+			statusParts = append(statusParts, "IgnoreWS: on")
+		}
+		if m.isBlameViewActive() && !m.highlightSameCommit {
+			statusParts = append(statusParts, "Highlight: off")
+		}
+		statusLine := strings.Join(statusParts, "  |  ")
 		hints := []footerHint{
 			{text: "[n/N] Match", priority: 1},
 			{text: "[Esc] Clear", priority: 1},
@@ -445,6 +452,9 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 			statusParts = append(statusParts, fmt.Sprintf("Signals: only (%d hidden)", m.signalHiddenFiles))
 		}
 	}
+	if m.isDiffViewActive() && m.effectiveIgnoreWhitespace() {
+		statusParts = append(statusParts, "IgnoreWS: on")
+	}
 	if w := m.paneWidthStatusPart(); w != "" {
 		statusParts = append(statusParts, w)
 	}
@@ -504,6 +514,13 @@ func (m *AppModel) treeFooterParts(blameEnabled, logEnabled bool) (string, []foo
 		footerHint{text: "[</>] Width", priority: 3},
 		footerHint{text: "[/] Filter", priority: 1},
 	)
+	if m.isDiffViewActive() && m.opts.DiffLoader != nil {
+		wsHint := "[w] IgnoreWS"
+		if m.effectiveIgnoreWhitespace() {
+			wsHint = "[w] IgnoreWS:on"
+		}
+		hints = append(hints, footerHint{text: wsHint, priority: 3})
+	}
 
 	return statusLine, hints
 }

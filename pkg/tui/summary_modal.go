@@ -272,6 +272,44 @@ func (m *AppModel) updateSummaryModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.summaryAuthorCursor++
 			m.clampSummaryAuthorScroll(len(authors), bodyHeight)
 		}
+	case "u", "ctrl+u":
+		if len(authors) > 0 {
+			visible := m.summaryAuthorListVisibleRowsForTotal(bodyHeight, len(authors))
+			step := max(visible/2, 1)
+			m.summaryAuthorCursor = max(0, m.summaryAuthorCursor-step)
+			m.clampSummaryAuthorScroll(len(authors), bodyHeight)
+		}
+	case "d", "ctrl+d":
+		if len(authors) > 0 {
+			visible := m.summaryAuthorListVisibleRowsForTotal(bodyHeight, len(authors))
+			step := max(visible/2, 1)
+			m.summaryAuthorCursor = min(len(authors)-1, m.summaryAuthorCursor+step)
+			m.clampSummaryAuthorScroll(len(authors), bodyHeight)
+		}
+	case "pgup":
+		if len(authors) > 0 {
+			visible := m.summaryAuthorListVisibleRowsForTotal(bodyHeight, len(authors))
+			step := max(visible, 1)
+			m.summaryAuthorCursor = max(0, m.summaryAuthorCursor-step)
+			m.clampSummaryAuthorScroll(len(authors), bodyHeight)
+		}
+	case "pgdown":
+		if len(authors) > 0 {
+			visible := m.summaryAuthorListVisibleRowsForTotal(bodyHeight, len(authors))
+			step := max(visible, 1)
+			m.summaryAuthorCursor = min(len(authors)-1, m.summaryAuthorCursor+step)
+			m.clampSummaryAuthorScroll(len(authors), bodyHeight)
+		}
+	case "g", "home":
+		if len(authors) > 0 {
+			m.summaryAuthorCursor = 0
+			m.clampSummaryAuthorScroll(len(authors), bodyHeight)
+		}
+	case "G", "end":
+		if len(authors) > 0 {
+			m.summaryAuthorCursor = len(authors) - 1
+			m.clampSummaryAuthorScroll(len(authors), bodyHeight)
+		}
 	case "enter":
 		if len(authors) == 0 || m.summaryAuthorCursor < 0 || m.summaryAuthorCursor >= len(authors) {
 			return m, nil

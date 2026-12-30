@@ -1275,4 +1275,214 @@ func TestDetailAndTreeFooterParts_AllBranchesAndRiskModes(t *testing.T) {
 			t.Errorf("unexpected drill color search footer: %q", searchOut)
 		}
 	})
+
+	t.Run("search-active right-pane status retains IgnoreWS and Highlight flags", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			withDiff    bool
+			withBlame   bool
+			showBlame   bool
+			ignoreWS    bool
+			highlightOn bool
+			wantSub     []string
+			forbidSub   []string
+		}{
+			{
+				name:      "diff search IgnoreWS on",
+				withDiff:  true,
+				ignoreWS:  true,
+				wantSub:   []string{"Focus: Diff", "/foo", "IgnoreWS: on"},
+				forbidSub: []string{"Highlight: off"},
+			},
+			{
+				name:      "diff search IgnoreWS off",
+				withDiff:  true,
+				ignoreWS:  false,
+				wantSub:   []string{"Focus: Diff", "/foo"},
+				forbidSub: []string{"IgnoreWS: on", "Highlight: off"},
+			},
+			{
+				name:      "diff search without DiffLoader omits IgnoreWS",
+				withDiff:  false,
+				ignoreWS:  true,
+				wantSub:   []string{"Focus: Diff", "/foo"},
+				forbidSub: []string{"IgnoreWS: on"},
+			},
+			{
+				name:        "blame search Highlight off",
+				withDiff:    true,
+				withBlame:   true,
+				showBlame:   true,
+				ignoreWS:    true,
+				highlightOn: false,
+				wantSub:     []string{"Focus: Blame", "/foo", "Highlight: off"},
+				forbidSub:   []string{"IgnoreWS: on"},
+			},
+			{
+				name:        "blame search Highlight on",
+				withDiff:    true,
+				withBlame:   true,
+				showBlame:   true,
+				highlightOn: true,
+				wantSub:     []string{"Focus: Blame", "/foo"},
+				forbidSub:   []string{"Highlight: off", "IgnoreWS: on"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				opts := diffOpts(tc.withDiff, false)
+				if tc.withBlame {
+					opts.BlameLoader = func(_ context.Context, path string) (model.FileBlame, error) {
+						return model.FileBlame{Path: path}, nil
+					}
+				}
+				app := NewAppModel(buildThresholdTestReport(), opts)
+				moveToFilePath(t, app, "pkg/big.go")
+				app.focus = focusDetail
+				app.showBlame = tc.showBlame
+				app.ignoreWhitespace = tc.ignoreWS
+				app.highlightSameCommit = tc.highlightOn
+				app.detailSearchQuery = "foo"
+
+				status, _ := app.detailFooterParts(tc.withBlame, false)
+				for _, want := range tc.wantSub {
+					if !strings.Contains(status, want) {
+						t.Errorf("status %q missing %q", status, want)
+					}
+				}
+				for _, forbid := range tc.forbidSub {
+					if strings.Contains(status, forbid) {
+						t.Errorf("status %q unexpectedly contains %q", status, forbid)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("main tree-focus footer IgnoreWS status and hint", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			width      int
+			selectDir  bool
+			withDiff   bool
+			withBlame  bool
+			showBlame  bool
+			ignoreWS   bool
+			wantStatus bool
+			wantHint   string
+			forbidHint string
+			checkRow2  bool
+		}{
+			{
+				name:       "diff view loader off wide",
+				width:      180,
+				withDiff:   true,
+				ignoreWS:   false,
+				wantStatus: false,
+				wantHint:   "[w] IgnoreWS",
+				forbidHint: "[w] IgnoreWS:on",
+				checkRow2:  true,
+			},
+			{
+				name:       "diff view loader on wide",
+				width:      180,
+				withDiff:   true,
+				ignoreWS:   true,
+				wantStatus: true,
+				wantHint:   "[w] IgnoreWS:on",
+				checkRow2:  true,
+			},
+			{
+				name:       "diff view loader on width 160 keeps status",
+				width:      160,
+				withDiff:   true,
+				ignoreWS:   true,
+				wantStatus: true,
+				wantHint:   "[w] IgnoreWS:on",
+				checkRow2:  false,
+			},
+			{
+				name:       "no diff loader",
+				width:      180,
+				withDiff:   false,
+				ignoreWS:   true,
+				wantStatus: false,
+				forbidHint: "[w] IgnoreWS",
+				checkRow2:  true,
+			},
+			{
+				name:       "blame view active hides IgnoreWS",
+				width:      180,
+				withDiff:   true,
+				withBlame:  true,
+				showBlame:  true,
+				ignoreWS:   true,
+				wantStatus: false,
+				forbidHint: "[w] IgnoreWS",
+				checkRow2:  true,
+			},
+			{
+				name:       "directory selected hides IgnoreWS",
+				width:      180,
+				selectDir:  true,
+				withDiff:   true,
+				ignoreWS:   true,
+				wantStatus: false,
+				forbidHint: "[w] IgnoreWS",
+				checkRow2:  true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				opts := diffOpts(tc.withDiff, false)
+				if tc.withBlame {
+					opts.BlameLoader = func(_ context.Context, path string) (model.FileBlame, error) {
+						return model.FileBlame{Path: path}, nil
+					}
+				}
+				app := NewAppModel(buildThresholdTestReport(), opts)
+				app.width = tc.width
+				app.height = 24
+				app.focus = focusTree
+				if tc.selectDir {
+					app.cursor = 0
+				} else {
+					moveToFilePath(t, app, "pkg/big.go")
+				}
+				app.showBlame = tc.showBlame
+				app.ignoreWhitespace = tc.ignoreWS
+
+				status, hints := app.treeFooterParts(tc.withBlame, false)
+				if got := strings.Contains(status, "IgnoreWS: on"); got != tc.wantStatus {
+					t.Errorf("status IgnoreWS: on = %v, want %v; status=%q", got, tc.wantStatus, status)
+				}
+				joined := joinHints(hints)
+				if tc.wantHint != "" && !strings.Contains(joined, tc.wantHint) {
+					t.Errorf("hints missing %q: %q", tc.wantHint, joined)
+				}
+				if tc.forbidHint != "" && strings.Contains(joined, tc.forbidHint) {
+					t.Errorf("hints unexpectedly contain %q: %q", tc.forbidHint, joined)
+				}
+
+				rendered := app.renderFooter()
+				rows := strings.Split(rendered, "\n")
+				if len(rows) != 2 {
+					t.Fatalf("expected 2 rendered footer rows, got %d: %q", len(rows), rendered)
+				}
+				if got := strings.Contains(rows[0], "IgnoreWS: on"); got != tc.wantStatus {
+					t.Errorf("rendered row1 IgnoreWS: on = %v, want %v; row1=%q", got, tc.wantStatus, rows[0])
+				}
+				if tc.checkRow2 {
+					if tc.wantHint != "" && !strings.Contains(rows[1], tc.wantHint) {
+						t.Errorf("rendered row2 missing %q at width %d: %q", tc.wantHint, tc.width, rows[1])
+					}
+					if tc.forbidHint != "" && strings.Contains(rows[1], tc.forbidHint) {
+						t.Errorf("rendered row2 unexpectedly contains %q: %q", tc.forbidHint, rows[1])
+					}
+				}
+			})
+		}
+	})
 }

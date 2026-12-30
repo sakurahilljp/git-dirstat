@@ -599,9 +599,11 @@ func (m *AppModel) updateTreeFocus(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.sortIndex = (m.sortIndex + 1) % len(m.sortFields)
 		m.opts.SortField = m.sortFields[m.sortIndex]
 		if m.report != nil {
-			m.resortTree(m.report.Root)
+			m.resortTreePreservingCursor()
+		} else {
+			m.rebuildVisibleNodes()
+			m.adjustScroll()
 		}
-		m.rebuildVisibleNodes()
 		return m, m.onSelectionChanged()
 
 	case "p":

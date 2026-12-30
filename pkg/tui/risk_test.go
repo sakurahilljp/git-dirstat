@@ -1671,3 +1671,126 @@ func TestAppModel_RenderDirectoryRiskFileRowStatColors(t *testing.T) {
 		})
 	}
 }
+
+func TestSortTreeChildrenWithRisk_DuplicateNamesStrictWeakOrdering(t *testing.T) {
+	fields := []string{
+		model.SortPath,
+		model.SortFiles,
+		model.SortDeleted,
+		model.SortNet,
+		model.SortPercent,
+		model.SortRisk,
+		model.SortCommits,
+		model.SortAdded,
+	}
+	equalRisk := func(*model.TreeNode) (model.NodeRisk, bool) {
+		return model.NodeRisk{
+			Score:     5,
+			Level:     model.RiskMedium,
+			HighFiles: 1,
+			Commits:   4,
+			Authors:   2,
+		}, true
+	}
+	pathsOf := func(nodes []*model.TreeNode) string {
+		out := make([]string, len(nodes))
+		for i, n := range nodes {
+			out[i] = n.Path
+		}
+		return strings.Join(out, ",")
+	}
+
+	for _, field := range fields {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_reverse_%t", field, reverse), func(t *testing.T) {
+				// All fields compared by sortTreeChildrenWithRisk tie within dirs and within files;
+				// Path distinguishes elements. If comparator violated strict weak ordering by returning
+				// true on ties when reverse=true, insertion sort swaps elements in this small slice.
+				nodes := []*model.TreeNode{
+					{Name: "dup.go", Path: "p1/dup.go", IsDir: false, Files: 1, Added: 5, Deleted: 5, Net: 0},
+					{Name: "dup/", Path: "d1/", IsDir: true, Files: 1, Added: 5, Deleted: 5, Net: 0},
+					{Name: "dup.go", Path: "p2/dup.go", IsDir: false, Files: 1, Added: 5, Deleted: 5, Net: 0},
+					{Name: "dup/", Path: "d2/", IsDir: true, Files: 1, Added: 5, Deleted: 5, Net: 0},
+					{Name: "dup.go", Path: "p3/dup.go", IsDir: false, Files: 1, Added: 5, Deleted: 5, Net: 0},
+				}
+				sortTreeChildrenWithRisk(nodes, field, reverse, equalRisk)
+				if got, want := pathsOf(nodes), "d1/,d2/,p1/dup.go,p2/dup.go,p3/dup.go"; got != want {
+					t.Errorf("sortTreeChildrenWithRisk(%s, reverse=%t) = %q, want %q", field, reverse, got, want)
+				}
+
+				// Large tied slice (64 items) must not panic or lose elements.
+				big := make([]*model.TreeNode, 64)
+				seen := make(map[string]bool, 64)
+				for i := range big {
+					p := fmt.Sprintf("dir%02d/dup.go", i)
+					big[i] = &model.TreeNode{Name: "dup.go", Path: p, IsDir: false, Files: 1, Added: 5, Deleted: 5, Net: 0}
+					seen[p] = true
+				}
+				sortTreeChildrenWithRisk(big, field, reverse, equalRisk)
+				for _, n := range big {
+					delete(seen, n.Path)
+				}
+				if len(seen) != 0 {
+					t.Errorf("big slice lost paths: %v", seen)
+				}
+			})
+		}
+	}
+}
+
+func TestAppModel_SortFileDiffsForDetail_DuplicatePathsStrictWeakOrdering(t *testing.T) {
+	riskRep := model.RiskReport{
+		Files: map[string]model.NodeRisk{
+			"dup.go": {Score: 5, Level: model.RiskMedium, Commits: 4, Authors: 2},
+		},
+	}
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		RiskLoader: func(_ context.Context) (model.RiskReport, error) {
+			return riskRep, nil
+		},
+	})
+	app.riskMode = riskModeBadge
+	app.riskReport = &riskRep
+
+	addedOf := func(diffs []model.FileDiff) string {
+		out := make([]string, len(diffs))
+		for i, d := range diffs {
+			out[i] = fmt.Sprintf("%d", d.Added)
+		}
+		return strings.Join(out, ",")
+	}
+
+	for _, field := range []string{model.SortRisk, model.SortCommits} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_reverse_%t", field, reverse), func(t *testing.T) {
+				app.opts.SortField = field
+				app.opts.Reverse = reverse
+				// Equal Path, risk metrics, and Added+Deleted=4; Added distinguishes elements.
+				diffs := []model.FileDiff{
+					{Path: "dup.go", Added: 3, Deleted: 1},
+					{Path: "dup.go", Added: 2, Deleted: 2},
+					{Path: "dup.go", Added: 1, Deleted: 3},
+				}
+				app.sortFileDiffsForDetail(diffs)
+				if got, want := addedOf(diffs), "3,2,1"; got != want {
+					t.Errorf("sortFileDiffsForDetail(%s, reverse=%t) added order = %q, want %q",
+						field, reverse, got, want)
+				}
+
+				big := make([]model.FileDiff, 64)
+				for i := range big {
+					big[i] = model.FileDiff{Path: "dup.go", Added: i, Deleted: 64 - i}
+				}
+				app.sortFileDiffsForDetail(big)
+				sum := 0
+				for _, d := range big {
+					sum += d.Added
+				}
+				if sum != 64*63/2 {
+					t.Errorf("big duplicate diffs corrupted: sum(Added)=%d, want %d", sum, 64*63/2)
+				}
+			})
+		}
+	}
+}

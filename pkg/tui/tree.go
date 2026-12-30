@@ -428,32 +428,44 @@ func sortTreeChildrenWithRisk(nodes []*model.TreeNode, sortField string, reverse
 		var cmp bool
 		switch sortField {
 		case model.SortPath:
-			cmp = a.Name < b.Name
+			if a.Name != b.Name {
+				cmp = a.Name < b.Name
+			} else {
+				return false
+			}
 		case model.SortFiles:
 			if a.Files != b.Files {
 				cmp = a.Files > b.Files
-			} else {
+			} else if a.Name != b.Name {
 				cmp = a.Name < b.Name
+			} else {
+				return false
 			}
 		case model.SortDeleted:
 			if a.Deleted != b.Deleted {
 				cmp = a.Deleted > b.Deleted
-			} else {
+			} else if a.Name != b.Name {
 				cmp = a.Name < b.Name
+			} else {
+				return false
 			}
 		case model.SortNet:
 			if a.Net != b.Net {
 				cmp = a.Net > b.Net
-			} else {
+			} else if a.Name != b.Name {
 				cmp = a.Name < b.Name
+			} else {
+				return false
 			}
 		case model.SortPercent:
 			aChanges := a.Added + a.Deleted
 			bChanges := b.Added + b.Deleted
 			if aChanges != bChanges {
 				cmp = aChanges > bChanges
-			} else {
+			} else if a.Name != b.Name {
 				cmp = a.Name < b.Name
+			} else {
+				return false
 			}
 		case model.SortRisk:
 			ra, rb := getRisk(a), getRisk(b)
@@ -467,8 +479,10 @@ func sortTreeChildrenWithRisk(nodes []*model.TreeNode, sortField string, reverse
 				cmp = ra.Commits > rb.Commits
 			} else if aChanges, bChanges := a.Added+a.Deleted, b.Added+b.Deleted; aChanges != bChanges {
 				cmp = aChanges > bChanges
-			} else {
+			} else if a.Name != b.Name {
 				cmp = a.Name < b.Name
+			} else {
+				return false
 			}
 		case model.SortCommits:
 			ra, rb := getRisk(a), getRisk(b)
@@ -478,16 +492,20 @@ func sortTreeChildrenWithRisk(nodes []*model.TreeNode, sortField string, reverse
 				cmp = ra.Authors > rb.Authors
 			} else if ra.Score != rb.Score {
 				cmp = ra.Score > rb.Score
-			} else {
+			} else if a.Name != b.Name {
 				cmp = a.Name < b.Name
+			} else {
+				return false
 			}
 		case model.SortAdded:
 			fallthrough
 		default:
 			if a.Added != b.Added {
 				cmp = a.Added > b.Added
-			} else {
+			} else if a.Name != b.Name {
 				cmp = a.Name < b.Name
+			} else {
+				return false
 			}
 		}
 		if reverse {

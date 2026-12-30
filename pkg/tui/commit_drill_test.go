@@ -2274,3 +2274,208 @@ func TestCommitDrill_ScrollOffsetClampsOnHeightGrowth(t *testing.T) {
 		t.Errorf("after height growth to 50: drill.scrollOffset=%d, want 0", app.drill.scrollOffset)
 	}
 }
+
+func TestCommitDrill_SyncDrillLayoutClampsViewportYOffsetOnHeightGrowth(t *testing.T) {
+	hash := strings.Repeat("f", 40)
+	var diff strings.Builder
+	diff.WriteString("@@ -1,1 +1,60 @@\n")
+	for i := 1; i <= 60; i++ {
+		fmt.Fprintf(&diff, "+drill line %02d\n", i)
+	}
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, false, 1, false), nil
+		},
+		CommitPatchLoader: func(_ context.Context, _, path string, _ bool) (model.FilePatch, error) {
+			return model.FilePatch{Path: path, Diff: diff.String()}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 14})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	moveDrillToPath(t, app, "pkg/add.go")
+
+	totalLines := app.drill.detailViewport.TotalLineCount()
+	if totalLines <= 40 {
+		t.Fatalf("expected >40 rendered drill diff lines, got %d", totalLines)
+	}
+
+	app.drill.detailCursor = len(app.drill.detailLines) - 1
+	app.drill.detailViewport.SetYOffset(totalLines)
+	initialYOffset := app.drill.detailViewport.YOffset
+	wantInitial := totalLines - app.drill.detailViewport.Height
+	if initialYOffset != wantInitial || initialYOffset <= 0 {
+		t.Fatalf("initial drill YOffset = %d, want %d (>0)", initialYOffset, wantInitial)
+	}
+
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	wantMid := max(0, totalLines-app.drill.detailViewport.Height)
+	if app.drill.detailViewport.YOffset != wantMid {
+		t.Errorf("after drill height growth to 40: YOffset = %d, want %d (total=%d height=%d)",
+			app.drill.detailViewport.YOffset, wantMid, totalLines, app.drill.detailViewport.Height)
+	}
+	if app.drill.detailViewport.YOffset >= initialYOffset || app.drill.detailViewport.YOffset <= 0 {
+		t.Errorf("expected drill YOffset to strictly decrease yet stay > 0: initial=%d got=%d",
+			initialYOffset, app.drill.detailViewport.YOffset)
+	}
+
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 100})
+	if app.drill.detailViewport.YOffset != 0 {
+		t.Errorf("after drill height growth to 100: YOffset = %d, want 0", app.drill.detailViewport.YOffset)
+	}
+}
+
+func TestCommitDrill_SyncDrillLayoutClearsSearchPendingJumpOnShrink(t *testing.T) {
+	hash := strings.Repeat("a", 40)
+	app := NewAppModel(createTestTreeReport(), Options{
+		NoColor: true,
+		CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
+			return makeDrillReport(h, false, 1, false), nil
+		},
+		CommitPatchLoader: func(_ context.Context, _, path string, _ bool) (model.FilePatch, error) {
+			return model.FilePatch{Path: path, Diff: "@@ -1,1 +1,2 @@\n+foo\n+bar\n"}, nil
+		},
+	})
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	runCmdLoop(app, app.enterCommitDrilldown(hash))
+	moveDrillToPath(t, app, "pkg/add.go")
+
+	d := app.drill
+	d.focus = focusDetail
+	d.isSearching = true
+	d.searchQuery = "foo"
+	d.searchInput.SetValue("foo")
+	d.searchPrevQuery = "prev"
+	d.searchPrevCursor = 2
+	d.searchAnchorCursor = 1
+	d.searchPendingJump = true
+
+	// Shrink below minTwoPaneWidth (80) while searching in detail focus.
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 79, Height: 30})
+	if d.focus != focusTree {
+		t.Errorf("focus = %v, want focusTree", d.focus)
+	}
+	if d.isSearching {
+		t.Errorf("expected isSearching=false after shrink below minTwoPaneWidth")
+	}
+	if d.searchPendingJump {
+		t.Errorf("expected searchPendingJump=false after shrink below minTwoPaneWidth")
+	}
+	if d.searchQuery != "prev" || d.searchPrevQuery != "" || d.searchPrevCursor != 0 || d.searchAnchorCursor != 0 {
+		t.Errorf("unexpected restored search state: query=%q prev=%q prevCursor=%d anchor=%d",
+			d.searchQuery, d.searchPrevQuery, d.searchPrevCursor, d.searchAnchorCursor)
+	}
+
+	// Widening back must keep searchPendingJump cleared.
+	_, _ = app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	if d.searchPendingJump {
+		t.Errorf("expected searchPendingJump to remain false after widening back")
+	}
+}
+
+func TestCommitDrill_FilesFooterIgnoreWS(t *testing.T) {
+	hash := strings.Repeat("b", 40)
+	cases := []struct {
+		name       string
+		width      int
+		withLoader bool
+		ignoreWS   bool
+		wantStatus bool
+		wantHint   string
+		forbidHint string
+	}{
+		{
+			name:       "toggleable off wide",
+			width:      160,
+			withLoader: true,
+			ignoreWS:   false,
+			wantStatus: false,
+			wantHint:   "[w] IgnoreWS",
+			forbidHint: "[w] IgnoreWS:on",
+		},
+		{
+			name:       "toggleable on wide",
+			width:      160,
+			withLoader: true,
+			ignoreWS:   true,
+			wantStatus: true,
+			wantHint:   "[w] IgnoreWS:on",
+		},
+		{
+			name:       "not toggleable hides status and hint",
+			width:      160,
+			withLoader: false,
+			ignoreWS:   true,
+			wantStatus: false,
+			forbidHint: "[w] IgnoreWS",
+		},
+		{
+			name:       "toggleable on narrow keeps status badge",
+			width:      80,
+			withLoader: true,
+			ignoreWS:   true,
+			wantStatus: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{
+				NoColor: true,
+				CommitFilesLoader: func(_ context.Context, h string) (model.CommitFilesReport, error) {
+					return makeDrillReport(h, false, 1, false), nil
+				},
+			}
+			if tc.withLoader {
+				opts.CommitPatchLoader = func(_ context.Context, _, path string, _ bool) (model.FilePatch, error) {
+					return model.FilePatch{Path: path, Diff: "@@ -1 +1 @@\n-a\n+b\n"}, nil
+				}
+			}
+			app := NewAppModel(createTestTreeReport(), opts)
+			_, _ = app.Update(tea.WindowSizeMsg{Width: tc.width, Height: 24})
+			runCmdLoop(app, app.enterCommitDrilldown(hash))
+			app.drill.focus = focusTree
+			app.drill.ignoreWhitespace = tc.ignoreWS
+
+			// On root directory node, w is a no-op so footer hides IgnoreWS badge and hint.
+			if dirOut := app.renderDrillFooter(); strings.Contains(dirOut, "IgnoreWS") {
+				t.Errorf("expected root dir Commit Files footer to omit IgnoreWS, got %q", dirOut)
+			}
+
+			// Move cursor to the first file node so diff/IgnoreWS is active.
+			for i, fn := range app.drill.visibleNodes {
+				if fn.node != nil && !fn.node.IsDir {
+					app.drill.cursor = i
+					break
+				}
+			}
+
+			out := app.renderDrillFooter()
+			rows := strings.Split(out, "\n")
+			if len(rows) != 2 {
+				t.Fatalf("expected 2 footer rows, got %d: %q", len(rows), out)
+			}
+			hasStatus := strings.Contains(rows[0], "IgnoreWS: on")
+			if hasStatus != tc.wantStatus {
+				t.Errorf("row1 IgnoreWS: on = %v, want %v; row1=%q", hasStatus, tc.wantStatus, rows[0])
+			}
+			if tc.wantHint != "" && !strings.Contains(rows[1], tc.wantHint) {
+				t.Errorf("row2 missing %q: %q", tc.wantHint, rows[1])
+			}
+			if tc.forbidHint != "" && strings.Contains(rows[1], tc.forbidHint) {
+				t.Errorf("row2 unexpectedly contains %q: %q", tc.forbidHint, rows[1])
+			}
+
+			// In Detail focus with active search, IgnoreWS: on must stay visible when effective.
+			if tc.withLoader && tc.ignoreWS {
+				app.drill.focus = focusDetail
+				app.drill.searchQuery = "a"
+				searchOut := app.renderDrillFooter()
+				searchRows := strings.Split(searchOut, "\n")
+				if !strings.Contains(searchRows[0], "IgnoreWS: on") {
+					t.Errorf("drill search row1 missing IgnoreWS: on: %q", searchRows[0])
+				}
+			}
+		})
+	}
+}
