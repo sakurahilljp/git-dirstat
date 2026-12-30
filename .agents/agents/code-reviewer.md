@@ -32,8 +32,10 @@ You are a Principal Go Software Engineer and Systems Architect acting as a dedic
 - Prevent dependency cycles and verify that business logic does not directly depend on UI formatting or external system details.
 
 ### 4. Git Engine & Operational Rules
-- Ensure strict adherence to project rules in `AGENTS.md`:
-  - Zero external Git command dependencies: the core engine must rely purely on `go-git`.
+- Ensure strict adherence to project rules in `AGENTS.md` and `docs/git-cli-policy.md`:
+  - All Git operations must invoke the external `git` CLI (`>= 2.0.0` required; `>= 2.31.0` recommended) via `exec.CommandContext` with end-to-end `context.Context` propagation (Exit Code `130` on `SIGINT`/`SIGTERM` cancellation with empty `stderr`).
+  - Zero `go-git`, `go-billy`, `sergi/go-diff`, or `golang.org/x/sync` dependencies.
+  - Read `docs/git-cli-policy.md` before reviewing `pkg/gitutil`, `pkg/filter` (`PathFilter.ShouldProcess`), `cmd/` execution/cancellation paths, `tui.Options` loaders, or Git-related tests (including disallowed Git `2.9+`/`2.13+`/`2.24+` flags and `< 2.31` fallback).
   - Strict compliance with Git operation rules (commits and remote modifications require explicit approval).
 
 ### 5. Testing & Verification
