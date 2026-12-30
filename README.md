@@ -413,6 +413,7 @@ All error messages are written to standard error (`stderr`).
 - [Software Design Document](docs/software-design.md) ([日本語版](docs/software-design.ja.md)): Architectural design, package structure, and data flow.
 - [TUI Risk Scoring Guide](docs/tui-risk-guide.md): Risk scoring criteria, thresholds, history window, and directory rollup rules for the interactive TUI (Japanese).
 - [Known Issues](docs/known-issues.md): Known `git` CLI engine behaviors (e.g. binary mode-only WT preview, pre-1973 `approxidate`) and history of resolved `go-git v5` issues (`loose-*.pack`, symlinked CWD, `relativeworktrees`, `--workers`).
+- [Release Notes](RELEASE_NOTES.md) ([日本語版](RELEASE_NOTES.ja.md)): User-facing release summaries, highlights, and upgrade notes (`v0.12.0` onward).
 - [Changelog](CHANGELOG.md): History of notable changes.
 
 ---

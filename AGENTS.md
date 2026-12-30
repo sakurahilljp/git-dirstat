@@ -56,3 +56,4 @@ All AI agents and automated tools must strictly adhere to the following Git oper
 - **Formatting**: Preserve formatting with `go fmt` and ensure static checks pass cleanly.
 - **Documentation**:
   - Keep [README.md](README.md), [CHANGELOG.md](CHANGELOG.md), and [docs/](docs/) up to date with user-facing and architectural changes.
+  - On each release, update both [RELEASE_NOTES.md](RELEASE_NOTES.md) and [RELEASE_NOTES.ja.md](RELEASE_NOTES.ja.md) alongside [CHANGELOG.md](CHANGELOG.md): prepend the released version (no `[Unreleased]` section), write from a CLI/TUI user perspective (highlights, new features, improvements/fixes, breaking changes/requirements, brief usage/keybinding examples), and link to the corresponding [CHANGELOG.md](CHANGELOG.md) entry for Go API or internal implementation details.
