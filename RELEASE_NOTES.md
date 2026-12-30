@@ -7,6 +7,27 @@ User-facing release notes for **git-dirstat**, written from the perspective of C
 
 ---
 
+## v0.13.0 (2026-12-30)
+
+A stability, accuracy, and polish release addressing pre-release code audit findings across the CLI, core engine, and interactive TUI, plus full documentation alignment.
+
+### Improvements & Fixes (TUI)
+- **Scrollable, terminal-bounded Help modal (`?`)**: Fits cleanly inside `80×24` and `100×30` terminals with vertical scrolling (`j`/`k`/`↑`/`↓`/`u`/`d`/`PgUp`/`PgDn`/`g`/`G`, reset on `?`, `Esc`, or tab switch) and a compact unframed layout on tiny terminals (`< 21×13`).
+- **Dynamic column widths in Summary modal (`S`)**: `1 Overview` (`Domain Balance` and `Top Directories`) now adapts `Files`, `Added`, `Deleted`, and `Percent` widths to large counts without truncation, shrinking the inline bar only when needed.
+- **Expanded scrolling in Summary `2 Authors` tab**: Supports half-page (`u`/`d`/`Ctrl+u`/`Ctrl+d`), full-page (`PgUp`/`PgDn`), and top/bottom (`g`/`G`/`Home`/`End`) movement scaled to the actual visible author rows.
+- **Safer terminal rendering & scroll handling**: Hardens ANSI/control-character sanitization across Diff, Blame, and Commit Drill-down error/message paths; prevents blank Directory Tree panes after filtering or terminal height growth; keeps Blame scroll position when switching away from an in-flight Diff load; preserves the selected item path on `s` sort; and clamps 1-pane widths and viewport offsets cleanly on resize.
+- **Consistent status bars and footer hints**: Retains `IgnoreWS: on` / `Highlight: off` during right-pane search (main and commit drill-down), and displays `IgnoreWS: on` and `[w] IgnoreWS` on file rows in Tree / `Commit Files` footers when toggleable.
+
+### Improvements & Fixes (CLI & Core)
+- **Accurate Risk & Log results**: Zero-line changed files (binary, empty added/deleted, mode-only) are no longer dropped from Risk mode (`c`) or `2 Authors` rollups; Detailed Log and Commit List stats now isolate user Git diff/submodule configs.
+- **Single-read `--exclude-from` support for `git-dirstat -i`**: Validates arguments once so process substitution (e.g., `--exclude-from <(printf 'vendor/\n')`) works reliably.
+- **Cleaner formatting & error handling**: Empty `churn` reports show `0.0%` instead of `100.0%` (binary-only commits keep `100.0%`); Markdown tables escape `|` and strip backticks in paths; table formatters propagate write errors and align non-ASCII directory names by rune count; malformed flag syntax (`---bad`) and mixed ranges (`a..b...c`) exit with code `2`; overflowing relative `--since`/`--until` dates fail validation cleanly; bare repositories skip `.git-dirstat-ignore`; ignore files support lines up to 1 MiB; and non-empty-repo `HEAD` resolution errors are distinguished from empty repositories.
+- **Documentation**: Added user-facing [RELEASE_NOTES.md](RELEASE_NOTES.md) / [RELEASE_NOTES.ja.md](RELEASE_NOTES.ja.md) and synchronized `README.md`, specifications, design docs, and user guides with the current implementation.
+
+For implementation details, see [CHANGELOG.md](CHANGELOG.md#0130---2026-12-30).
+
+---
+
 ## v0.12.7 (2026-12-28)
 
 TUI Commit List mode (`C`) can now browse beyond the initial 100 commits on demand.

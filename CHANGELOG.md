@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-30
+
 ### Fixed
 - Computed dynamic `Files`, `Added`, `Deleted`, and `Percent` column widths in the TUI Release Summary Dashboard (`S`) `1 Overview` tab (`Domain Balance` and `Top Directories`) so large counts stay aligned without overflowing fixed widths, shrinking the `Domain Balance` inline bar width when needed to fit `innerWidth`.
 - Preserved zero-line changed files (binary, empty added/deleted, mode-only) and clamped negative line counts to `0` in `gitutil.RiskProvider` (`normalizeRiskFileChanges`), preventing silent omission from Risk mode (`c`) and Summary modal `2 Authors` rollups.
@@ -16,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hardened TUI ANSI/control-character sanitization (`sanitizeDiffLine`) to trim trailing `\r`, replace embedded `\r` with a space, and strip OSC/DCS/SOS/PM/APC, CSI, charset/2-byte ESC, bare `\x1b`, C0 (except `\t`/`\n`), DEL, and C1 controls (including raw bytes `0x80`–`0x9f`), and applied `sanitizeBlameField` to error, empty-diff/blame, and truncated-message paths in Diff, Blame, and Commit Drill-down views.
 - Clamped `scrollOffset` to `[0, max(0, len(visibleNodes)-visibleRows)]` in both Directory Tree (`adjustScroll`, invoked at the end of `rebuildVisibleNodes`) and Commit Drill-down (`drillAdjustScroll`), preventing blank Tree panes after filtering or terminal height growth.
 - Guarded `handleDiffLoaded` while Blame mode is active and canceled in-flight diff loads on entering Blame (`setBlameMode`), preventing late diff responses from resetting Blame scroll position.
+- Fixed CLI/formatter/aggregator/filter/gitutil edge cases: `churn` `TOTAL` row outputs `0.0%` / `**0.0%**` on empty reports (preserving `100.0%` for binary-only commits), Markdown path cells strip backticks and escape `|`, `table`/`churn_table`/`churn_markdown` propagate `io.Writer` errors, `table`/`churn_table` measure `dir` width by rune count with a `graphWidth >= 5` floor, `parseDate` checks `strconv.Atoi` and `time.Duration` overflow, `signals.go` splits long added lines on UTF-8 rune boundaries, `main.go` maps `"bad flag syntax"` to Exit Code `2`, bare repositories skip `<gitDir>/.git-dirstat-ignore`, `SortPercent` in `churn` compares exact `Churn`, `OpenRepository` distinguishes non-empty-repo `HEAD^{commit}` failures from empty repos, `LoadPatternsFromFile` raises scanner buffer limit to 1 MiB, and mixed range notation (`a..b...c`, `a...b..c`) exits with code `2`.
+- Fixed TUI layout, sorting, footer, and Summary modal polish issues: clamped 1-pane `leftWidth >= 1` and matched `max(1, leftWidth-4)` padding width in `renderMainPanes` / `renderDrillMainPanes`, clamped `detailViewport.YOffset` after `refresh*DetailViewport(false)` on height/width growth in `syncDetailLayout` / `syncDrillLayout`, fixed strict weak ordering (`less(a, a) == false`) when `reverse == true` in `sortTreeChildrenWithRisk` / `sortFileDiffsForDetail`, retained `IgnoreWS: on` / `Highlight: off` during right-pane search (main and drill-down), displayed `IgnoreWS: on` and `[w] IgnoreWS` on file rows in Tree/Commit Files footers, cleared `d.searchPendingJump` on narrow shrink in `syncDrillLayout`, preserved cursor path on Tree `s` sort via `resortTreePreservingCursor()`, and added `u`/`d`/`ctrl+u`/`ctrl+d`/`pgup`/`pgdown`/`g`/`home`/`G`/`end` scrolling (stepping by visible author rows) to the Summary modal `2 Authors` tab.
+
+### Changed
+- Added user-facing `RELEASE_NOTES.md` and `RELEASE_NOTES.ja.md`, restructured `AGENTS.md` with standalone `docs/git-cli-policy.md`, and synchronized specifications, software design docs (EN/JA), guides, `README.md`, `roadmap.md`, and `known-issues.md` with the current implementation.
 
 ## [0.12.7] - 2026-12-28
 
