@@ -47,7 +47,8 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 		if strings.Contains(errMsg, "unknown flag") ||
 			strings.Contains(errMsg, "unknown shorthand flag") ||
 			strings.Contains(errMsg, "flag needs an argument") ||
-			strings.Contains(errMsg, "invalid argument") {
+			strings.Contains(errMsg, "invalid argument") ||
+			strings.Contains(errMsg, "bad flag syntax") {
 			return 2
 		}
 

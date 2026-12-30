@@ -41,6 +41,17 @@ func TestRun_ExitCodesAndCancellation(t *testing.T) {
 		}
 	})
 
+	t.Run("bad flag syntax returns 2", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := run(context.Background(), []string{"---bad"}, &stderr)
+		if code != 2 {
+			t.Errorf("got exit code %d, want 2 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "bad flag syntax") {
+			t.Errorf("expected bad flag syntax message in stderr, got %q", stderr.String())
+		}
+	})
+
 	t.Run("invalid input ExitCodeError returns 2", func(t *testing.T) {
 		var stderr bytes.Buffer
 		code := run(context.Background(), []string{"--depth", "0"}, &stderr)

@@ -2,9 +2,11 @@ package formatter
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
 )
@@ -134,5 +136,74 @@ func TestTableFormatter_Colors(t *testing.T) {
 	err = f2.Format(&buf, rep)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestTableFormatter_WriteError(t *testing.T) {
+	rep := sampleReport()
+	tf := NewTableFormatterWithOptions(true, true, true)
+
+	if err := tf.Format(&errWriter{}, rep); err == nil {
+		t.Error("TableFormatter: expected error from errWriter, got nil")
+	}
+
+	sentinel := errors.New("table write boom")
+	// target(1), header(2), top sep(3), 4 data rows(4..7), bottom sep(8), total(9)
+	for failAt := 1; failAt <= 9; failAt++ {
+		w := &failOnWrite{failAt: failAt, err: sentinel}
+		if err := tf.Format(w, rep); !errors.Is(err, sentinel) {
+			t.Errorf("failAt=%d: got err=%v, want %v", failAt, err, sentinel)
+		}
+	}
+}
+
+func TestTableFormatter_MultibyteDirectoryAlignment(t *testing.T) {
+	rep := &model.Report{
+		Target: ".",
+		Depth:  1,
+		Summary: model.Summary{
+			TotalFiles:   3,
+			TotalAdded:   30,
+			TotalDeleted: 10,
+			Net:          20,
+		},
+		Entries: []model.Entry{
+			{Path: "日本語ディレクトリ/", Files: 1, Added: 10, Deleted: 0, Net: 10, Percent: 25.0},
+			{Path: "café/", Files: 1, Added: 10, Deleted: 5, Net: 5, Percent: 37.5},
+			{Path: "日本語/", Files: 1, Added: 10, Deleted: 5, Net: 5, Percent: 37.5},
+		},
+	}
+
+	tf := NewTableFormatterWithOptions(true, true, false)
+	var buf bytes.Buffer
+	if err := tf.Format(&buf, rep); err != nil {
+		t.Fatalf("Format failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	// target(0), blank(1), header(2), sep(3), 3 rows(4..6), sep(7), total(8) = 9 lines
+	if len(lines) != 9 {
+		t.Fatalf("expected 9 lines, got %d:\n%s", len(lines), buf.String())
+	}
+
+	header := lines[2]
+	filesByteIdx := strings.Index(header, "Files")
+	wantDirFieldEnd := utf8.RuneCountInString(header[:filesByteIdx])
+	wantFilesEnd := wantDirFieldEnd + len("Files")
+	for _, idx := range []int{4, 5, 6, 8} {
+		line := lines[idx]
+		firstSpaceAfterDir := strings.Index(line, " ")
+		trimmedRest := strings.TrimLeft(line[firstSpaceAfterDir:], " ")
+		secondColStart := len(line) - len(trimmedRest)
+		secondColEnd := secondColStart + strings.Index(line[secondColStart:], " ")
+		gotRuneEnd := utf8.RuneCountInString(line[:secondColEnd])
+		if gotRuneEnd != wantFilesEnd {
+			t.Errorf("line %d (%q): Files column ends at rune %d, want %d\n%s",
+				idx, line, gotRuneEnd, wantFilesEnd, buf.String())
+		}
+		if gotDirLen := utf8.RuneCountInString(line[:firstSpaceAfterDir]); gotDirLen > wantDirFieldEnd-1 {
+			t.Errorf("line %d (%q): directory rune length %d exceeds dirWidth %d\n%s",
+				idx, line, gotDirLen, wantDirFieldEnd-1, buf.String())
+		}
 	}
 }

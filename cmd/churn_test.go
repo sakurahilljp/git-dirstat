@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +141,55 @@ func TestParseDateExtended(t *testing.T) {
 			}
 			if !tt.isError && err != nil {
 				t.Errorf("unexpected error for %q: %v", tt.input, err)
+			}
+		})
+	}
+}
+
+func TestParseDate_RelativeOverflowAndBounds(t *testing.T) {
+	overflowCases := []string{
+		"300 years ago",
+		"293 years ago",
+		"9999999999999999999999 days ago",
+		strconv.FormatInt(math.MaxInt64/int64(time.Hour)+1, 10) + " hours ago",
+		strconv.FormatInt(math.MaxInt64/int64(24*time.Hour)+1, 10) + " days ago",
+		strconv.FormatInt(math.MaxInt64/int64(7*24*time.Hour)+1, 10) + " weeks ago",
+		strconv.FormatInt(math.MaxInt64/int64(30*24*time.Hour)+1, 10) + " months ago",
+		strconv.FormatInt(math.MaxInt64/int64(365*24*time.Hour)+1, 10) + " years ago",
+	}
+	for _, input := range overflowCases {
+		t.Run("overflow_"+input, func(t *testing.T) {
+			got, err := parseDate(input)
+			if err == nil {
+				t.Fatalf("parseDate(%q) succeeded with %v, want out-of-range error", input, got)
+			}
+			if !strings.Contains(err.Error(), "relative date value out of range") {
+				t.Errorf("parseDate(%q) error = %q, want substring %q", input, err.Error(), "relative date value out of range")
+			}
+		})
+	}
+
+	validCases := []struct {
+		input string
+		dur   time.Duration
+	}{
+		{"2 hours ago", 2 * time.Hour},
+		{"7 days ago", 7 * 24 * time.Hour},
+		{"292 years ago", 292 * 365 * 24 * time.Hour},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.input, func(t *testing.T) {
+			before := time.Now().Add(-tc.dur)
+			got, err := parseDate(tc.input)
+			after := time.Now().Add(-tc.dur)
+			if err != nil {
+				t.Fatalf("parseDate(%q) unexpected error: %v", tc.input, err)
+			}
+			if got == nil {
+				t.Fatalf("parseDate(%q) returned nil time", tc.input)
+			}
+			if got.Before(before.Add(-time.Second)) || got.After(after.Add(time.Second)) {
+				t.Errorf("parseDate(%q) = %v, want between %v and %v", tc.input, *got, before, after)
 			}
 		})
 	}

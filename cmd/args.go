@@ -234,6 +234,9 @@ func parseCommitArgs(args []string) (*model.CommitOptions, error) {
 			}
 			c1 := parts[0]
 			c2 := parts[1]
+			if strings.Contains(c1, "..") || strings.Contains(c2, "..") {
+				return nil, model.NewInputError("malformed range notation: %q", rangeArg)
+			}
 			if c1 == "" {
 				c1 = "HEAD"
 			}

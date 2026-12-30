@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -643,6 +644,148 @@ func TestRootCommand_InteractiveValidationAndDelegation(t *testing.T) {
 		var exitErr *model.ExitCodeError
 		if errors.As(err, &exitErr) {
 			t.Fatalf("expected raw context.DeadlineExceeded, got ExitCodeError: %v", err)
+		}
+	})
+}
+
+func runIsolatedGitForCmdTest(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git executable not available in PATH")
+	}
+	fullArgs := []string{"--no-pager", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}
+	if dir != "" {
+		fullArgs = append(fullArgs, "-C", dir)
+	}
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.Command("git", fullArgs...)
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GIT_") || strings.HasPrefix(kv, "LC_ALL=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env,
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"LC_MESSAGES=C",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s failed: %v\n%s", strings.Join(args, " "), err, string(out))
+	}
+}
+
+func TestBareRepo_SkipsDefaultIgnoreFile(t *testing.T) {
+	srcDir := t.TempDir()
+	runIsolatedGitForCmdTest(t, "", "init", "-q", srcDir)
+	runIsolatedGitForCmdTest(t, srcDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("line1\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runIsolatedGitForCmdTest(t, srcDir, "add", "a.txt")
+	runIsolatedGitForCmdTest(t, srcDir, "commit", "-q", "-m", "init")
+	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatalf("update a.txt: %v", err)
+	}
+	runIsolatedGitForCmdTest(t, srcDir, "add", "a.txt")
+	runIsolatedGitForCmdTest(t, srcDir, "commit", "-q", "-m", "second")
+
+	bareDir := filepath.Join(t.TempDir(), "repo.git")
+	runIsolatedGitForCmdTest(t, "", "clone", "-q", "--bare", srcDir, bareDir)
+
+	bareIgnore := filepath.Join(bareDir, DefaultIgnoreFileName)
+	if err := os.Mkdir(bareIgnore, 0o000); err != nil {
+		t.Fatalf("mkdir bare ignore dir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(bareIgnore, 0o755)
+	})
+
+	// Sanity check: on a repo with a worktree, an unreadable directory .git-dirstat-ignore
+	// fails with Exit Code 2.
+	wtIgnore := filepath.Join(srcDir, DefaultIgnoreFileName)
+	if err := os.Mkdir(wtIgnore, 0o000); err != nil {
+		t.Fatalf("mkdir worktree ignore dir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(wtIgnore, 0o755)
+	})
+	t.Chdir(srcDir)
+	wtCmd := NewRootCommand()
+	wtCmd.SetOut(&bytes.Buffer{})
+	wtCmd.SetErr(&bytes.Buffer{})
+	wtCmd.SetArgs([]string{"HEAD~1..HEAD"})
+	wtErr := wtCmd.Execute()
+	var wtExitErr *model.ExitCodeError
+	if !errors.As(wtErr, &wtExitErr) || wtExitErr.Code != 2 {
+		t.Fatalf("worktree repo with unreadable %s: got %v, want ExitCodeError(2)", DefaultIgnoreFileName, wtErr)
+	}
+
+	// Switch into the bare repo where HasWorkTree is false.
+	t.Chdir(bareDir)
+
+	t.Run("root commit comparison succeeds", func(t *testing.T) {
+		var outBuf bytes.Buffer
+		c := NewRootCommand()
+		c.SetOut(&outBuf)
+		c.SetErr(&bytes.Buffer{})
+		c.SetArgs([]string{"HEAD~1..HEAD", "--no-color"})
+		if err := c.Execute(); err != nil {
+			t.Fatalf("root HEAD~1..HEAD on bare repo failed: %v", err)
+		}
+		if !strings.Contains(outBuf.String(), "(root files)") {
+			t.Errorf("expected diff output on stdout, got %q", outBuf.String())
+		}
+	})
+
+	t.Run("root default working tree fails with exit code 1 not 2", func(t *testing.T) {
+		c := NewRootCommand()
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		c.SetArgs([]string{})
+		err := c.Execute()
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Fatalf("root working tree on bare repo: got %v, want ExitCodeError(1)", err)
+		}
+	})
+
+	t.Run("churn succeeds on bare repo", func(t *testing.T) {
+		var outBuf bytes.Buffer
+		c := NewRootCommand()
+		c.SetOut(&outBuf)
+		c.SetErr(&bytes.Buffer{})
+		c.SetArgs([]string{"churn", "--no-color"})
+		if err := c.Execute(); err != nil {
+			t.Fatalf("churn on bare repo failed: %v", err)
+		}
+		if !strings.Contains(outBuf.String(), "TOTAL") {
+			t.Errorf("expected churn table output on stdout, got %q", outBuf.String())
+		}
+	})
+
+	t.Run("tui loader skips default ignore file and fails with exit code 1 not 2", func(t *testing.T) {
+		c := NewTUICommand()
+		cfg := &model.Config{
+			CommitOpts:  model.CommitOptions{SpecType: model.CommitSpecWorkingTree},
+			TargetPath:  ".",
+			Depth:       1,
+			Sort:        model.SortAdded,
+			Format:      model.FormatTable,
+			Interactive: true,
+		}
+		err := runInteractiveTUIWithContext(context.Background(), c, cfg)
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Fatalf("runInteractiveTUIWithContext on bare repo: got %v, want ExitCodeError(1)", err)
 		}
 	})
 }

@@ -43,15 +43,20 @@ func (f *ChurnMarkdownFormatter) FormatChurn(w io.Writer, report *model.ChurnRep
 		aligns = append(aligns, ":---")
 	}
 
-	fmt.Fprintf(w, "| %s |\n", strings.Join(headers, " | "))
-	fmt.Fprintf(w, "| %s |\n", strings.Join(aligns, " | "))
+	if _, err := fmt.Fprintf(w, "| %s |\n", strings.Join(headers, " | ")); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "| %s |\n", strings.Join(aligns, " | ")); err != nil {
+		return err
+	}
 
 	// Data rows
 	for _, entry := range report.Entries {
 		dir := FormatChurnEntryPath(entry, report.Target)
+		cleanDir := strings.ReplaceAll(strings.ReplaceAll(dir, "`", ""), "|", `\|`)
 		var cols []string
 		cols = append(cols,
-			fmt.Sprintf("`%s`", dir),
+			fmt.Sprintf("`%s`", cleanDir),
 			fmt.Sprintf("%d", entry.Commits),
 			fmt.Sprintf("%d", entry.Files),
 			fmt.Sprintf("+%d", entry.Added),
@@ -71,7 +76,9 @@ func (f *ChurnMarkdownFormatter) FormatChurn(w io.Writer, report *model.ChurnRep
 			}
 		}
 
-		fmt.Fprintf(w, "| %s |\n", strings.Join(cols, " | "))
+		if _, err := fmt.Fprintf(w, "| %s |\n", strings.Join(cols, " | ")); err != nil {
+			return err
+		}
 	}
 
 	// Total row
@@ -85,7 +92,11 @@ func (f *ChurnMarkdownFormatter) FormatChurn(w io.Writer, report *model.ChurnRep
 		fmt.Sprintf("**%d**", report.Summary.TotalChurn),
 	)
 	if f.ShowPercent {
-		totalCols = append(totalCols, "**100.0%**")
+		totalPct := "**0.0%**"
+		if report.Summary.TotalCommits > 0 || report.Summary.TotalChurn > 0 {
+			totalPct = "**100.0%**"
+		}
+		totalCols = append(totalCols, totalPct)
 	}
 	if f.ShowGraph {
 		totalGraph := buildGraphBar(report.Summary.TotalAdded, report.Summary.TotalDeleted, report.Summary.TotalChurn, maxGraphLen, false)
@@ -96,6 +107,8 @@ func (f *ChurnMarkdownFormatter) FormatChurn(w io.Writer, report *model.ChurnRep
 		}
 	}
 
-	fmt.Fprintf(w, "| %s |\n", strings.Join(totalCols, " | "))
+	if _, err := fmt.Fprintf(w, "| %s |\n", strings.Join(totalCols, " | ")); err != nil {
+		return err
+	}
 	return nil
 }

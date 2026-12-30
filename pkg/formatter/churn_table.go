@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
@@ -56,6 +57,10 @@ func (f *ChurnTableFormatter) FormatChurn(w io.Writer, report *model.ChurnReport
 	if maxGraphLen <= 0 {
 		maxGraphLen = 20
 	}
+	graphWidth := maxGraphLen
+	if graphWidth < 5 {
+		graphWidth = 5
+	}
 
 	dirWidth := len("Directory")
 	commitsWidth := len("Commits")
@@ -80,8 +85,8 @@ func (f *ChurnTableFormatter) FormatChurn(w io.Writer, report *model.ChurnReport
 			graphStr = buildGraphBar(entry.Added, entry.Deleted, report.Summary.TotalChurn, maxGraphLen, useColor)
 		}
 
-		if len(dir) > dirWidth {
-			dirWidth = len(dir)
+		if dw := utf8.RuneCountInString(dir); dw > dirWidth {
+			dirWidth = dw
 		}
 		if len(commitsStr) > commitsWidth {
 			commitsWidth = len(commitsStr)
@@ -119,7 +124,10 @@ func (f *ChurnTableFormatter) FormatChurn(w io.Writer, report *model.ChurnReport
 	totalAddedStr := fmt.Sprintf("+%d", report.Summary.TotalAdded)
 	totalDeletedStr := fmt.Sprintf("-%d", report.Summary.TotalDeleted)
 	totalChurnStr := strconv.Itoa(report.Summary.TotalChurn)
-	totalPercentStr := "100.0%"
+	totalPercentStr := "0.0%"
+	if report.Summary.TotalCommits > 0 || report.Summary.TotalChurn > 0 {
+		totalPercentStr = "100.0%"
+	}
 
 	if len("TOTAL") > dirWidth {
 		dirWidth = len("TOTAL")
@@ -164,7 +172,9 @@ func (f *ChurnTableFormatter) FormatChurn(w io.Writer, report *model.ChurnReport
 	if f.ShowGraph {
 		headerLine.WriteString(" Graph")
 	}
-	fmt.Fprintln(w, headerLine.String())
+	if _, err := fmt.Fprintln(w, headerLine.String()); err != nil {
+		return err
+	}
 
 	// Separator line
 	totalWidth := dirWidth + 1 + commitsWidth + 1 + filesWidth + 1 + addedWidth + 1 + deletedWidth + 1 + churnWidth
@@ -172,10 +182,12 @@ func (f *ChurnTableFormatter) FormatChurn(w io.Writer, report *model.ChurnReport
 		totalWidth += 1 + percentWidth
 	}
 	if f.ShowGraph {
-		totalWidth += 1 + maxGraphLen
+		totalWidth += 1 + graphWidth
 	}
 	sep := strings.Repeat("-", totalWidth)
-	fmt.Fprintln(w, sep)
+	if _, err := fmt.Fprintln(w, sep); err != nil {
+		return err
+	}
 
 	// Data rows
 	for _, r := range rows {
@@ -192,8 +204,8 @@ func (f *ChurnTableFormatter) FormatChurn(w io.Writer, report *model.ChurnReport
 		}
 
 		var rowLine strings.Builder
-		rowLine.WriteString(fmt.Sprintf("%-*s %*s %*s %s%s %s%s %*s",
-			dirWidth, r.dir,
+		rowLine.WriteString(fmt.Sprintf("%s%s %*s %*s %s%s %s%s %*s",
+			r.dir, strings.Repeat(" ", dirWidth-utf8.RuneCountInString(r.dir)),
 			commitsWidth, r.commits,
 			filesWidth, r.files,
 			strings.Repeat(" ", addedWidth-len(r.added)), addedColored,
@@ -208,11 +220,15 @@ func (f *ChurnTableFormatter) FormatChurn(w io.Writer, report *model.ChurnReport
 			rowLine.WriteString(r.graph)
 		}
 		rowLine.WriteString("\n")
-		w.Write([]byte(rowLine.String()))
+		if _, err := w.Write([]byte(rowLine.String())); err != nil {
+			return err
+		}
 	}
 
 	if len(rows) > 0 {
-		fmt.Fprintln(w, sep)
+		if _, err := fmt.Fprintln(w, sep); err != nil {
+			return err
+		}
 	}
 
 	// Total row
@@ -244,7 +260,9 @@ func (f *ChurnTableFormatter) FormatChurn(w io.Writer, report *model.ChurnReport
 		totalLine.WriteString(totalGraphStr)
 	}
 	totalLine.WriteString("\n")
-	w.Write([]byte(totalLine.String()))
+	if _, err := w.Write([]byte(totalLine.String())); err != nil {
+		return err
+	}
 
 	return nil
 }

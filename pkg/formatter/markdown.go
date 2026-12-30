@@ -75,7 +75,7 @@ func (f *MarkdownFormatter) Format(w io.Writer, report *model.Report) error {
 	// 3. Data rows
 	for _, e := range report.Entries {
 		dirStr := FormatEntryPath(e, report.Target)
-		cleanDir := strings.ReplaceAll(dirStr, "`", "")
+		cleanDir := strings.ReplaceAll(strings.ReplaceAll(dirStr, "`", ""), "|", `\|`)
 		cols := []string{
 			fmt.Sprintf("`%s`", cleanDir),
 			strconv.Itoa(e.Files),

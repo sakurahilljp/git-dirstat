@@ -348,3 +348,70 @@ exec "$REAL_GIT" "$@"
 		})
 	}
 }
+
+// TestOpenRepository_HeadCommitFailureDistinction is intentionally serial (no t.Parallel)
+// because it mutates PATH via installFakeGitScript.
+func TestOpenRepository_HeadCommitFailureDistinction(t *testing.T) {
+	dir := initTestGitRepo(t)
+	_ = commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
+
+	cases := []struct {
+		name       string
+		scriptExit string
+		wantSub    string
+		notWantSub string
+	}{
+		{
+			name:       "exit 1 with empty stderr reports empty repository",
+			scriptExit: "exit 1",
+			wantSub:    "repository has no commits yet (empty repository)",
+			notWantSub: "failed to resolve HEAD commit",
+		},
+		{
+			name:       "exit 1 with non-empty stderr reports failed to resolve HEAD commit",
+			scriptExit: "echo 'fatal: corrupt HEAD' >&2; exit 1",
+			wantSub:    "failed to resolve HEAD commit",
+			notWantSub: "empty repository",
+		},
+		{
+			name:       "exit 128 with empty stderr reports failed to resolve HEAD commit",
+			scriptExit: "exit 128",
+			wantSub:    "failed to resolve HEAD commit",
+			notWantSub: "empty repository",
+		},
+		{
+			name:       "exit 128 with non-empty stderr reports failed to resolve HEAD commit",
+			scriptExit: "echo 'fatal: bad object HEAD' >&2; exit 128",
+			wantSub:    "failed to resolve HEAD commit",
+			notWantSub: "empty repository",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeGitScript(t, fmt.Sprintf(`
+for arg in "$@"; do
+  if [ "$arg" = "HEAD^{commit}" ]; then
+    %s
+  fi
+done
+exec "$REAL_GIT" "$@"
+`, tc.scriptExit))
+
+			_, err := OpenRepository(context.Background(), dir)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			var exitErr *model.ExitCodeError
+			if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+				t.Errorf("expected ExitCodeError(1), got %T (%v)", err, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+			if strings.Contains(err.Error(), tc.notWantSub) {
+				t.Errorf("error = %q, must not contain %q", err.Error(), tc.notWantSub)
+			}
+		})
+	}
+}

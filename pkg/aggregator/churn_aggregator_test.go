@@ -198,6 +198,78 @@ func TestSortChurnEntries(t *testing.T) {
 	}
 }
 
+func TestSortChurnEntries_PercentRoundingTieBreak(t *testing.T) {
+	t.Run("direct sortChurnEntries uses exact Churn then Path", func(t *testing.T) {
+		entries := []model.ChurnEntry{
+			{Path: "beta/", Churn: 996, Percent: 10.0},
+			{Path: "delta/", Churn: 1004, Percent: 10.0},
+			{Path: "gamma/", Churn: 1002, Percent: 9.9},
+			{Path: "zeta/", Churn: 996, Percent: 10.0},
+			{Path: "alpha/", Churn: 996, Percent: 10.0},
+		}
+
+		sortChurnEntries(entries, model.SortPercent)
+
+		want := []string{"delta/", "gamma/", "alpha/", "beta/", "zeta/"}
+		got := make([]string, len(entries))
+		for i, e := range entries {
+			got[i] = e.Path
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("got order %v, want %v", got, want)
+			}
+		}
+	})
+
+	t.Run("end-to-end ChurnAggregator breaks 1-decimal rounded percent ties", func(t *testing.T) {
+		agg, err := NewChurnAggregator(ChurnAggregatorOptions{
+			RepoRoot:   "/repo",
+			Cwd:        "/repo",
+			TargetPath: ".",
+			Depth:      1,
+			Sort:       model.SortPercent,
+		})
+		if err != nil {
+			t.Fatalf("NewChurnAggregator failed: %v", err)
+		}
+
+		// Total churn = 10000:
+		// rest/: 5999 (60.0%)
+		// z/:    1004 (10.04% -> 10.0%)
+		// a/:    1001 (10.01% -> 10.0%)
+		// m/:     996 ( 9.96% -> 10.0%)
+		// c/:     500 ( 5.0%)
+		// b/:     500 ( 5.0%)
+		err = agg.ConsumeCommit("c1", []model.FileDiff{
+			{Path: "m/file.go", Added: 996},
+			{Path: "c/file.go", Added: 500},
+			{Path: "a/file.go", Added: 1001},
+			{Path: "b/file.go", Added: 500},
+			{Path: "z/file.go", Added: 1004},
+			{Path: "rest/file.go", Added: 5999},
+		})
+		if err != nil {
+			t.Fatalf("ConsumeCommit failed: %v", err)
+		}
+
+		report, err := agg.Result()
+		if err != nil {
+			t.Fatalf("Result failed: %v", err)
+		}
+
+		want := []string{"rest/", "z/", "a/", "m/", "b/", "c/"}
+		if len(report.Entries) != len(want) {
+			t.Fatalf("got %d entries, want %d", len(report.Entries), len(want))
+		}
+		for i, wantPath := range want {
+			if report.Entries[i].Path != wantPath {
+				t.Fatalf("entry[%d].Path = %q, want %q (all=%+v)", i, report.Entries[i].Path, wantPath, report.Entries)
+			}
+		}
+	})
+}
+
 func TestChurnAggregator_PathFilter(t *testing.T) {
 	agg, _ := NewChurnAggregator(ChurnAggregatorOptions{
 		RepoRoot:   "/repo",

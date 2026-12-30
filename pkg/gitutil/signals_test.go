@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/sakurahilljp/git-dirstat/pkg/filter"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
@@ -887,6 +888,136 @@ func TestParseSignalDiffStream_ReviewRegressions(t *testing.T) {
 		want := model.SignalCounts{High: 1, Total: 1, BUG: 1}
 		if got := rep.Files[wantPath]; got != want {
 			t.Errorf("%q counts = %+v, want %+v (files=%+v)", wantPath, got, want, rep.Files)
+		}
+	})
+}
+
+func TestFindLongLineSplit_MultibyteDelimiters(t *testing.T) {
+	t.Run("trailing ideographic comma splits cleanly on rune boundary", func(t *testing.T) {
+		carry := []byte("FIXME、")
+		start, end := findLongLineSplit(carry)
+		wantStart := len("FIXME")
+		wantEnd := len(carry)
+		if start != wantStart || end != wantEnd {
+			t.Fatalf("findLongLineSplit(%q) = (%d, %d), want (%d, %d)", carry, start, end, wantStart, wantEnd)
+		}
+		if string(carry[start:end]) != "、" {
+			t.Errorf("delimiter slice = %q, want %q", carry[start:end], "、")
+		}
+		if !utf8.Valid(carry[:end]) || !utf8.Valid(carry[start:]) {
+			t.Errorf("split produced invalid UTF-8: left=%q right=%q", carry[:end], carry[start:])
+		}
+	})
+
+	t.Run("em dash followed by word bytes preserves both valid UTF-8 halves", func(t *testing.T) {
+		carry := []byte("FIXME—TODO")
+		start, end := findLongLineSplit(carry)
+		wantStart := len("FIXME")
+		wantEnd := len("FIXME—")
+		if start != wantStart || end != wantEnd {
+			t.Fatalf("findLongLineSplit(%q) = (%d, %d), want (%d, %d)", carry, start, end, wantStart, wantEnd)
+		}
+		if string(carry[start:end]) != "—" {
+			t.Errorf("carry[start:end] = %q, want %q", carry[start:end], "—")
+		}
+		if string(carry[start:]) != "—TODO" {
+			t.Errorf("carry[start:] = %q, want %q", carry[start:], "—TODO")
+		}
+		if !utf8.Valid(carry[:end]) || !utf8.Valid(carry[start:]) {
+			t.Errorf("split produced invalid UTF-8: left=%q right=%q", carry[:end], carry[start:])
+		}
+	})
+
+	t.Run("incomplete trailing multibyte rune trimmed from end", func(t *testing.T) {
+		delim := []byte("—") // 3-byte UTF-8
+		// Append 2 incomplete bytes of "、" after "FIXME—ab".
+		partial := []byte("、")[:2]
+		carry := append([]byte("FIXME—ab"), partial...)
+		start, end := findLongLineSplit(carry)
+		wantStart := len("FIXME")
+		wantEnd := len("FIXME—")
+		if start != wantStart || end != wantEnd {
+			t.Fatalf("findLongLineSplit() = (%d, %d), want (%d, %d)", start, end, wantStart, wantEnd)
+		}
+		if string(carry[start:end]) != "—" {
+			t.Errorf("carry[start:end] = %q, want %q", carry[start:end], "—")
+		}
+		if !utf8.Valid(carry[:end]) {
+			t.Errorf("carry[:end] is invalid UTF-8: %x", carry[:end])
+		}
+		if !bytes.HasPrefix(carry[start:], delim) || !bytes.HasSuffix(carry[start:], partial) {
+			t.Errorf("carry[start:] = %x, want prefix %x and suffix %x", carry[start:], delim, partial)
+		}
+	})
+
+	t.Run("multibyte delimiter before panic( keeps panic and paren together", func(t *testing.T) {
+		carry := []byte("BUG、panic(")
+		start, end := findLongLineSplit(carry)
+		wantStart := len("BUG")
+		wantEnd := len("BUG、")
+		if start != wantStart || end != wantEnd {
+			t.Fatalf("findLongLineSplit(%q) = (%d, %d), want (%d, %d)", carry, start, end, wantStart, wantEnd)
+		}
+		if string(carry[start:end]) != "、" {
+			t.Errorf("carry[start:end] = %q, want %q", carry[start:end], "、")
+		}
+		if string(carry[start:]) != "、panic(" {
+			t.Errorf("carry[start:] = %q, want %q", carry[start:], "、panic(")
+		}
+	})
+
+	t.Run("unbroken word returns -1, -1", func(t *testing.T) {
+		start, end := findLongLineSplit([]byte("continuousWordRun"))
+		if start != -1 || end != -1 {
+			t.Errorf("got (%d, %d), want (-1, -1)", start, end)
+		}
+	})
+}
+
+func TestDrainAndScanLongAddedLine_MultibyteDelimitersAcrossChunks(t *testing.T) {
+	t.Run("direct small-buffer chunks split inside multibyte delimiters", func(t *testing.T) {
+		// Use a tiny reader buffer so 3-byte delimiters straddle chunk reads repeatedly.
+		rest := "FIXME、TODO—BUG、panic(err)—HACK\n"
+		var counts model.SignalCounts
+		err := drainAndScanLongAddedLine(context.Background(), bufio.NewReaderSize(strings.NewReader(rest), 17), true, []byte("prefix—"), &counts)
+		if err != nil {
+			t.Fatalf("drainAndScanLongAddedLine failed: %v", err)
+		}
+		want := model.SignalCounts{High: 4, Warn: 1, Total: 5, FIXME: 1, HACK: 1, BUG: 1, Panic: 1, TODO: 1}
+		if counts != want {
+			t.Errorf("counts = %+v, want %+v", counts, want)
+		}
+	})
+
+	t.Run("parseSignalDiffStream splits multibyte delimiter with 1 byte in first 64 KiB chunk", func(t *testing.T) {
+		// '+' (1) + pad (65528) + ' ' (1) + "FIXME" (5) + 1st byte of '、' (1) == 65536.
+		pad := strings.Repeat("a", signalStreamBufferSize-8)
+		line := "+" + pad + " FIXME、TODO—BUG、panic(err)\n"
+		stream := "diff --git a/utf8.go b/utf8.go\n--- a/utf8.go\n+++ b/utf8.go\n@@ -1 +1 @@\n" + line
+
+		rep, err := parseSignalDiffStream(context.Background(), strings.NewReader(stream), nil)
+		if err != nil {
+			t.Fatalf("parseSignalDiffStream failed: %v", err)
+		}
+		want := model.SignalCounts{High: 3, Warn: 1, Total: 4, FIXME: 1, BUG: 1, Panic: 1, TODO: 1}
+		if got := rep.Files["utf8.go"]; got != want {
+			t.Errorf("utf8.go counts = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("parseSignalDiffStream splits multibyte delimiter with 2 bytes in first 64 KiB chunk", func(t *testing.T) {
+		// '+' (1) + pad (65528) + "FIXME" (5) + 1st-2nd bytes of '、' (2) == 65536.
+		pad := strings.Repeat(" ", signalStreamBufferSize-8)
+		line := "+" + pad + "FIXME、TODO—BUG\n"
+		stream := "diff --git a/utf8b.go b/utf8b.go\n--- a/utf8b.go\n+++ b/utf8b.go\n@@ -1 +1 @@\n" + line
+
+		rep, err := parseSignalDiffStream(context.Background(), strings.NewReader(stream), nil)
+		if err != nil {
+			t.Fatalf("parseSignalDiffStream failed: %v", err)
+		}
+		want := model.SignalCounts{High: 2, Warn: 1, Total: 3, FIXME: 1, BUG: 1, TODO: 1}
+		if got := rep.Files["utf8b.go"]; got != want {
+			t.Errorf("utf8b.go counts = %+v, want %+v", got, want)
 		}
 	})
 }

@@ -191,12 +191,14 @@ func TestMarkdownFormatter_BacktickEscaping(t *testing.T) {
 		Depth:  1,
 		Entries: []model.Entry{
 			{Path: "src/`bad_dir`/", Files: 1, Added: 5, Deleted: 2, Net: 3},
+			{Path: "src/a|b/", Files: 1, Added: 1, Deleted: 0, Net: 1},
+			{Path: "src/`x|y`/", Files: 1, Added: 2, Deleted: 1, Net: 1},
 		},
 		Summary: model.Summary{
-			TotalFiles:   1,
-			TotalAdded:   5,
-			TotalDeleted: 2,
-			Net:          3,
+			TotalFiles:   3,
+			TotalAdded:   8,
+			TotalDeleted: 3,
+			Net:          5,
 		},
 	}
 
@@ -210,7 +212,13 @@ func TestMarkdownFormatter_BacktickEscaping(t *testing.T) {
 	if strings.Contains(out, "```") {
 		t.Errorf("unexpected triple backticks in output: %s", out)
 	}
-	if !strings.Contains(out, "`src/bad_dir/`") {
+	if !strings.Contains(out, "| `src/bad_dir/` |") {
 		t.Errorf("expected backticks to be stripped from inside path, got: %s", out)
+	}
+	if !strings.Contains(out, "| `src/a\\|b/` |") {
+		t.Errorf("expected pipe to be escaped in path cell, got: %s", out)
+	}
+	if !strings.Contains(out, "| `src/x\\|y/` |") {
+		t.Errorf("expected backticks stripped and pipe escaped in path cell, got: %s", out)
 	}
 }

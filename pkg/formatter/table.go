@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
 	"github.com/sakurahilljp/git-dirstat/pkg/model"
@@ -96,8 +97,8 @@ func (f *TableFormatter) Format(w io.Writer, report *model.Report) error {
 		percentStr := fmt.Sprintf("%5.1f%%", e.Percent)
 		graphStr := buildGraphBar(e.Added, e.Deleted, totalChanges, maxGraphLen, useColor)
 
-		if len(dirStr) > dirWidth {
-			dirWidth = len(dirStr)
+		if dw := utf8.RuneCountInString(dirStr); dw > dirWidth {
+			dirWidth = dw
 		}
 		if len(filesStr) > filesWidth {
 			filesWidth = len(filesStr)
@@ -158,7 +159,9 @@ func (f *TableFormatter) Format(w io.Writer, report *model.Report) error {
 	sep := strings.Repeat("-", totalWidth)
 
 	// Target line
-	fmt.Fprintf(w, "Target: %s (Depth: %d)\n\n", report.Target, report.Depth)
+	if _, err := fmt.Fprintf(w, "Target: %s (Depth: %d)\n\n", report.Target, report.Depth); err != nil {
+		return err
+	}
 
 	// Header line
 	var header strings.Builder
@@ -176,8 +179,12 @@ func (f *TableFormatter) Format(w io.Writer, report *model.Report) error {
 		header.WriteString(" Graph")
 	}
 	header.WriteString("\n")
-	w.Write([]byte(header.String()))
-	fmt.Fprintln(w, sep)
+	if _, err := w.Write([]byte(header.String())); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(w, sep); err != nil {
+		return err
+	}
 
 	// Data rows
 	for _, r := range rows {
@@ -200,8 +207,8 @@ func (f *TableFormatter) Format(w io.Writer, report *model.Report) error {
 		}
 
 		var rowLine strings.Builder
-		rowLine.WriteString(fmt.Sprintf("%-*s %*s %s%s %s%s %s%s",
-			dirWidth, r.dir,
+		rowLine.WriteString(fmt.Sprintf("%s%s %*s %s%s %s%s %s%s",
+			r.dir, strings.Repeat(" ", dirWidth-utf8.RuneCountInString(r.dir)),
 			filesWidth, r.files,
 			strings.Repeat(" ", addedWidth-len(r.added)), addedColored,
 			strings.Repeat(" ", deletedWidth-len(r.deleted)), deletedColored,
@@ -215,11 +222,15 @@ func (f *TableFormatter) Format(w io.Writer, report *model.Report) error {
 			rowLine.WriteString(r.graph)
 		}
 		rowLine.WriteString("\n")
-		w.Write([]byte(rowLine.String()))
+		if _, err := w.Write([]byte(rowLine.String())); err != nil {
+			return err
+		}
 	}
 
 	if len(rows) > 0 {
-		fmt.Fprintln(w, sep)
+		if _, err := fmt.Fprintln(w, sep); err != nil {
+			return err
+		}
 	}
 
 	// Total row
@@ -256,7 +267,9 @@ func (f *TableFormatter) Format(w io.Writer, report *model.Report) error {
 		totalLine.WriteString(totalGraphStr)
 	}
 	totalLine.WriteString("\n")
-	w.Write([]byte(totalLine.String()))
+	if _, err := w.Write([]byte(totalLine.String())); err != nil {
+		return err
+	}
 
 	return nil
 }

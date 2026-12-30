@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -447,6 +448,27 @@ func TestLoadPatternsFromFile(t *testing.T) {
 		_, err := LoadPatternsFromFile(tempDir)
 		if err == nil {
 			t.Errorf("expected error for directory, got nil")
+		}
+	})
+
+	t.Run("pattern longer than 64 KiB loads without ErrTooLong", func(t *testing.T) {
+		filePath := filepath.Join(tempDir, ".longignore")
+		longPattern := strings.Repeat("a", 100*1024) + ".log"
+		content := longPattern + "\n*.tmp\n"
+		if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
+			t.Fatalf("failed to write long pattern file: %v", err)
+		}
+
+		patterns, err := LoadPatternsFromFile(filePath)
+		if err != nil {
+			t.Fatalf("LoadPatternsFromFile failed for >64 KiB line: %v", err)
+		}
+		want := []string{longPattern, "*.tmp"}
+		if len(patterns) != len(want) {
+			t.Fatalf("got %d patterns, want %d", len(patterns), len(want))
+		}
+		if !reflect.DeepEqual(patterns, want) {
+			t.Errorf("got pattern len[0]=%d, want len[0]=%d", len(patterns[0]), len(want[0]))
 		}
 	})
 }

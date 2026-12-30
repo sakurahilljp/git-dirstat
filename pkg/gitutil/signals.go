@@ -415,7 +415,7 @@ func unquoteGitCPath(quoted []byte) (string, error) {
 // findLongLineSplit locates the last safe rune boundary in carry (excluding up to
 // 3 trailing incomplete UTF-8 bytes) where scanning can split without tearing any
 // signal token or its word-boundary context.
-func findLongLineSplit(carry []byte) int {
+func findLongLineSplit(carry []byte) (int, int) {
 	end := len(carry)
 	for trim := 1; trim <= 3 && trim <= len(carry); trim++ {
 		if !utf8.RuneStart(carry[len(carry)-trim]) {
@@ -435,11 +435,11 @@ func findLongLineSplit(carry []byte) int {
 				end = start - 5
 				continue
 			}
-			return start
+			return start, end
 		}
 		end = start
 	}
-	return -1
+	return -1, -1
 }
 
 // drainAndScanLongAddedLine consumes the remainder of a line whose first chunk hit
@@ -460,10 +460,10 @@ func drainAndScanLongAddedLine(ctx context.Context, br *bufio.Reader, scan bool,
 			carry = carry[:0]
 			return
 		}
-		split := findLongLineSplit(carry)
-		if split > 0 {
-			model.ScanLineSignals(string(carry[:split+1]), counts)
-			carry = append(carry[:0], carry[split:]...)
+		splitStart, splitEnd := findLongLineSplit(carry)
+		if splitStart > 0 {
+			model.ScanLineSignals(string(carry[:splitEnd]), counts)
+			carry = append(carry[:0], carry[splitStart:]...)
 		} else if len(carry) > signalStreamBufferSize*4 {
 			// Extremely long unbroken word run cannot match a signal token with boundaries.
 			// Preserve a word vs non-word sentinel matching the last decoded rune.

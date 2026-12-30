@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -74,9 +75,11 @@ Examples:
 				return err
 			}
 
-			cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
-			if err != nil {
-				return err
+			if repoCtx.HasWorkTree {
+				cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
+				if err != nil {
+					return err
+				}
 			}
 
 			sinceStr := ""
@@ -341,22 +344,29 @@ func parseDate(s string) (*time.Time, error) {
 	lower := strings.ToLower(s)
 
 	if m := relativeTimeRegex.FindStringSubmatch(lower); m != nil {
-		num, _ := strconv.Atoi(m[1])
+		num, err := strconv.Atoi(m[1])
+		if err != nil || num < 0 {
+			return nil, fmt.Errorf("relative date value out of range: %q", s)
+		}
 		unit := m[2]
 		now := time.Now()
-		var d time.Duration
+		var unitDur time.Duration
 		switch {
 		case strings.HasPrefix(unit, "hour"):
-			d = time.Duration(num) * time.Hour
+			unitDur = time.Hour
 		case strings.HasPrefix(unit, "day"):
-			d = time.Duration(num) * 24 * time.Hour
+			unitDur = 24 * time.Hour
 		case strings.HasPrefix(unit, "week"):
-			d = time.Duration(num) * 7 * 24 * time.Hour
+			unitDur = 7 * 24 * time.Hour
 		case strings.HasPrefix(unit, "month"):
-			d = time.Duration(num) * 30 * 24 * time.Hour
+			unitDur = 30 * 24 * time.Hour
 		case strings.HasPrefix(unit, "year"):
-			d = time.Duration(num) * 365 * 24 * time.Hour
+			unitDur = 365 * 24 * time.Hour
 		}
+		if unitDur > 0 && int64(num) > math.MaxInt64/int64(unitDur) {
+			return nil, fmt.Errorf("relative date value out of range: %q", s)
+		}
+		d := time.Duration(num) * unitDur
 		t := now.Add(-d)
 		return &t, nil
 	}

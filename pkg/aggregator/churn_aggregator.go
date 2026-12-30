@@ -253,8 +253,9 @@ func sortChurnEntries(entries []model.ChurnEntry, sortField string) {
 			return a.Path < b.Path
 
 		case model.SortPercent:
-			if a.Percent != b.Percent {
-				return a.Percent > b.Percent
+			// Percent for SortPercent is derived from Churn; compare exact Churn to avoid 1-decimal rounding ties.
+			if a.Churn != b.Churn {
+				return a.Churn > b.Churn
 			}
 			return a.Path < b.Path
 

@@ -152,6 +152,16 @@ func TestParseAndValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "mixed range notation two then three dots",
+			args:    []string{"a..b...c"},
+			wantErr: true,
+		},
+		{
+			name:    "mixed range notation three then two dots",
+			args:    []string{"a...b..c"},
+			wantErr: true,
+		},
+		{
 			name:    "conflicting target flag and dash",
 			args:    []string{"--", "src/"},
 			flags:   []string{"-t", "other/"},
@@ -267,6 +277,26 @@ func TestParseAndValidate_Errors(t *testing.T) {
 		{
 			name:        "four dots",
 			args:        []string{"commit1....commit2"},
+			expectedErr: "malformed range notation",
+		},
+		{
+			name:        "mixed two then three dots",
+			args:        []string{"a..b...c"},
+			expectedErr: "malformed range notation",
+		},
+		{
+			name:        "mixed three then two dots",
+			args:        []string{"a...b..c"},
+			expectedErr: "malformed range notation",
+		},
+		{
+			name:        "mixed three dots then trailing two dots",
+			args:        []string{"a...b.."},
+			expectedErr: "malformed range notation",
+		},
+		{
+			name:        "mixed leading two dots then three dots",
+			args:        []string{"..a...b"},
 			expectedErr: "malformed range notation",
 		},
 		{

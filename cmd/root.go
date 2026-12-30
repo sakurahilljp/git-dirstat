@@ -114,9 +114,11 @@ func NewRootCommand() *cobra.Command {
 				return err
 			}
 
-			cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
-			if err != nil {
-				return err
+			if repoCtx.HasWorkTree {
+				cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
+				if err != nil {
+					return err
+				}
 			}
 
 			// 2. Resolve commits

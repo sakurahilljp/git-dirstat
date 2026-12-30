@@ -103,9 +103,11 @@ func runInteractiveTUIWithContext(ctx context.Context, cmd *cobra.Command, cfg *
 		return err
 	}
 
-	cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
-	if err != nil {
-		return err
+	if repoCtx.HasWorkTree {
+		cfg.Exclude, err = resolveExcludePatterns(cmd, repoCtx.RepoRoot, cfg.Exclude)
+		if err != nil {
+			return err
+		}
 	}
 
 	resolved, err := gitutil.ResolveCommits(ctx, repoCtx, cfg.CommitOpts)
