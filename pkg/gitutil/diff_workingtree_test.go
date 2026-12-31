@@ -746,22 +746,22 @@ func TestDiffWorkingTreeStream_TargetPathspecPushdown(t *testing.T) {
 	})
 }
 
-// Serial test: mutates PATH via installFakeGitScript.
 func TestDiffWorkingTreeStream_PathspecArgsVerification(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	repoCtx := testRepoContext(dir)
 	headHash := commitTestFile(t, dir, "src/api/a.go", []byte("1\n"), "c1")
 
 	logFile := filepath.Join(t.TempDir(), "wt-args.log")
 	quotedLogFile := "'" + strings.ReplaceAll(logFile, "'", "'\\''") + "'"
-	installFakeGitScript(t, fmt.Sprintf("printf '%%s\\n' \"$*\" >> %s\nexec \"$REAL_GIT\" \"$@\"\n", quotedLogFile))
+	ctx := withFakeGitScript(t, context.Background(), fmt.Sprintf("printf '%%s\\n' \"$*\" >> %s\nexec \"$REAL_GIT\" \"$@\"\n", quotedLogFile))
 
 	runAndLastLine := func(pf *filter.PathFilter) string {
 		t.Helper()
 		if err := os.WriteFile(logFile, nil, 0o600); err != nil {
 			t.Fatalf("truncate log: %v", err)
 		}
-		if err := DiffWorkingTreeStream(context.Background(), repoCtx, headHash, DiffOptions{PathFilter: pf}, func(model.FileDiff) error {
+		if err := DiffWorkingTreeStream(ctx, repoCtx, headHash, DiffOptions{PathFilter: pf}, func(model.FileDiff) error {
 			return nil
 		}); err != nil {
 			t.Fatalf("DiffWorkingTreeStream failed: %v", err)

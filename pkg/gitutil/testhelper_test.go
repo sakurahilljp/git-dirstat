@@ -2,6 +2,7 @@ package gitutil
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -486,21 +487,6 @@ func requireGitCLI(t testing.TB) {
 	}
 }
 
-func setBogusParentGitEnv(t *testing.T) {
-	t.Helper()
-	bogusBase := t.TempDir()
-	for _, k := range []string{
-		"GIT_DIR",
-		"GIT_WORK_TREE",
-		"GIT_COMMON_DIR",
-		"GIT_INDEX_FILE",
-		"GIT_OBJECT_DIRECTORY",
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
-	} {
-		t.Setenv(k, filepath.Join(bogusBase, strings.ToLower(k)))
-	}
-}
-
 func mustWriteFile(t *testing.T, fullPath string, content []byte, perm os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
@@ -525,7 +511,35 @@ func writeFakeGitScript(t *testing.T, body string) string {
 	return binDir
 }
 
-func installFakeGitScript(t *testing.T, scriptBody string) {
+func withGitExecOverride(ctx context.Context, mutate func(*gitExecOverride)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ov := gitExecOptionsFromContext(ctx)
+	if ov.baseEnv != nil {
+		baseEnv := make([]string, len(ov.baseEnv))
+		copy(baseEnv, ov.baseEnv)
+		ov.baseEnv = baseEnv
+	}
+	mutate(&ov)
+	return context.WithValue(ctx, gitExecOverrideKey{}, ov)
+}
+
+func withMissingGit(ctx context.Context) context.Context {
+	return withGitExecOverride(ctx, func(ov *gitExecOverride) {
+		ov.gitBin = ""
+		ov.gitErr = exec.ErrNotFound
+	})
+}
+
+func withFakeGitBin(ctx context.Context, gitBin string) context.Context {
+	return withGitExecOverride(ctx, func(ov *gitExecOverride) {
+		ov.gitBin = gitBin
+		ov.gitErr = nil
+	})
+}
+
+func withFakeGitScript(t *testing.T, ctx context.Context, scriptBody string) context.Context {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell wrapper test skipped on Windows")
@@ -541,12 +555,12 @@ func installFakeGitScript(t *testing.T, scriptBody string) {
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("failed to write fake git script: %v", err)
 	}
-	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return withFakeGitBin(ctx, scriptPath)
 }
 
-func installFakeGitRejectingDiffMerges(t *testing.T) {
+func withFakeGitRejectingDiffMerges(t *testing.T, ctx context.Context) context.Context {
 	t.Helper()
-	installFakeGitScript(t, `
+	return withFakeGitScript(t, ctx, `
 for arg in "$@"; do
   if [ "$arg" = "--diff-merges=first-parent" ]; then
     echo "fatal: unrecognized argument: --diff-merges=first-parent" >&2
@@ -555,4 +569,37 @@ for arg in "$@"; do
 done
 exec "$REAL_GIT" "$@"
 `)
+}
+
+func withBogusParentGitEnv(t *testing.T, ctx context.Context) context.Context {
+	t.Helper()
+	bogusBase := t.TempDir()
+	bogus := map[string]string{
+		"GIT_DIR":                          filepath.Join(bogusBase, "git_dir"),
+		"GIT_WORK_TREE":                    filepath.Join(bogusBase, "git_work_tree"),
+		"GIT_COMMON_DIR":                   filepath.Join(bogusBase, "git_common_dir"),
+		"GIT_INDEX_FILE":                   filepath.Join(bogusBase, "git_index_file"),
+		"GIT_OBJECT_DIRECTORY":             filepath.Join(bogusBase, "git_object_directory"),
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES": filepath.Join(bogusBase, "git_alternate_object_directories"),
+	}
+	return withGitExecOverride(ctx, func(ov *gitExecOverride) {
+		src := ov.baseEnv
+		if src == nil {
+			src = os.Environ()
+		}
+		env := make([]string, 0, len(src)+len(bogus))
+		for _, entry := range src {
+			key, _, hasEq := strings.Cut(entry, "=")
+			if hasEq {
+				if _, skip := bogus[key]; skip {
+					continue
+				}
+			}
+			env = append(env, entry)
+		}
+		for k, v := range bogus {
+			env = append(env, k+"="+v)
+		}
+		ov.baseEnv = env
+	})
 }

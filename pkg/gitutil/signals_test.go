@@ -172,8 +172,9 @@ func TestSignalProvider_CommitDiff_SameHashFastPath(t *testing.T) {
 }
 
 func TestSignalProvider_CommitDiff_MultiFileAndDirRollup(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
 	repo := initTestGitRepo(t)
 	// Base commit with files that will be deleted or modified.
@@ -213,7 +214,7 @@ func TestSignalProvider_CommitDiff_MultiFileAndDirRollup(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	rep, err := p.LoadContext(context.Background())
+	rep, err := p.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext failed: %v", err)
 	}
@@ -244,7 +245,7 @@ func TestSignalProvider_CommitDiff_MultiFileAndDirRollup(t *testing.T) {
 		t.Fatalf("NewSignalProvider(del) failed: %v", err)
 	}
 	defer func() { _ = pDel.Close() }()
-	repDel, err := pDel.LoadContext(context.Background())
+	repDel, err := pDel.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext(del) failed: %v", err)
 	}
@@ -268,8 +269,9 @@ func TestSignalProvider_CommitDiff_MultiFileAndDirRollup(t *testing.T) {
 }
 
 func TestSignalProvider_BareRepoCommitDiff(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
 	bare := initTestBareRepo(t)
 	var buf bytes.Buffer
@@ -292,7 +294,7 @@ func TestSignalProvider_BareRepoCommitDiff(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	rep, err := p.LoadContext(context.Background())
+	rep, err := p.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext(bare) failed: %v", err)
 	}
@@ -303,8 +305,9 @@ func TestSignalProvider_BareRepoCommitDiff(t *testing.T) {
 }
 
 func TestSignalProvider_WorkingTree(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
 	repo := initTestGitRepo(t)
 	stageTestFile(t, repo, "mod.go", []byte("package main\n// BUG: existing\n"))
@@ -333,7 +336,7 @@ func TestSignalProvider_WorkingTree(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	rep, err := p.LoadContext(context.Background())
+	rep, err := p.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext(wt) failed: %v", err)
 	}
@@ -355,8 +358,9 @@ func TestSignalProvider_WorkingTree(t *testing.T) {
 }
 
 func TestSignalProvider_IgnoreWhitespace(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
 	repo := initTestGitRepo(t)
 	baseHash := commitTestFile(t, repo, "ws.go", []byte("package main\nfunc f() {\n// TODO: existing\n}\n"), "base")
@@ -368,7 +372,7 @@ func TestSignalProvider_IgnoreWhitespace(t *testing.T) {
 		t.Fatalf("NewSignalProvider(norm) failed: %v", err)
 	}
 	defer func() { _ = pNorm.Close() }()
-	repNorm, err := pNorm.LoadContext(context.Background())
+	repNorm, err := pNorm.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext(norm) failed: %v", err)
 	}
@@ -382,7 +386,7 @@ func TestSignalProvider_IgnoreWhitespace(t *testing.T) {
 		t.Fatalf("NewSignalProvider(ws) failed: %v", err)
 	}
 	defer func() { _ = pWS.Close() }()
-	repWS, err := pWS.LoadContext(context.Background())
+	repWS, err := pWS.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext(ws) failed: %v", err)
 	}
@@ -397,7 +401,7 @@ func TestSignalProvider_IgnoreWhitespace(t *testing.T) {
 		t.Fatalf("NewSignalProvider(wt ws) failed: %v", err)
 	}
 	defer func() { _ = pWTWS.Close() }()
-	repWTWS, err := pWTWS.LoadContext(context.Background())
+	repWTWS, err := pWTWS.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext(wt ws) failed: %v", err)
 	}
@@ -407,8 +411,9 @@ func TestSignalProvider_IgnoreWhitespace(t *testing.T) {
 }
 
 func TestSignalProvider_PathFilterAndExclude(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
 	repo := initTestGitRepo(t)
 	baseHash := commitTestFile(t, repo, "README.md", []byte("base\n"), "base")
@@ -428,7 +433,7 @@ func TestSignalProvider_PathFilterAndExclude(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	rep, err := p.LoadContext(context.Background())
+	rep, err := p.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext failed: %v", err)
 	}
@@ -450,7 +455,7 @@ func TestSignalProvider_PathFilterAndExclude(t *testing.T) {
 		t.Fatalf("NewSignalProvider(special) failed: %v", err)
 	}
 	defer func() { _ = pSpec.Close() }()
-	repSpec, err := pSpec.LoadContext(context.Background())
+	repSpec, err := pSpec.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext(special) failed: %v", err)
 	}
@@ -469,7 +474,7 @@ func TestSignalProvider_PathFilterAndExclude(t *testing.T) {
 		t.Fatalf("NewSignalProvider(wt filtered) failed: %v", err)
 	}
 	defer func() { _ = pWT.Close() }()
-	repWT, err := pWT.LoadContext(context.Background())
+	repWT, err := pWT.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext(wt filtered) failed: %v", err)
 	}
@@ -482,8 +487,9 @@ func TestSignalProvider_PathFilterAndExclude(t *testing.T) {
 }
 
 func TestSignalProvider_RealGitLongAddedLine(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
 	repo := initTestGitRepo(t)
 	baseHash := commitTestFile(t, repo, "long.txt", []byte("start\n"), "base")
@@ -499,7 +505,7 @@ func TestSignalProvider_RealGitLongAddedLine(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	rep, err := p.LoadContext(context.Background())
+	rep, err := p.LoadContext(bogusCtx)
 	if err != nil {
 		t.Fatalf("LoadContext failed: %v", err)
 	}
@@ -729,12 +735,12 @@ func (e errReader) Read([]byte) (int, error) {
 }
 
 func TestSignalProvider_ContextCancellationAndGitErrors(t *testing.T) {
+	t.Parallel()
 	validHash1 := "1111111111111111111111111111111111111111"
 	validHash2 := "2222222222222222222222222222222222222222"
 
 	t.Run("pre-canceled context returns context.Canceled", func(t *testing.T) {
-		fakeBin := writeFakeGitScript(t, "exit 99")
-		t.Setenv("PATH", fakeBin)
+		fakeBin := filepath.Join(writeFakeGitScript(t, "exit 99"), "git")
 
 		p, err := NewSignalProvider(
 			&ResolvedCommits{FromHash: validHash1, ToHash: validHash2},
@@ -746,7 +752,7 @@ func TestSignalProvider_ContextCancellationAndGitErrors(t *testing.T) {
 		}
 		defer func() { _ = p.Close() }()
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(withFakeGitBin(context.Background(), fakeBin))
 		cancel()
 		_, err = p.LoadContext(ctx)
 		if !errors.Is(err, context.Canceled) {
@@ -755,8 +761,7 @@ func TestSignalProvider_ContextCancellationAndGitErrors(t *testing.T) {
 	})
 
 	t.Run("deadline exceeded propagates directly", func(t *testing.T) {
-		fakeBin := writeFakeGitScript(t, "exit 99")
-		t.Setenv("PATH", fakeBin)
+		fakeBin := filepath.Join(writeFakeGitScript(t, "exit 99"), "git")
 
 		p, err := NewSignalProvider(
 			&ResolvedCommits{FromHash: validHash1, ToHash: validHash2},
@@ -768,7 +773,7 @@ func TestSignalProvider_ContextCancellationAndGitErrors(t *testing.T) {
 		}
 		defer func() { _ = p.Close() }()
 
-		ctx, cancel := context.WithDeadline(context.Background(), testBaseTime())
+		ctx, cancel := context.WithDeadline(withFakeGitBin(context.Background(), fakeBin), testBaseTime())
 		defer cancel()
 		_, err = p.LoadContext(ctx)
 		if !errors.Is(err, context.DeadlineExceeded) {
@@ -778,7 +783,7 @@ func TestSignalProvider_ContextCancellationAndGitErrors(t *testing.T) {
 
 	t.Run("invalid object hash surfaces runtime error", func(t *testing.T) {
 		requireGitCLI(t)
-		setBogusParentGitEnv(t)
+		bogusCtx := withBogusParentGitEnv(t, context.Background())
 
 		repo := initTestGitRepo(t)
 		commitTestFile(t, repo, "a.go", []byte("a\n"), "init")
@@ -793,7 +798,7 @@ func TestSignalProvider_ContextCancellationAndGitErrors(t *testing.T) {
 		}
 		defer func() { _ = p.Close() }()
 
-		_, err = p.LoadContext(context.Background())
+		_, err = p.LoadContext(bogusCtx)
 		if err == nil {
 			t.Fatalf("expected error for missing objects, got nil")
 		}
@@ -812,11 +817,11 @@ func TestSignalProvider_ContextCancellationAndGitErrors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSignalProvider failed: %v", err)
 		}
-		installFakeGitScript(t, "sleep 5")
+		ctx := withFakeGitScript(t, context.Background(), "sleep 5")
 
 		done := make(chan error, 1)
 		go func() {
-			_, loadErr := p.LoadContext(context.Background())
+			_, loadErr := p.LoadContext(ctx)
 			done <- loadErr
 		}()
 

@@ -80,13 +80,41 @@ func isGitSilentExitCode1(err error) bool {
 	return errors.As(err, &cmdErr) && cmdErr != nil && cmdErr.exitCode == 1 && cmdErr.stderr == ""
 }
 
+type gitExecOverrideKey struct{}
+
+type gitExecOverride struct {
+	gitBin  string
+	gitErr  error
+	baseEnv []string
+}
+
+func gitExecOptionsFromContext(ctx context.Context) gitExecOverride {
+	if ctx == nil {
+		return gitExecOverride{}
+	}
+	if ov, ok := ctx.Value(gitExecOverrideKey{}).(gitExecOverride); ok {
+		return ov
+	}
+	return gitExecOverride{}
+}
+
 func buildGitEnv() []string {
+	return buildGitEnvFrom(os.Environ())
+}
+
+func buildGitEnvForContext(ctx context.Context) []string {
+	if ov := gitExecOptionsFromContext(ctx); ov.baseEnv != nil {
+		return buildGitEnvFrom(ov.baseEnv)
+	}
+	return buildGitEnvFrom(os.Environ())
+}
+
+func buildGitEnvFrom(base []string) []string {
 	overrides := map[string]string{
 		"GIT_OPTIONAL_LOCKS":  "0",
 		"LC_MESSAGES":         "C",
 		"GIT_TERMINAL_PROMPT": "0",
 	}
-	base := os.Environ()
 	out := make([]string, 0, len(base)+len(overrides)+1)
 	var lcAllVal string
 	hasLCCType := false
@@ -457,6 +485,20 @@ func wrapGitExecError(ctx context.Context, args []string, stderr string, err err
 	}
 }
 
+func newGitCommand(execCtx, overrideCtx context.Context, fullArgs, env, rawArgs []string) (*exec.Cmd, error) {
+	ov := gitExecOptionsFromContext(overrideCtx)
+	if ov.gitErr != nil {
+		return nil, wrapGitExecError(overrideCtx, rawArgs, "", ov.gitErr)
+	}
+	bin := ov.gitBin
+	if bin == "" {
+		bin = "git"
+	}
+	cmd := exec.CommandContext(execCtx, bin, fullArgs...)
+	cmd.Env = env
+	return cmd, nil
+}
+
 func runGitCommandExec(ctx context.Context, fullArgs, env []string, stdin io.Reader, rawArgs []string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -465,8 +507,10 @@ func runGitCommandExec(ctx context.Context, fullArgs, env []string, stdin io.Rea
 		return nil, err
 	}
 
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = env
+	cmd, err := newGitCommand(ctx, ctx, fullArgs, env, rawArgs)
+	if err != nil {
+		return nil, err
+	}
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
@@ -475,7 +519,7 @@ func runGitCommandExec(ctx context.Context, fullArgs, env []string, stdin io.Rea
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	err := cmd.Run()
+	err = cmd.Run()
 	if err != nil {
 		return nil, wrapGitExecError(ctx, rawArgs, stderr.String(), err)
 	}
@@ -483,11 +527,11 @@ func runGitCommandExec(ctx context.Context, fullArgs, env []string, stdin io.Rea
 }
 
 func runGitCommand(ctx context.Context, repoRoot string, stdin io.Reader, args ...string) ([]byte, error) {
-	return runGitCommandExec(ctx, buildGitArgs(repoRoot, args), buildGitEnv(), stdin, args)
+	return runGitCommandExec(ctx, buildGitArgs(repoRoot, args), buildGitEnvForContext(ctx), stdin, args)
 }
 
 func runGitCommandWithGitDir(ctx context.Context, gitDir string, stdin io.Reader, args ...string) ([]byte, error) {
-	return runGitCommandExec(ctx, buildGitDirArgs(gitDir, args), buildGitEnv(), stdin, args)
+	return runGitCommandExec(ctx, buildGitDirArgs(gitDir, args), buildGitEnvForContext(ctx), stdin, args)
 }
 
 type eofTrackingReader struct {
@@ -514,8 +558,10 @@ func runGitCommandWithStreamExec(ctx context.Context, fullArgs, env []string, ra
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	cmd := exec.CommandContext(streamCtx, "git", fullArgs...)
-	cmd.Env = env
+	cmd, err := newGitCommand(streamCtx, ctx, fullArgs, env, rawArgs)
+	if err != nil {
+		return err
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -554,11 +600,11 @@ func runGitCommandWithStreamExec(ctx context.Context, fullArgs, env []string, ra
 }
 
 func runGitCommandWithStream(ctx context.Context, repoRoot string, args []string, fn func(io.Reader) error) error {
-	return runGitCommandWithStreamExec(ctx, buildGitArgs(repoRoot, args), buildGitEnv(), args, fn)
+	return runGitCommandWithStreamExec(ctx, buildGitArgs(repoRoot, args), buildGitEnvForContext(ctx), args, fn)
 }
 
 func runGitCommandWithGitDirStream(ctx context.Context, gitDir string, args []string, fn func(io.Reader) error) error {
-	return runGitCommandWithStreamExec(ctx, buildGitDirArgs(gitDir, args), buildGitEnv(), args, fn)
+	return runGitCommandWithStreamExec(ctx, buildGitDirArgs(gitDir, args), buildGitEnvForContext(ctx), args, fn)
 }
 
 type providerBase struct {

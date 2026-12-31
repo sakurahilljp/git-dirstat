@@ -291,6 +291,7 @@ func TestProviders_SpecialPathsSpacesUnicodeTabsAndQuotes(t *testing.T) {
 }
 
 func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
+	t.Parallel()
 	mainDir := initTestGitRepo(t)
 	c1 := commitTestFile(t, mainDir, "a.txt", []byte("one\n"), "c1")
 	c2 := commitTestFile(t, mainDir, "a.txt", []byte("one\ntwo\n"), "c2")
@@ -429,8 +430,8 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("missing git in PATH fails on Load not constructor", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
+	t.Run("missing git fails on LoadContext with ExitCodeError(1) wrapping ErrNotFound", func(t *testing.T) {
+		ctx := withMissingGit(context.Background())
 		wtRes := &ResolvedCommits{IsWorkingTree: true, HeadHash: c2}
 		cRes := &ResolvedCommits{FromHash: c1, ToHash: c2}
 
@@ -444,7 +445,7 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 					t.Fatalf("constructor should not spawn git: %v", err)
 				}
 				defer func() { _ = p.Close() }()
-				_, err = p.Load("a.txt")
+				_, err = p.LoadContext(ctx, "a.txt", false)
 				return err
 			}},
 			{"FileDiff commit", func() error {
@@ -453,7 +454,7 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 					t.Fatalf("constructor should not spawn git: %v", err)
 				}
 				defer func() { _ = p.Close() }()
-				_, err = p.Load("a.txt")
+				_, err = p.LoadContext(ctx, "a.txt", false)
 				return err
 			}},
 			{"FileBlame WT", func() error {
@@ -462,7 +463,7 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 					t.Fatalf("constructor should not spawn git: %v", err)
 				}
 				defer func() { _ = p.Close() }()
-				_, err = p.Load("a.txt")
+				_, err = p.LoadContext(ctx, "a.txt")
 				return err
 			}},
 			{"FileBlame commit", func() error {
@@ -471,7 +472,7 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 					t.Fatalf("constructor should not spawn git: %v", err)
 				}
 				defer func() { _ = p.Close() }()
-				_, err = p.Load("a.txt")
+				_, err = p.LoadContext(ctx, "a.txt")
 				return err
 			}},
 			{"FileLog commit", func() error {
@@ -480,7 +481,7 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 					t.Fatalf("constructor should not spawn git: %v", err)
 				}
 				defer func() { _ = p.Close() }()
-				_, err = p.Load("a.txt", false, false)
+				_, err = p.LoadContext(ctx, "a.txt", false, false)
 				return err
 			}},
 			{"Risk WT", func() error {
@@ -489,7 +490,7 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 					t.Fatalf("constructor should not spawn git: %v", err)
 				}
 				defer func() { _ = p.Close() }()
-				_, err = p.Load(map[string]int{"a.txt": 1})
+				_, err = p.LoadContext(ctx, map[string]int{"a.txt": 1})
 				return err
 			}},
 			{"CommitDiff", func() error {
@@ -498,7 +499,7 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 					t.Fatalf("constructor should not spawn git: %v", err)
 				}
 				defer func() { _ = p.Close() }()
-				_, err = p.LoadCommitFiles(c2)
+				_, err = p.LoadCommitFilesContext(ctx, c2)
 				return err
 			}},
 		} {
@@ -514,6 +515,75 @@ func TestProviders_VerifyWorkTreeAndInitErrors(t *testing.T) {
 			})
 		}
 	})
+}
+
+// Serial test: mutates PATH to guarantee constructors never spawn git eagerly (even without a context).
+func TestProviders_ConstructorsZeroGitCalls(t *testing.T) {
+	t.Setenv("PATH", writeFakeGitScript(t, "echo 'git should not be called' >&2\nexit 99"))
+	repoCtx := &RepositoryContext{RepoRoot: "/nonexistent", GitDir: "/nonexistent/.git", HasWorkTree: true}
+	wtRes := &ResolvedCommits{IsWorkingTree: true, HeadHash: strings.Repeat("a", 40)}
+	cRes := &ResolvedCommits{FromHash: strings.Repeat("a", 40), ToHash: strings.Repeat("b", 40)}
+
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"FileDiff WT", func() error {
+			p, err := NewFileDiffProvider(wtRes, repoCtx, FileDiffOptions{})
+			if err != nil {
+				return err
+			}
+			return p.Close()
+		}},
+		{"FileDiff commit", func() error {
+			p, err := NewFileDiffProvider(cRes, repoCtx, FileDiffOptions{})
+			if err != nil {
+				return err
+			}
+			return p.Close()
+		}},
+		{"FileBlame WT", func() error {
+			p, err := NewFileBlameProvider(wtRes, repoCtx, FileBlameOptions{})
+			if err != nil {
+				return err
+			}
+			return p.Close()
+		}},
+		{"FileBlame commit", func() error {
+			p, err := NewFileBlameProvider(cRes, repoCtx, FileBlameOptions{})
+			if err != nil {
+				return err
+			}
+			return p.Close()
+		}},
+		{"FileLog commit", func() error {
+			p, err := NewFileLogProvider(cRes, repoCtx, FileLogOptions{})
+			if err != nil {
+				return err
+			}
+			return p.Close()
+		}},
+		{"Risk WT", func() error {
+			p, err := NewRiskProvider(wtRes, repoCtx, RiskOptions{})
+			if err != nil {
+				return err
+			}
+			return p.Close()
+		}},
+		{"CommitDiff", func() error {
+			p, err := NewCommitDiffProvider(repoCtx, CommitDiffOptions{})
+			if err != nil {
+				return err
+			}
+			return p.Close()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.fn(); err != nil {
+				t.Fatalf("%s constructor/Close failed with fake git in PATH: %v", tc.name, err)
+			}
+		})
+	}
 }
 
 func TestProviders_ConcurrentLoadAndCloseRace(t *testing.T) {

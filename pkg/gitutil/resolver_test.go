@@ -358,6 +358,7 @@ func populateMergeBaseFixture(t *testing.T, dir string) mergeBaseFixture {
 }
 
 func TestResolveMergeBase_NilAndSameCommitFastPath(t *testing.T) {
+	t.Parallel()
 	c1 := "1111111111111111111111111111111111111111"
 
 	if got, err := resolveMergeBase(context.Background(), "", "", ""); err != nil || got != "" {
@@ -378,8 +379,8 @@ func TestResolveMergeBase_NilAndSameCommitFastPath(t *testing.T) {
 	// Same commit fast path with git absent from PATH on a filesystem repo.
 	fsDir := initTestGitRepo(t)
 	h := commitTestFile(t, fsDir, "a.txt", []byte("same\n"), "same")
-	t.Setenv("PATH", t.TempDir())
-	if got, err := resolveMergeBase(context.Background(), filepath.Join(fsDir, ".git"), h, h); err != nil || got != h {
+	ctx := withMissingGit(context.Background())
+	if got, err := resolveMergeBase(ctx, filepath.Join(fsDir, ".git"), h, h); err != nil || got != h {
 		t.Errorf("same commit without git = (%q, %v), want %s", got, err, h)
 	}
 }
@@ -487,14 +488,15 @@ func TestResolveMergeBase_CLI(t *testing.T) {
 }
 
 func TestResolveMergeBase_CLI_MissingGitInPath(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
 	fsDir := initTestGitRepo(t)
 	c1 := commitTestFile(t, fsDir, "f.txt", []byte("one\n"), "c1")
 	c2 := commitTestFile(t, fsDir, "f.txt", []byte("two\n"), "c2")
 	repoCtx := testRepoContext(fsDir)
 
-	t.Setenv("PATH", t.TempDir())
-	_, err := ResolveCommits(context.Background(), repoCtx, model.CommitOptions{
+	ctx := withMissingGit(context.Background())
+	_, err := ResolveCommits(ctx, repoCtx, model.CommitOptions{
 		SpecType: model.CommitSpecThreeDot,
 		Commit1:  c1,
 		Commit2:  c2,
@@ -515,6 +517,7 @@ func TestResolveMergeBase_CLI_MissingGitInPath(t *testing.T) {
 }
 
 func TestResolveMergeBase_WorktreeWithBogusParentEnv(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
 	mainDir := initTestGitRepo(t)
 	base := commitTestFile(t, mainDir, "base.txt", []byte("base\n"), "base")
@@ -525,13 +528,13 @@ func TestResolveMergeBase_WorktreeWithBogusParentEnv(t *testing.T) {
 	runTestGit(t, wtDir, "commit", "--allow-empty", "-m", "wt commit")
 	cWt := runTestGit(t, wtDir, "rev-parse", "HEAD")
 
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
-	ctx, err := OpenRepository(context.Background(), wtDir)
+	ctx, err := OpenRepository(bogusCtx, wtDir)
 	if err != nil {
 		t.Fatalf("OpenRepository(worktree): %v", err)
 	}
-	resolved, err := ResolveCommits(context.Background(), ctx, model.CommitOptions{
+	resolved, err := ResolveCommits(bogusCtx, ctx, model.CommitOptions{
 		SpecType: model.CommitSpecThreeDot,
 		Commit1:  cMain,
 		Commit2:  cWt,
@@ -640,6 +643,7 @@ func TestCollectTagsForCommits_NilEmptyAndZeroTags(t *testing.T) {
 }
 
 func TestCollectTagsForCommits_CLI(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
 
 	fsDir := initTestGitRepo(t)
@@ -684,13 +688,13 @@ func TestCollectTagsForCommits_CLI(t *testing.T) {
 			t.Fatalf("ResolveCommits failed: %v", err)
 		}
 
-		t.Setenv("PATH", t.TempDir())
+		missingCtx := withMissingGit(context.Background())
 		targets := map[string]struct{}{fsFix.c1: {}, fsFix.c2: {}}
-		if got := collectTagsForCommits(context.Background(), repoCtx, targets); len(got) != 0 {
+		if got := collectTagsForCommits(missingCtx, repoCtx, targets); len(got) != 0 {
 			t.Fatalf("expected empty map when git missing, got %v", got)
 		}
 		wantLabel := fsFix.c1[:7] + ".." + fsFix.c2[:7]
-		if label := FormatComparisonRange(context.Background(), repoCtx, opts, resolved); label != wantLabel {
+		if label := FormatComparisonRange(missingCtx, repoCtx, opts, resolved); label != wantLabel {
 			t.Errorf("FormatComparisonRange = %q, want %q", label, wantLabel)
 		}
 	})
@@ -708,8 +712,8 @@ func TestCollectTagsForCommits_CLI(t *testing.T) {
 			t.Errorf("invalid gitDir: got (%v, %v), want (nil, false)", got, ok)
 		}
 
-		t.Setenv("PATH", t.TempDir())
-		if got, ok := collectTagsViaGitCLI(context.Background(), gitDir, map[string]struct{}{fsFix.c1: {}}); ok || got != nil {
+		missingCtx := withMissingGit(context.Background())
+		if got, ok := collectTagsViaGitCLI(missingCtx, gitDir, map[string]struct{}{fsFix.c1: {}}); ok || got != nil {
 			t.Errorf("missing git: got (%v, %v), want (nil, false)", got, ok)
 		}
 	})
@@ -743,6 +747,7 @@ func TestCollectTagsForCommits_PackedAndLooseOverride(t *testing.T) {
 }
 
 func TestCollectTagsForCommits_WorktreeWithBogusParentEnv(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
 	mainDir := initTestGitRepo(t)
 	c1 := commitTestFile(t, mainDir, "a.txt", []byte("one\n"), "init")
@@ -753,13 +758,13 @@ func TestCollectTagsForCommits_WorktreeWithBogusParentEnv(t *testing.T) {
 
 	wtDir := addTestWorktree(t, mainDir, "wt-tags", c1)
 
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
-	ctx, err := OpenRepository(context.Background(), wtDir)
+	ctx, err := OpenRepository(bogusCtx, wtDir)
 	if err != nil {
 		t.Fatalf("OpenRepository(worktree): %v", err)
 	}
-	got := collectTagsForCommits(context.Background(), ctx, map[string]struct{}{c1: {}})
+	got := collectTagsForCommits(bogusCtx, ctx, map[string]struct{}{c1: {}})
 	want := map[string][]string{
 		c1: {"a-packed", "b-annot"},
 	}
@@ -767,11 +772,11 @@ func TestCollectTagsForCommits_WorktreeWithBogusParentEnv(t *testing.T) {
 		t.Fatalf("worktree collectTagsForCommits = %v, want %v", got, want)
 	}
 
-	resolved, err := ResolveCommits(context.Background(), ctx, model.CommitOptions{SpecType: model.CommitSpecWorkingTree})
+	resolved, err := ResolveCommits(bogusCtx, ctx, model.CommitOptions{SpecType: model.CommitSpecWorkingTree})
 	if err != nil {
 		t.Fatalf("ResolveCommits failed: %v", err)
 	}
-	if label := FormatComparisonRange(context.Background(), ctx, model.CommitOptions{SpecType: model.CommitSpecWorkingTree}, resolved); label != "Working Tree (wt-tags, a-packed)" {
+	if label := FormatComparisonRange(bogusCtx, ctx, model.CommitOptions{SpecType: model.CommitSpecWorkingTree}, resolved); label != "Working Tree (wt-tags, a-packed)" {
 		t.Errorf("FormatComparisonRange = %q, want %q", label, "Working Tree (wt-tags, a-packed)")
 	}
 }
@@ -798,6 +803,7 @@ func TestCollectTagsViaGitCLI_RefAndPeeledTagLookup(t *testing.T) {
 }
 
 func TestResolverCLI_ErrorContractAndDeduplication(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	c1 := commitTestFile(t, dir, "a.txt", []byte("1\n"), "base")
 	c2 := commitTestFile(t, dir, "a.txt", []byte("2\n"), "tip")
@@ -805,8 +811,8 @@ func TestResolverCLI_ErrorContractAndDeduplication(t *testing.T) {
 	repoCtx := testRepoContext(dir)
 
 	t.Run("rev-parse exit 1 empty stderr reports revision not found", func(t *testing.T) {
-		t.Setenv("PATH", writeFakeGitScript(t, "exit 1"))
-		hash, err := resolveCommitHash(context.Background(), gitDir, "missing-ref")
+		ctx := withFakeGitBin(context.Background(), filepath.Join(writeFakeGitScript(t, "exit 1"), "git"))
+		hash, err := resolveCommitHash(ctx, gitDir, "missing-ref")
 		if hash != "" || err == nil {
 			t.Fatalf("got (%q, %v), want (\"\", error)", hash, err)
 		}
@@ -824,8 +830,8 @@ func TestResolverCLI_ErrorContractAndDeduplication(t *testing.T) {
 	})
 
 	t.Run("rev-parse exit 1 non-empty stderr wraps gitCommandError", func(t *testing.T) {
-		t.Setenv("PATH", writeFakeGitScript(t, "echo 'fatal: corrupt ref' >&2\nexit 1"))
-		hash, err := resolveCommitHash(context.Background(), gitDir, "corrupt-ref")
+		ctx := withFakeGitBin(context.Background(), filepath.Join(writeFakeGitScript(t, "echo 'fatal: corrupt ref' >&2\nexit 1"), "git"))
+		hash, err := resolveCommitHash(ctx, gitDir, "corrupt-ref")
 		if hash != "" || err == nil {
 			t.Fatalf("got (%q, %v), want (\"\", error)", hash, err)
 		}
@@ -846,16 +852,16 @@ func TestResolverCLI_ErrorContractAndDeduplication(t *testing.T) {
 	})
 
 	t.Run("merge-base exit 1 empty stderr returns empty string", func(t *testing.T) {
-		t.Setenv("PATH", writeFakeGitScript(t, "exit 1"))
-		base, err := resolveMergeBase(context.Background(), gitDir, c1, c2)
+		ctx := withFakeGitBin(context.Background(), filepath.Join(writeFakeGitScript(t, "exit 1"), "git"))
+		base, err := resolveMergeBase(ctx, gitDir, c1, c2)
 		if err != nil || base != "" {
 			t.Fatalf("got (%q, %v), want (\"\", nil)", base, err)
 		}
 	})
 
 	t.Run("merge-base exit 1 non-empty stderr returns runtime error", func(t *testing.T) {
-		t.Setenv("PATH", writeFakeGitScript(t, "echo 'fatal-ish' >&2\nexit 1"))
-		base, err := resolveMergeBase(context.Background(), gitDir, c1, c2)
+		ctx := withFakeGitBin(context.Background(), filepath.Join(writeFakeGitScript(t, "echo 'fatal-ish' >&2\nexit 1"), "git"))
+		base, err := resolveMergeBase(ctx, gitDir, c1, c2)
 		if base != "" || err == nil {
 			t.Fatalf("got (%q, %v), want (\"\", error)", base, err)
 		}
@@ -866,8 +872,8 @@ func TestResolverCLI_ErrorContractAndDeduplication(t *testing.T) {
 	})
 
 	t.Run("merge-base exit 128 returns runtime error", func(t *testing.T) {
-		t.Setenv("PATH", writeFakeGitScript(t, "exit 128"))
-		base, err := resolveMergeBase(context.Background(), gitDir, c1, c2)
+		ctx := withFakeGitBin(context.Background(), filepath.Join(writeFakeGitScript(t, "exit 128"), "git"))
+		base, err := resolveMergeBase(ctx, gitDir, c1, c2)
 		if base != "" || err == nil {
 			t.Fatalf("got (%q, %v), want (\"\", error)", base, err)
 		}
@@ -878,28 +884,28 @@ func TestResolverCLI_ErrorContractAndDeduplication(t *testing.T) {
 	})
 
 	t.Run("merge-base non-hash stdout returns runtime error", func(t *testing.T) {
-		t.Setenv("PATH", writeFakeGitScript(t, "echo 'not-a-hash'"))
-		base, err := resolveMergeBase(context.Background(), gitDir, c1, c2)
+		ctx := withFakeGitBin(context.Background(), filepath.Join(writeFakeGitScript(t, "echo 'not-a-hash'"), "git"))
+		base, err := resolveMergeBase(ctx, gitDir, c1, c2)
 		if base != "" || err == nil || !strings.Contains(err.Error(), "unexpected git merge-base output") {
 			t.Fatalf("got (%q, %v), want unexpected output error", base, err)
 		}
 	})
 
 	t.Run("show-ref exit 1 non-empty stderr degrades to empty tags", func(t *testing.T) {
-		t.Setenv("PATH", writeFakeGitScript(t, "echo 'error' >&2\nexit 1"))
-		got, ok := collectTagsViaGitCLI(context.Background(), gitDir, map[string]struct{}{c1: {}})
+		ctx := withFakeGitBin(context.Background(), filepath.Join(writeFakeGitScript(t, "echo 'error' >&2\nexit 1"), "git"))
+		got, ok := collectTagsViaGitCLI(ctx, gitDir, map[string]struct{}{c1: {}})
 		if ok || got != nil {
 			t.Fatalf("got (%v, %v), want (nil, false)", got, ok)
 		}
-		if tags := collectTagsForCommits(context.Background(), repoCtx, map[string]struct{}{c1: {}}); len(tags) != 0 {
+		if tags := collectTagsForCommits(ctx, repoCtx, map[string]struct{}{c1: {}}); len(tags) != 0 {
 			t.Fatalf("collectTagsForCommits = %v, want empty map", tags)
 		}
 	})
 
 	t.Run("show-ref deduplicates identical hash and tag name", func(t *testing.T) {
 		body := fmt.Sprintf("printf '%%s refs/tags/v1.0.0\\n%%s refs/tags/v1.0.0^{}\\n' %s %s", c1, c1)
-		t.Setenv("PATH", writeFakeGitScript(t, body))
-		got, ok := collectTagsViaGitCLI(context.Background(), gitDir, map[string]struct{}{c1: {}})
+		ctx := withFakeGitBin(context.Background(), filepath.Join(writeFakeGitScript(t, body), "git"))
+		got, ok := collectTagsViaGitCLI(ctx, gitDir, map[string]struct{}{c1: {}})
 		if !ok {
 			t.Fatalf("collectTagsViaGitCLI returned ok=false")
 		}
@@ -910,6 +916,7 @@ func TestResolverCLI_ErrorContractAndDeduplication(t *testing.T) {
 }
 
 func TestResolverCLI_BareRepoWithBogusParentEnv(t *testing.T) {
+	t.Parallel()
 	requireGitCLI(t)
 	srcDir := initTestGitRepo(t)
 	base := commitTestFile(t, srcDir, "a.txt", []byte("base\n"), "base")
@@ -920,17 +927,17 @@ func TestResolverCLI_BareRepoWithBogusParentEnv(t *testing.T) {
 
 	bareDir := filepath.Join(t.TempDir(), "repo.git")
 	runTestGit(t, "", "clone", "--bare", srcDir, bareDir)
-	setBogusParentGitEnv(t)
+	bogusCtx := withBogusParentGitEnv(t, context.Background())
 
-	bareCtx, err := OpenRepository(context.Background(), bareDir)
+	bareCtx, err := OpenRepository(bogusCtx, bareDir)
 	if err != nil {
 		t.Fatalf("OpenRepository(bareDir): %v", err)
 	}
-	gotBase, err := resolveMergeBase(context.Background(), bareCtx.GitDir, c1, base)
+	gotBase, err := resolveMergeBase(bogusCtx, bareCtx.GitDir, c1, base)
 	if err != nil || gotBase != base {
 		t.Fatalf("resolveMergeBase(bare) = (%q, %v), want %s", gotBase, err, base)
 	}
-	tags := collectTagsForCommits(context.Background(), bareCtx, map[string]struct{}{base: {}, c1: {}})
+	tags := collectTagsForCommits(bogusCtx, bareCtx, map[string]struct{}{base: {}, c1: {}})
 	if !reflect.DeepEqual(tags[base], []string{"v1.0.0"}) {
 		t.Errorf("tags[base] = %v, want [v1.0.0]", tags[base])
 	}
@@ -1037,8 +1044,8 @@ func TestResolveCommits_HeadHashAndCommit1HashReuse(t *testing.T) {
 	}
 }
 
-// Serial test: uses installFakeGitScript (mutates PATH).
 func TestStartup_GitInvocationDeduplication(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	_ = commitTestFile(t, dir, "base.txt", []byte("base\n"), "base")
 	runTestGit(t, dir, "checkout", "-b", "branch-a")
@@ -1050,7 +1057,7 @@ func TestStartup_GitInvocationDeduplication(t *testing.T) {
 	runTestGit(t, "", "clone", "--bare", dir, bareDir)
 
 	logFile := filepath.Join(t.TempDir(), "git-calls.log")
-	installFakeGitScript(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %q
+	ctx := withFakeGitScript(t, context.Background(), fmt.Sprintf(`printf '%%s\n' "$*" >> %q
 exec "$REAL_GIT" "$@"`, logFile))
 
 	readCalls := func(t *testing.T) []string {
@@ -1077,7 +1084,7 @@ exec "$REAL_GIT" "$@"`, logFile))
 
 	t.Run("working tree startup calls", func(t *testing.T) {
 		resetCalls(t)
-		repoCtx, err := OpenRepository(context.Background(), dir)
+		repoCtx, err := OpenRepository(ctx, dir)
 		if err != nil {
 			t.Fatalf("OpenRepository: %v", err)
 		}
@@ -1086,7 +1093,7 @@ exec "$REAL_GIT" "$@"`, logFile))
 		}
 
 		resetCalls(t)
-		resolved, err := ResolveCommits(context.Background(), repoCtx, model.CommitOptions{SpecType: model.CommitSpecWorkingTree})
+		resolved, err := ResolveCommits(ctx, repoCtx, model.CommitOptions{SpecType: model.CommitSpecWorkingTree})
 		if err != nil {
 			t.Fatalf("ResolveCommits(WT): %v", err)
 		}
@@ -1127,7 +1134,7 @@ exec "$REAL_GIT" "$@"`, logFile))
 
 	t.Run("bare repo startup calls", func(t *testing.T) {
 		resetCalls(t)
-		bareCtx, err := OpenRepository(context.Background(), bareDir)
+		bareCtx, err := OpenRepository(ctx, bareDir)
 		if err != nil {
 			t.Fatalf("OpenRepository(bare): %v", err)
 		}
@@ -1136,7 +1143,7 @@ exec "$REAL_GIT" "$@"`, logFile))
 		}
 
 		resetCalls(t)
-		resolved, err := ResolveCommits(context.Background(), bareCtx, model.CommitOptions{
+		resolved, err := ResolveCommits(ctx, bareCtx, model.CommitOptions{
 			SpecType:   model.CommitSpecCommitToHead,
 			FromCommit: "HEAD",
 		})
@@ -1157,7 +1164,7 @@ exec "$REAL_GIT" "$@"`, logFile))
 	})
 
 	t.Run("three-dot FormatComparisonRange skips rev-parse", func(t *testing.T) {
-		repoCtx, err := OpenRepository(context.Background(), dir)
+		repoCtx, err := OpenRepository(ctx, dir)
 		if err != nil {
 			t.Fatalf("OpenRepository: %v", err)
 		}
@@ -1167,7 +1174,7 @@ exec "$REAL_GIT" "$@"`, logFile))
 			Commit2:  "HEAD",
 		}
 		resetCalls(t)
-		resolved, err := ResolveCommits(context.Background(), repoCtx, opts)
+		resolved, err := ResolveCommits(ctx, repoCtx, opts)
 		if err != nil {
 			t.Fatalf("ResolveCommits(ThreeDot): %v", err)
 		}
@@ -1183,7 +1190,7 @@ exec "$REAL_GIT" "$@"`, logFile))
 		}
 
 		resetCalls(t)
-		_ = FormatComparisonRange(context.Background(), repoCtx, opts, resolved)
+		_ = FormatComparisonRange(ctx, repoCtx, opts, resolved)
 		calls := readCalls(t)
 		if len(calls) != 2 {
 			t.Fatalf("FormatComparisonRange spawned %d git calls, want 2 (symbolic-ref + show-ref):\n%s", len(calls), strings.Join(calls, "\n"))
@@ -1320,9 +1327,8 @@ func TestResolveCommits_ContextCancellation(t *testing.T) {
 	})
 }
 
-// TestResolver_MidCommandCancellation is intentionally serial (no t.Parallel)
-// because it mutates PATH via installFakeGitScript.
 func TestResolver_MidCommandCancellation(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	c1 := commitTestFile(t, dir, "a.txt", []byte("1\n"), "c1")
 	c2 := commitTestFile(t, dir, "a.txt", []byte("1\n2\n"), "c2")
@@ -1354,7 +1360,7 @@ func TestResolver_MidCommandCancellation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			readyFile := filepath.Join(t.TempDir(), "ready")
-			installFakeGitScript(t, fmt.Sprintf(`
+			baseCtx := withFakeGitScript(t, context.Background(), fmt.Sprintf(`
 for arg in "$@"; do
   if [ "$arg" = %q ]; then
     : > %q
@@ -1364,7 +1370,7 @@ done
 exec "$REAL_GIT" "$@"
 `, tc.matchArg, readyFile))
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(baseCtx)
 			defer cancel()
 
 			errCh := make(chan error, 1)

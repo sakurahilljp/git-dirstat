@@ -938,6 +938,7 @@ func TestWalkCommitHistoryStream_WorktreeBareAndGitDir(t *testing.T) {
 }
 
 func TestWalkCommitHistoryStream_GitPre231Fallback(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	baseTime := time.Date(2025, 5, 1, 10, 0, 0, 0, time.UTC)
 
@@ -954,13 +955,13 @@ func TestWalkCommitHistoryStream_GitPre231Fallback(t *testing.T) {
 		"merge.txt": []byte("mg\n"),
 	}, nil, "merge diamond", baseTime.Add(3*time.Hour), main1, feat1)
 
-	installFakeGitRejectingDiffMerges(t)
+	ctx := withFakeGitRejectingDiffMerges(t, context.Background())
 	repoCtx := testRepoContext(dir)
 
 	t.Run("diamond merge emitted once with parent-1 diff", func(t *testing.T) {
 		var visited []string
 		diffsByCommit := make(map[string][]model.FileDiff)
-		err := WalkCommitHistoryStream(context.Background(), repoCtx, ChurnWalkOptions{}, nil, func(commitHash string, ds []model.FileDiff) error {
+		err := WalkCommitHistoryStream(ctx, repoCtx, ChurnWalkOptions{}, nil, func(commitHash string, ds []model.FileDiff) error {
 			visited = append(visited, commitHash)
 			diffsByCommit[commitHash] = normalizeDiffs(ds)
 			return nil
@@ -984,7 +985,7 @@ func TestWalkCommitHistoryStream_GitPre231Fallback(t *testing.T) {
 	t.Run("max count and fast mode work under fallback", func(t *testing.T) {
 		var visited []string
 		var gotDiffs []model.FileDiff
-		err := WalkCommitHistoryStream(context.Background(), repoCtx, ChurnWalkOptions{
+		err := WalkCommitHistoryStream(ctx, repoCtx, ChurnWalkOptions{
 			MaxCount: 2,
 			Fast:     true,
 		}, nil, func(commitHash string, ds []model.FileDiff) error {
@@ -1025,7 +1026,7 @@ func TestWalkCommitHistoryStream_GitPre231Fallback(t *testing.T) {
 		mergeOurs := runTestGit(t, oursDir, "rev-parse", "HEAD")
 
 		var visited []string
-		err := WalkCommitHistoryStream(context.Background(), testRepoContext(oursDir), ChurnWalkOptions{}, nil, func(commitHash string, ds []model.FileDiff) error {
+		err := WalkCommitHistoryStream(ctx, testRepoContext(oursDir), ChurnWalkOptions{}, nil, func(commitHash string, ds []model.FileDiff) error {
 			visited = append(visited, commitHash)
 			return nil
 		})
@@ -1353,6 +1354,7 @@ func TestParseChurnCommitHeader_Validation(t *testing.T) {
 }
 
 func TestWalkCommitHistoryStream_GitPre231FallbackExtended(t *testing.T) {
+	t.Parallel()
 	setupMergeRepo := func(t *testing.T) (dir, base, p1, p2, mergeOurs, mergeRegular string) {
 		t.Helper()
 		dir = initTestGitRepo(t)
@@ -1385,12 +1387,12 @@ func TestWalkCommitHistoryStream_GitPre231FallbackExtended(t *testing.T) {
 
 	t.Run("Fast mode with PathFilter skips -s ours and filters regular merge", func(t *testing.T) {
 		dir, _, p1, p2, mergeOurs, mergeRegular := setupMergeRepo(t)
-		installFakeGitRejectingDiffMerges(t)
+		ctx := withFakeGitRejectingDiffMerges(t, context.Background())
 
 		pf := filter.NewPathFilter("src/", nil)
 		var visited []string
 		diffsByCommit := make(map[string][]model.FileDiff)
-		err := WalkCommitHistoryStream(context.Background(), testRepoContext(dir), ChurnWalkOptions{Fast: true}, pf, func(commitHash string, ds []model.FileDiff) error {
+		err := WalkCommitHistoryStream(ctx, testRepoContext(dir), ChurnWalkOptions{Fast: true}, pf, func(commitHash string, ds []model.FileDiff) error {
 			visited = append(visited, commitHash)
 			diffsByCommit[commitHash] = normalizeDiffs(ds)
 			return nil
@@ -1417,11 +1419,11 @@ func TestWalkCommitHistoryStream_GitPre231FallbackExtended(t *testing.T) {
 
 	t.Run("consumer sentinel error stops fallback walk immediately", func(t *testing.T) {
 		dir, _, _, _, _, mergeRegular := setupMergeRepo(t)
-		installFakeGitRejectingDiffMerges(t)
+		ctx := withFakeGitRejectingDiffMerges(t, context.Background())
 
 		sentinel := errors.New("stop fallback")
 		var visited []string
-		err := WalkCommitHistoryStream(context.Background(), testRepoContext(dir), ChurnWalkOptions{}, nil, func(commitHash string, ds []model.FileDiff) error {
+		err := WalkCommitHistoryStream(ctx, testRepoContext(dir), ChurnWalkOptions{}, nil, func(commitHash string, ds []model.FileDiff) error {
 			visited = append(visited, commitHash)
 			return sentinel
 		})
@@ -1434,7 +1436,7 @@ func TestWalkCommitHistoryStream_GitPre231FallbackExtended(t *testing.T) {
 
 		// Also verify sentinel returned on a non-merge commit during fallback.
 		var visited2 []string
-		err = WalkCommitHistoryStream(context.Background(), testRepoContext(dir), ChurnWalkOptions{}, nil, func(commitHash string, ds []model.FileDiff) error {
+		err = WalkCommitHistoryStream(ctx, testRepoContext(dir), ChurnWalkOptions{}, nil, func(commitHash string, ds []model.FileDiff) error {
 			visited2 = append(visited2, commitHash)
 			if commitHash != mergeRegular {
 				return sentinel
@@ -1451,7 +1453,7 @@ func TestWalkCommitHistoryStream_GitPre231FallbackExtended(t *testing.T) {
 
 	t.Run("diffCommitFirstParent failure propagates as runtime ExitCodeError(1)", func(t *testing.T) {
 		dir, _, _, _, _, _ := setupMergeRepo(t)
-		installFakeGitScript(t, `
+		ctx := withFakeGitScript(t, context.Background(), `
 for arg in "$@"; do
   if [ "$arg" = "--diff-merges=first-parent" ]; then
     echo "fatal: unrecognized argument: --diff-merges=first-parent" >&2
@@ -1464,7 +1466,7 @@ for arg in "$@"; do
 done
 exec "$REAL_GIT" "$@"
 `)
-		err := WalkCommitHistoryStream(context.Background(), testRepoContext(dir), ChurnWalkOptions{}, nil, func(string, []model.FileDiff) error {
+		err := WalkCommitHistoryStream(ctx, testRepoContext(dir), ChurnWalkOptions{}, nil, func(string, []model.FileDiff) error {
 			return nil
 		})
 		if err == nil {
@@ -1481,7 +1483,7 @@ exec "$REAL_GIT" "$@"
 
 	t.Run("diffCommitFirstParent malformed numstat propagates as runtime ExitCodeError(1)", func(t *testing.T) {
 		dir, _, _, _, _, _ := setupMergeRepo(t)
-		installFakeGitScript(t, `
+		ctx := withFakeGitScript(t, context.Background(), `
 for arg in "$@"; do
   if [ "$arg" = "--diff-merges=first-parent" ]; then
     echo "fatal: unrecognized argument: --diff-merges=first-parent" >&2
@@ -1494,7 +1496,7 @@ for arg in "$@"; do
 done
 exec "$REAL_GIT" "$@"
 `)
-		err := WalkCommitHistoryStream(context.Background(), testRepoContext(dir), ChurnWalkOptions{}, nil, func(string, []model.FileDiff) error {
+		err := WalkCommitHistoryStream(ctx, testRepoContext(dir), ChurnWalkOptions{}, nil, func(string, []model.FileDiff) error {
 			return nil
 		})
 		if err == nil {
@@ -1594,9 +1596,8 @@ func TestWalkCommitHistoryStream_ContextCancellation(t *testing.T) {
 	})
 }
 
-// TestWalkCommitHistoryStream_DiffMergesFallbackCancellation is intentionally serial
-// (no t.Parallel) because it mutates PATH via installFakeGitRejectingDiffMerges / installFakeGitScript.
 func TestWalkCommitHistoryStream_DiffMergesFallbackCancellation(t *testing.T) {
+	t.Parallel()
 	setupMergeRepo := func(t *testing.T) (dir string, mergeHash string) {
 		t.Helper()
 		dir = initTestGitRepo(t)
@@ -1617,9 +1618,9 @@ func TestWalkCommitHistoryStream_DiffMergesFallbackCancellation(t *testing.T) {
 
 	t.Run("pre-canceled context with diff-merges fallback returns context.Canceled", func(t *testing.T) {
 		dir, _ := setupMergeRepo(t)
-		installFakeGitRejectingDiffMerges(t)
+		baseCtx := withFakeGitRejectingDiffMerges(t, context.Background())
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(baseCtx)
 		cancel()
 
 		err := WalkCommitHistoryStream(ctx, testRepoContext(dir), ChurnWalkOptions{}, nil, func(string, []model.FileDiff) error {
@@ -1637,7 +1638,7 @@ func TestWalkCommitHistoryStream_DiffMergesFallbackCancellation(t *testing.T) {
 	t.Run("mid-fallback cancellation during diffCommitFirstParent", func(t *testing.T) {
 		dir, _ := setupMergeRepo(t)
 		readyFile := filepath.Join(t.TempDir(), "diff-tree-ready")
-		installFakeGitScript(t, fmt.Sprintf(`
+		baseCtx := withFakeGitScript(t, context.Background(), fmt.Sprintf(`
 for arg in "$@"; do
   if [ "$arg" = "--diff-merges=first-parent" ]; then
     echo "fatal: unrecognized argument: --diff-merges=first-parent" >&2
@@ -1651,7 +1652,7 @@ done
 exec "$REAL_GIT" "$@"
 `, readyFile))
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(baseCtx)
 		defer cancel()
 
 		errCh := make(chan error, 1)
@@ -1695,9 +1696,9 @@ exec "$REAL_GIT" "$@"
 
 	t.Run("mid-fallback cancellation inside consumer", func(t *testing.T) {
 		dir, mergeHash := setupMergeRepo(t)
-		installFakeGitRejectingDiffMerges(t)
+		baseCtx := withFakeGitRejectingDiffMerges(t, context.Background())
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(baseCtx)
 		var visited []string
 		err := WalkCommitHistoryStream(ctx, testRepoContext(dir), ChurnWalkOptions{}, nil, func(hash string, _ []model.FileDiff) error {
 			visited = append(visited, hash)
@@ -1719,7 +1720,7 @@ exec "$REAL_GIT" "$@"
 	t.Run("mid-command cancellation during normal git log", func(t *testing.T) {
 		dir, _ := setupMergeRepo(t)
 		readyFile := filepath.Join(t.TempDir(), "log-ready")
-		installFakeGitScript(t, fmt.Sprintf(`
+		baseCtx := withFakeGitScript(t, context.Background(), fmt.Sprintf(`
 for arg in "$@"; do
   if [ "$arg" = "log" ]; then
     : > %q
@@ -1729,7 +1730,7 @@ done
 exec "$REAL_GIT" "$@"
 `, readyFile))
 
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(baseCtx)
 		defer cancel()
 
 		errCh := make(chan error, 1)
@@ -1957,8 +1958,8 @@ func TestWalkCommitHistoryStream_TargetPathspecPushdown(t *testing.T) {
 	})
 }
 
-// Serial test: mutates PATH via installFakeGitRejectingDiffMerges.
 func TestWalkCommitHistoryStream_DiffMergesFallbackPathspec(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	repoCtx := testRepoContext(dir)
 
@@ -1977,11 +1978,11 @@ func TestWalkCommitHistoryStream_DiffMergesFallbackPathspec(t *testing.T) {
 	runTestGit(t, dir, "merge", "-s", "ours", "feat-ours", "-m", "ours-merge")
 	oursMerge := runTestGit(t, dir, "rev-parse", "HEAD")
 
-	installFakeGitRejectingDiffMerges(t)
+	ctx := withFakeGitRejectingDiffMerges(t, context.Background())
 
 	pf := filter.NewPathFilter("src/api/", nil)
 	got := make(map[string]bool)
-	err := WalkCommitHistoryStream(context.Background(), repoCtx, ChurnWalkOptions{NoMerges: false}, pf, func(hash string, diffs []model.FileDiff) error {
+	err := WalkCommitHistoryStream(ctx, repoCtx, ChurnWalkOptions{NoMerges: false}, pf, func(hash string, diffs []model.FileDiff) error {
 		got[hash] = true
 		return nil
 	})
@@ -2207,8 +2208,8 @@ func TestWalkCommitHistoryStream_IgnoreWhitespace(t *testing.T) {
 	})
 }
 
-// Serial test: mutates PATH via installFakeGitScript.
 func TestWalkCommitHistoryStream_GitPre231FallbackIgnoreWhitespace(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	runTestGit(t, dir, "config", "core.autocrlf", "false")
 	t0 := time.Date(2025, 10, 3, 10, 0, 0, 0, time.UTC)
@@ -2232,7 +2233,7 @@ func TestWalkCommitHistoryStream_GitPre231FallbackIgnoreWhitespace(t *testing.T)
 
 	logFile := filepath.Join(t.TempDir(), "diff-tree.log")
 	quotedLog := "'" + strings.ReplaceAll(logFile, "'", "'\\''") + "'"
-	installFakeGitScript(t, fmt.Sprintf(`
+	ctx := withFakeGitScript(t, context.Background(), fmt.Sprintf(`
 for arg in "$@"; do
   if [ "$arg" = "--diff-merges=first-parent" ]; then
     echo "fatal: unrecognized argument: --diff-merges=first-parent" >&2
@@ -2255,7 +2256,7 @@ exec "$REAL_GIT" "$@"
 			t.Fatalf("truncate log: %v", err)
 		}
 		got := make(map[string][]model.FileDiff)
-		if err := WalkCommitHistoryStream(context.Background(), repoCtx, opts, nil, func(h string, ds []model.FileDiff) error {
+		if err := WalkCommitHistoryStream(ctx, repoCtx, opts, nil, func(h string, ds []model.FileDiff) error {
 			got[h] = normalizeDiffs(ds)
 			return nil
 		}); err != nil {

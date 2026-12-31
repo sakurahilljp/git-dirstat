@@ -1714,6 +1714,7 @@ func TestBuildGitRiskLogArgs(t *testing.T) {
 }
 
 func TestRiskProvider_ContextCancelCloseAndMissingGit(t *testing.T) {
+	t.Parallel()
 	dir, repo := initTempRepoForFileDiff(t)
 	_ = repo
 	base := time.Date(2026, 9, 10, 10, 0, 0, 0, time.UTC)
@@ -1768,7 +1769,7 @@ func TestRiskProvider_ContextCancelCloseAndMissingGit(t *testing.T) {
 	})
 
 	t.Run("missing_git_in_PATH", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
+		ctx := withMissingGit(context.Background())
 
 		p, err := NewRiskProvider(&ResolvedCommits{IsWorkingTree: true, HeadHash: head}, testRepoContext(dir), RiskOptions{
 			Now: func() time.Time { return base.Add(time.Hour) },
@@ -1779,7 +1780,7 @@ func TestRiskProvider_ContextCancelCloseAndMissingGit(t *testing.T) {
 		defer func() { _ = p.Close() }()
 
 		// Empty LoadContext still succeeds without invoking git.
-		emptyRep, err := p.LoadContext(context.Background(), nil)
+		emptyRep, err := p.LoadContext(ctx, nil)
 		if err != nil {
 			t.Fatalf("empty LoadContext failed with missing git: %v", err)
 		}
@@ -1788,7 +1789,7 @@ func TestRiskProvider_ContextCancelCloseAndMissingGit(t *testing.T) {
 		}
 
 		// First non-empty LoadContext returns ExitCodeError(1) mentioning missing git and wrapping exec.ErrNotFound.
-		_, err = p.LoadContext(context.Background(), map[string]int{"pkg/a.go": 10})
+		_, err = p.LoadContext(ctx, map[string]int{"pkg/a.go": 10})
 		if err == nil {
 			t.Fatalf("expected error on non-empty LoadContext without git in PATH")
 		}

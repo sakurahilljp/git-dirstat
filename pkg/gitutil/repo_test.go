@@ -83,6 +83,7 @@ func TestOpenRepository_Worktree(t *testing.T) {
 }
 
 func TestOpenRepository_ModesAndWorktrees(t *testing.T) {
+	t.Parallel()
 	mainDir := initTestGitRepo(t)
 	c1 := commitTestFile(t, mainDir, "sub/a.txt", []byte("one\n"), "init")
 	evalMain, _ := filepath.EvalSymlinks(mainDir)
@@ -139,11 +140,9 @@ func TestOpenRepository_ModesAndWorktrees(t *testing.T) {
 		wtGitDir := filepath.Join(mainDir, ".git", "worktrees", wtName)
 		evalWtGit, _ := filepath.EvalSymlinks(wtGitDir)
 
-		t.Setenv("GIT_DIR", "/bogus/git-dir")
-		t.Setenv("GIT_WORK_TREE", "/bogus/work-tree")
-		t.Setenv("GIT_COMMON_DIR", "/bogus/common-dir")
+		bogusCtx := withBogusParentGitEnv(t, context.Background())
 
-		ctx, err := OpenRepository(context.Background(), wtDir)
+		ctx, err := OpenRepository(bogusCtx, wtDir)
 		if err != nil {
 			t.Fatalf("OpenRepository(wt): %v", err)
 		}
@@ -156,7 +155,7 @@ func TestOpenRepository_ModesAndWorktrees(t *testing.T) {
 			t.Fatalf("wt HeadHash = %q, want %q", ctx.HeadHash, strings.ToLower(c1))
 		}
 
-		subCtx, err := OpenRepository(context.Background(), filepath.Join(wtDir, "sub"))
+		subCtx, err := OpenRepository(bogusCtx, filepath.Join(wtDir, "sub"))
 		if err != nil {
 			t.Fatalf("OpenRepository(wt/sub): %v", err)
 		}
@@ -168,7 +167,7 @@ func TestOpenRepository_ModesAndWorktrees(t *testing.T) {
 			t.Fatalf("wt/sub HeadHash = %q, want %q", subCtx.HeadHash, strings.ToLower(c1))
 		}
 
-		wtGitCtx, err := OpenRepository(context.Background(), wtGitDir)
+		wtGitCtx, err := OpenRepository(bogusCtx, wtGitDir)
 		if err != nil {
 			t.Fatalf("OpenRepository(.git/worktrees/%s): %v", wtName, err)
 		}
@@ -279,9 +278,8 @@ func TestOpenRepository_ContextCancellation(t *testing.T) {
 	})
 }
 
-// TestOpenRepository_MidSequenceCancellation is intentionally serial (no t.Parallel)
-// because it mutates PATH via installFakeGitScript.
 func TestOpenRepository_MidSequenceCancellation(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	_ = commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
 
@@ -296,7 +294,7 @@ func TestOpenRepository_MidSequenceCancellation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			readyFile := filepath.Join(t.TempDir(), "ready")
-			installFakeGitScript(t, fmt.Sprintf(`
+			baseCtx := withFakeGitScript(t, context.Background(), fmt.Sprintf(`
 for arg in "$@"; do
   if [ "$arg" = %q ]; then
     : > %q
@@ -306,7 +304,7 @@ done
 exec "$REAL_GIT" "$@"
 `, tc.matchFlag, readyFile))
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(baseCtx)
 			defer cancel()
 
 			errCh := make(chan error, 1)
@@ -349,9 +347,8 @@ exec "$REAL_GIT" "$@"
 	}
 }
 
-// TestOpenRepository_HeadCommitFailureDistinction is intentionally serial (no t.Parallel)
-// because it mutates PATH via installFakeGitScript.
 func TestOpenRepository_HeadCommitFailureDistinction(t *testing.T) {
+	t.Parallel()
 	dir := initTestGitRepo(t)
 	_ = commitTestFile(t, dir, "a.txt", []byte("hello\n"), "init")
 
@@ -389,7 +386,7 @@ func TestOpenRepository_HeadCommitFailureDistinction(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			installFakeGitScript(t, fmt.Sprintf(`
+			ctx := withFakeGitScript(t, context.Background(), fmt.Sprintf(`
 for arg in "$@"; do
   if [ "$arg" = "HEAD^{commit}" ]; then
     %s
@@ -398,7 +395,7 @@ done
 exec "$REAL_GIT" "$@"
 `, tc.scriptExit))
 
-			_, err := OpenRepository(context.Background(), dir)
+			_, err := OpenRepository(ctx, dir)
 			if err == nil {
 				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
 			}
