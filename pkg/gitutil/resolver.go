@@ -135,8 +135,7 @@ func resolveCommitHash(ctx context.Context, gitDir, refStr string) (string, erro
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", err
 		}
-		var cmdErr *gitCommandError
-		if errors.As(err, &cmdErr) && cmdErr.exitCode == 1 && cmdErr.stderr == "" {
+		if isGitSilentExitCode1(err) {
 			return "", model.NewRuntimeError("failed to resolve revision %q: revision not found", refStr)
 		}
 		var exitErr *model.ExitCodeError
@@ -268,8 +267,7 @@ func resolveMergeBase(ctx context.Context, gitDir, c1, c2 string) (string, error
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", err
 		}
-		var cmdErr *gitCommandError
-		if errors.As(err, &cmdErr) && cmdErr.exitCode == 1 && cmdErr.stderr == "" {
+		if isGitSilentExitCode1(err) {
 			return "", nil
 		}
 		var exitErr *model.ExitCodeError
@@ -346,8 +344,7 @@ func collectTagsViaGitCLI(ctx context.Context, gitDir string, targetHashes map[s
 		return scanner.Err()
 	})
 	if err != nil {
-		var cmdErr *gitCommandError
-		if errors.As(err, &cmdErr) && cmdErr.exitCode == 1 && cmdErr.stderr == "" {
+		if isGitSilentExitCode1(err) {
 			return result, true
 		}
 		return nil, false

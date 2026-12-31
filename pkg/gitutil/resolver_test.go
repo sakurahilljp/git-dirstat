@@ -804,6 +804,47 @@ func TestResolverCLI_ErrorContractAndDeduplication(t *testing.T) {
 	gitDir := filepath.Join(dir, ".git")
 	repoCtx := testRepoContext(dir)
 
+	t.Run("rev-parse exit 1 empty stderr reports revision not found", func(t *testing.T) {
+		t.Setenv("PATH", writeFakeGitScript(t, "exit 1"))
+		hash, err := resolveCommitHash(context.Background(), gitDir, "missing-ref")
+		if hash != "" || err == nil {
+			t.Fatalf("got (%q, %v), want (\"\", error)", hash, err)
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Errorf("expected ExitCodeError(1), got %T: %v", err, err)
+		}
+		if !strings.Contains(err.Error(), "revision not found") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "revision not found")
+		}
+		var cmdErr *gitCommandError
+		if errors.As(err, &cmdErr) {
+			t.Errorf("expected revision not found message without wrapped *gitCommandError, got %v", err)
+		}
+	})
+
+	t.Run("rev-parse exit 1 non-empty stderr wraps gitCommandError", func(t *testing.T) {
+		t.Setenv("PATH", writeFakeGitScript(t, "echo 'fatal: corrupt ref' >&2\nexit 1"))
+		hash, err := resolveCommitHash(context.Background(), gitDir, "corrupt-ref")
+		if hash != "" || err == nil {
+			t.Fatalf("got (%q, %v), want (\"\", error)", hash, err)
+		}
+		var exitErr *model.ExitCodeError
+		if !errors.As(err, &exitErr) || exitErr.Code != 1 {
+			t.Errorf("expected ExitCodeError(1), got %T: %v", err, err)
+		}
+		if strings.Contains(err.Error(), "revision not found") {
+			t.Errorf("error = %q, must not contain %q", err.Error(), "revision not found")
+		}
+		if !strings.Contains(err.Error(), "fatal: corrupt ref") {
+			t.Errorf("error = %q, want stderr substring %q", err.Error(), "fatal: corrupt ref")
+		}
+		var cmdErr *gitCommandError
+		if !errors.As(err, &cmdErr) {
+			t.Errorf("expected wrapped *gitCommandError, got %T: %v", err, err)
+		}
+	})
+
 	t.Run("merge-base exit 1 empty stderr returns empty string", func(t *testing.T) {
 		t.Setenv("PATH", writeFakeGitScript(t, "exit 1"))
 		base, err := resolveMergeBase(context.Background(), gitDir, c1, c2)

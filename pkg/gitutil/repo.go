@@ -115,8 +115,7 @@ func OpenRepository(ctx context.Context, startPath string) (*RepositoryContext, 
 		if errors.As(err, &exitErr) {
 			return nil, err
 		}
-		var cmdErr *gitCommandError
-		if errors.As(err, &cmdErr) && cmdErr.exitCode == 1 && cmdErr.stderr == "" {
+		if isGitSilentExitCode1(err) {
 			return nil, model.NewRuntimeError("repository has no commits yet (empty repository): %w", err)
 		}
 		return nil, model.NewRuntimeError("failed to resolve HEAD commit: %w", err)

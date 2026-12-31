@@ -72,6 +72,14 @@ func (e *gitCommandError) Unwrap() error {
 	return e.err
 }
 
+// isGitSilentExitCode1 reports whether err is (or wraps) a *gitCommandError with
+// exit code 1 and empty stderr, which commands such as rev-parse --verify --quiet,
+// merge-base, and show-ref --tags return for normal "not found / no match" outcomes.
+func isGitSilentExitCode1(err error) bool {
+	var cmdErr *gitCommandError
+	return errors.As(err, &cmdErr) && cmdErr != nil && cmdErr.exitCode == 1 && cmdErr.stderr == ""
+}
+
 func buildGitEnv() []string {
 	overrides := map[string]string{
 		"GIT_OPTIONAL_LOCKS":  "0",

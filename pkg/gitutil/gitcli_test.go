@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -374,6 +375,102 @@ func TestGitCommandError_FormattingFallback(t *testing.T) {
 			}
 			if !errors.Is(tc.err, baseErr) {
 				t.Errorf("expected Unwrap() to expose baseErr")
+			}
+		})
+	}
+}
+
+func TestIsGitSilentExitCode1(t *testing.T) {
+	t.Parallel()
+	baseErr := errors.New("exit status 1")
+	var typedNil *gitCommandError
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "plain error",
+			err:  errors.New("plain error"),
+			want: false,
+		},
+		{
+			name: "model.ExitCodeError",
+			err:  model.NewRuntimeError("runtime failure"),
+			want: false,
+		},
+		{
+			name: "context.Canceled",
+			err:  context.Canceled,
+			want: false,
+		},
+		{
+			name: "direct gitCommandError exit 1 empty stderr",
+			err:  &gitCommandError{args: []string{"rev-parse"}, exitCode: 1, stderr: "", err: baseErr},
+			want: true,
+		},
+		{
+			name: "wrapped gitCommandError exit 1 empty stderr",
+			err:  fmt.Errorf("wrap: %w", &gitCommandError{args: []string{"merge-base"}, exitCode: 1, stderr: "", err: baseErr}),
+			want: true,
+		},
+		{
+			name: "gitCommandError exit 1 non-empty stderr",
+			err:  &gitCommandError{args: []string{"rev-parse"}, exitCode: 1, stderr: "fatal: bad revision", err: baseErr},
+			want: false,
+		},
+		{
+			name: "wrapped gitCommandError exit 1 non-empty stderr",
+			err:  fmt.Errorf("wrap: %w", &gitCommandError{args: []string{"rev-parse"}, exitCode: 1, stderr: "fatal: bad revision", err: baseErr}),
+			want: false,
+		},
+		{
+			name: "gitCommandError exit 1 whitespace-only stderr",
+			err:  &gitCommandError{args: []string{"show-ref"}, exitCode: 1, stderr: " ", err: baseErr},
+			want: false,
+		},
+		{
+			name: "gitCommandError exit 0 empty stderr",
+			err:  &gitCommandError{args: []string{"rev-parse"}, exitCode: 0, stderr: "", err: baseErr},
+			want: false,
+		},
+		{
+			name: "gitCommandError exit 2 empty stderr",
+			err:  &gitCommandError{args: []string{"rev-parse"}, exitCode: 2, stderr: "", err: baseErr},
+			want: false,
+		},
+		{
+			name: "gitCommandError exit 128 empty stderr",
+			err:  &gitCommandError{args: []string{"rev-parse"}, exitCode: 128, stderr: "", err: baseErr},
+			want: false,
+		},
+		{
+			name: "gitCommandError exit -1 empty stderr",
+			err:  &gitCommandError{args: []string{"rev-parse"}, exitCode: -1, stderr: "", err: baseErr},
+			want: false,
+		},
+		{
+			name: "typed nil *gitCommandError",
+			err:  typedNil,
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("isGitSilentExitCode1 panicked: %v", r)
+				}
+			}()
+			if got := isGitSilentExitCode1(tc.err); got != tc.want {
+				t.Errorf("isGitSilentExitCode1(%T: %v) = %v, want %v", tc.err, tc.err, got, tc.want)
 			}
 		})
 	}
